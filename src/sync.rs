@@ -3,12 +3,14 @@ use crate::project::ProjectContext;
 use rusqlite::params;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
+
+pub(crate) type CursorMap = HashMap<String, (u64, i64, i64)>;
 
 #[derive(Debug, Default, Serialize)]
 pub struct SyncStats {
@@ -27,11 +29,27 @@ pub fn sync_project_transcripts(
     let home = PathBuf::from(home);
     ctx.refresh_worktrees();
     let known_roots = store.record_and_load_roots(&ctx.worktree_roots);
+    let mut cursors = store.load_all_cursors();
+    let mut path_match_cache: HashMap<String, bool> = HashMap::new();
     let mut stats = SyncStats::default();
 
-    sync_claude_code(store, &known_roots, &home, &mut stats)?;
-    sync_codex(store, &known_roots, &home, &mut stats)?;
-    crate::antigravity::sync_antigravity(store, &known_roots, &home, &mut stats)?;
+    sync_claude_code(store, &known_roots, &home, &mut cursors, &mut stats)?;
+    sync_codex(
+        store,
+        &known_roots,
+        &home,
+        &mut cursors,
+        &mut path_match_cache,
+        &mut stats,
+    )?;
+    crate::antigravity::sync_antigravity_with_cache(
+        store,
+        &known_roots,
+        &home,
+        &mut cursors,
+        &mut path_match_cache,
+        &mut stats,
+    )?;
 
     Ok(stats)
 }
@@ -47,23 +65,6 @@ pub(crate) fn file_mtime_and_len(path: &Path) -> Option<(i64, u64)> {
     Some((mtime_ms, meta.len()))
 }
 
-pub(crate) fn get_cursor(store: &Store, file_path: &str) -> Option<(u64, i64, i64)> {
-    store
-        .conn()
-        .query_row(
-            "SELECT byte_offset, mtime_ms, next_seq FROM ingest_cursors WHERE file_path = ?1",
-            params![file_path],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)? as u64,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            },
-        )
-        .ok()
-}
-
 pub(crate) fn save_cursor(
     store: &Store,
     file_path: &str,
@@ -71,17 +72,18 @@ pub(crate) fn save_cursor(
     mtime_ms: i64,
     next_seq: i64,
 ) -> Result<(), String> {
-    store
+    let mut stmt = store
         .conn()
-        .execute(
+        .prepare_cached(
             "INSERT INTO ingest_cursors (file_path, byte_offset, mtime_ms, next_seq)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(file_path) DO UPDATE SET
                byte_offset = excluded.byte_offset,
                mtime_ms = excluded.mtime_ms,
                next_seq = excluded.next_seq",
-            params![file_path, byte_offset as i64, mtime_ms, next_seq],
         )
+        .map_err(|e| format!("save_cursor prepare failed: {e}"))?;
+    stmt.execute(params![file_path, byte_offset as i64, mtime_ms, next_seq])
         .map_err(|e| format!("save_cursor failed: {e}"))?;
     Ok(())
 }
@@ -104,6 +106,7 @@ fn sync_claude_code(
     store: &mut Store,
     known_roots: &[PathBuf],
     home: &Path,
+    cursors: &mut CursorMap,
     stats: &mut SyncStats,
 ) -> Result<(), String> {
     let projects_root = home.join(".claude/projects");
@@ -126,17 +129,31 @@ fn sync_claude_code(
 
     for path in files {
         stats.files_scanned += 1;
-        ingest_claude_file(store, &path, stats)?;
+        ingest_claude_file(store, &path, cursors, stats)?;
     }
     Ok(())
 }
 
-fn ingest_claude_file(store: &mut Store, path: &Path, stats: &mut SyncStats) -> Result<(), String> {
+struct PendingSession {
+    thread_id: Option<String>,
+    branch: Option<String>,
+    max_ts: i64,
+    title: Option<String>,
+    overwrite_title: bool,
+    dirty: bool,
+}
+
+fn ingest_claude_file(
+    store: &mut Store,
+    path: &Path,
+    cursors: &mut CursorMap,
+    stats: &mut SyncStats,
+) -> Result<(), String> {
     let Some((mtime_ms, len)) = file_mtime_and_len(path) else {
         return Ok(());
     };
     let key = path.to_string_lossy().to_string();
-    let (start_offset, prev_mtime, prev_seq) = get_cursor(store, &key).unwrap_or((0, 0, 0));
+    let (start_offset, prev_mtime, prev_seq) = cursors.get(&key).copied().unwrap_or((0, 0, 0));
     if start_offset == len && prev_mtime == mtime_ms {
         return Ok(());
     }
@@ -146,10 +163,13 @@ fn ingest_claude_file(store: &mut Store, path: &Path, stats: &mut SyncStats) -> 
         (start_offset, prev_seq)
     };
 
-    let mut file = File::open(path).map_err(|e| e.to_string())?;
-    file.seek(SeekFrom::Start(seek_to))
-        .map_err(|e| e.to_string())?;
-    let mut reader = BufReader::new(file);
+    let Ok(mut file) = File::open(path) else {
+        return Ok(());
+    };
+    if file.seek(SeekFrom::Start(seek_to)).is_err() {
+        return Ok(());
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
 
     let fallback_sid = path
         .file_stem()
@@ -166,10 +186,13 @@ fn ingest_claude_file(store: &mut Store, path: &Path, stats: &mut SyncStats) -> 
         let mut line = String::new();
         let mut offset = seek_to;
         let mut added_here = 0usize;
+        let mut sessions: HashMap<String, PendingSession> = HashMap::new();
 
         loop {
             line.clear();
-            let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+            let Ok(n) = reader.read_line(&mut line) else {
+                break;
+            };
             if n == 0 {
                 break;
             }
@@ -182,9 +205,21 @@ fn ingest_claude_file(store: &mut Store, path: &Path, stats: &mut SyncStats) -> 
             if trimmed.is_empty() {
                 continue;
             }
+            // Fast pre-filter: skip progress/system/snapshot lines without full JSON DOM parsing.
+            if !trimmed.contains("\"user\"")
+                && !trimmed.contains("\"assistant\"")
+                && !trimmed.contains("\"custom-title\"")
+            {
+                continue;
+            }
             let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
                 continue;
             };
+
+            let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind != "user" && kind != "assistant" && kind != "custom-title" {
+                continue;
+            }
 
             let base_sid = val
                 .get("sessionId")
@@ -203,24 +238,40 @@ fn ingest_claude_file(store: &mut Store, path: &Path, stats: &mut SyncStats) -> 
                 .or_else(|| parse_iso_ms(val.get("timestamp").and_then(Value::as_str)))
                 .unwrap_or(mtime_ms);
 
-            let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
             if kind == "custom-title" {
                 if let Some(title) = val.get("customTitle").and_then(Value::as_str) {
-                    store.upsert_session(
-                        &sid,
-                        None,
-                        "claude-code",
-                        branch,
-                        None,
-                        ts,
-                        Some(title),
-                        true,
-                    )?;
+                    if let Some(ps) = sessions.get_mut(&sid) {
+                        ps.title = Some(title.to_string());
+                        ps.overwrite_title = true;
+                        ps.max_ts = ps.max_ts.max(ts);
+                        if let Some(b) = branch {
+                            ps.branch = Some(b.to_string());
+                        }
+                        ps.dirty = true;
+                    } else {
+                        store.upsert_session(
+                            &sid,
+                            None,
+                            "claude-code",
+                            branch,
+                            None,
+                            ts,
+                            Some(title),
+                            true,
+                        )?;
+                        sessions.insert(
+                            sid,
+                            PendingSession {
+                                thread_id: None,
+                                branch: branch.map(str::to_string),
+                                max_ts: ts,
+                                title: Some(title.to_string()),
+                                overwrite_title: true,
+                                dirty: false,
+                            },
+                        );
+                    }
                 }
-                continue;
-            }
-
-            if kind != "user" && kind != "assistant" {
                 continue;
             }
 
@@ -263,16 +314,50 @@ fn ingest_claude_file(store: &mut Store, path: &Path, stats: &mut SyncStats) -> 
                 .map(|(_, _, text, _)| first_line_title(text))
                 .filter(|t| !t.is_empty());
 
-            store.upsert_session(
-                &sid,
-                thread_id.as_deref(),
-                "claude-code",
-                branch,
-                None,
-                ts,
-                auto_title.as_deref(),
-                false,
-            )?;
+            if let Some(ps) = sessions.get_mut(&sid) {
+                if ts > ps.max_ts {
+                    ps.max_ts = ts;
+                    ps.dirty = true;
+                }
+                if let Some(tid) = thread_id {
+                    if ps.thread_id.as_deref() != Some(tid.as_str()) {
+                        ps.thread_id = Some(tid);
+                        ps.dirty = true;
+                    }
+                }
+                if let Some(b) = branch {
+                    if ps.branch.as_deref() != Some(b) {
+                        ps.branch = Some(b.to_string());
+                        ps.dirty = true;
+                    }
+                }
+                if ps.title.is_none() && auto_title.is_some() {
+                    ps.title = auto_title;
+                    ps.dirty = true;
+                }
+            } else {
+                store.upsert_session(
+                    &sid,
+                    thread_id.as_deref(),
+                    "claude-code",
+                    branch,
+                    None,
+                    ts,
+                    auto_title.as_deref(),
+                    false,
+                )?;
+                sessions.insert(
+                    sid.clone(),
+                    PendingSession {
+                        thread_id,
+                        branch: branch.map(str::to_string),
+                        max_ts: ts,
+                        title: auto_title,
+                        overwrite_title: false,
+                        dirty: false,
+                    },
+                );
+            }
 
             for (ev_role, tool_name, text, files) in cleaned {
                 store.append_event(
@@ -289,7 +374,23 @@ fn ingest_claude_file(store: &mut Store, path: &Path, stats: &mut SyncStats) -> 
             }
         }
 
+        for (sid, ps) in sessions {
+            if ps.dirty {
+                store.upsert_session(
+                    &sid,
+                    ps.thread_id.as_deref(),
+                    "claude-code",
+                    ps.branch.as_deref(),
+                    None,
+                    ps.max_ts,
+                    ps.title.as_deref(),
+                    ps.overwrite_title,
+                )?;
+            }
+        }
+
         save_cursor(store, &key, offset, mtime_ms, next_seq)?;
+        cursors.insert(key, (offset, mtime_ms, next_seq));
         Ok((offset, added_here))
     })();
 
@@ -340,13 +441,12 @@ fn extract_claude_content(
                     .get("name")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                let input = block.get("input").cloned().unwrap_or(Value::Null);
-                let files = extract_file_paths_from_json(&input);
-                let body = format!(
-                    "{}: {}",
-                    name.as_deref().unwrap_or("tool"),
-                    serde_json::to_string(&input).unwrap_or_default()
-                );
+                let input = block.get("input");
+                let files = input.and_then(extract_file_paths_from_json);
+                let input_str = input
+                    .and_then(|v| serde_json::to_string(v).ok())
+                    .unwrap_or_else(|| "null".to_string());
+                let body = format!("{}: {}", name.as_deref().unwrap_or("tool"), input_str);
                 out.push(("tool_call".to_string(), name, body, files));
             }
             "tool_result" => {
@@ -376,6 +476,8 @@ fn sync_codex(
     store: &mut Store,
     known_roots: &[PathBuf],
     home: &Path,
+    cursors: &mut CursorMap,
+    path_match_cache: &mut HashMap<String, bool>,
     stats: &mut SyncStats,
 ) -> Result<(), String> {
     let sessions_root = home.join(".codex/sessions");
@@ -386,9 +488,53 @@ fn sync_codex(
     let mut files = Vec::new();
     collect_jsonl_recursive(&sessions_root, &mut files);
 
+    // Batch non-matching cursor updates into a single transaction (flushing even if a later file fails).
+    let mut skipped_cursors: Vec<(String, u64, i64, i64)> = Vec::new();
+    let mut first_err: Option<String> = None;
+
     for path in files {
         stats.files_scanned += 1;
-        ingest_codex_file(store, known_roots, &path, stats)?;
+        if let Err(e) = ingest_codex_file(
+            store,
+            known_roots,
+            &path,
+            cursors,
+            path_match_cache,
+            &mut skipped_cursors,
+            stats,
+        ) {
+            first_err = Some(e);
+            break;
+        }
+    }
+
+    if !skipped_cursors.is_empty() {
+        store
+            .conn()
+            .execute_batch("BEGIN")
+            .map_err(|e| format!("begin tx failed: {e}"))?;
+        let res = (|| -> Result<(), String> {
+            for (key, offset, mtime_ms, seq) in skipped_cursors {
+                save_cursor(store, &key, offset, mtime_ms, seq)?;
+                cursors.insert(key, (offset, mtime_ms, seq));
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                if let Err(e) = store.conn().execute_batch("COMMIT") {
+                    let _ = store.conn().execute_batch("ROLLBACK");
+                    return Err(format!("commit tx failed: {e}"));
+                }
+            }
+            Err(e) => {
+                let _ = store.conn().execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+    }
+    if let Some(e) = first_err {
+        return Err(e);
     }
     Ok(())
 }
@@ -399,59 +545,75 @@ fn collect_jsonl_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() {
-            collect_jsonl_recursive(&p, out);
-        } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-            out.push(p);
+        if let Ok(ft) = entry.file_type() {
+            if ft.is_dir() {
+                collect_jsonl_recursive(&p, out);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                out.push(p);
+            }
         }
     }
 }
 
-pub(crate) fn path_matches_project(cwd: &str, known_roots: &[PathBuf]) -> bool {
+pub(crate) fn path_matches_project_cached(
+    cwd: &str,
+    known_roots: &[PathBuf],
+    cache: &mut HashMap<String, bool>,
+) -> bool {
+    if let Some(&hit) = cache.get(cwd) {
+        return hit;
+    }
     let p = Path::new(cwd);
     let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    known_roots
+    let matched = known_roots
         .iter()
-        .any(|r| canon == *r || canon.starts_with(r))
+        .any(|r| canon == *r || canon.starts_with(r));
+    cache.insert(cwd.to_string(), matched);
+    matched
 }
 
 fn ingest_codex_file(
     store: &mut Store,
     known_roots: &[PathBuf],
     path: &Path,
+    cursors: &mut CursorMap,
+    path_match_cache: &mut HashMap<String, bool>,
+    skipped_cursors: &mut Vec<(String, u64, i64, i64)>,
     stats: &mut SyncStats,
 ) -> Result<(), String> {
     let Some((mtime_ms, len)) = file_mtime_and_len(path) else {
         return Ok(());
     };
     let key = path.to_string_lossy().to_string();
-    let (start_offset, prev_mtime, prev_seq) = get_cursor(store, &key).unwrap_or((0, 0, 0));
+    let (start_offset, prev_mtime, prev_seq) = cursors.get(&key).copied().unwrap_or((0, 0, 0));
     if start_offset == len && prev_mtime == mtime_ms {
         return Ok(());
     }
 
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    let mut reader = BufReader::new(file);
+    let Ok(file) = File::open(path) else {
+        return Ok(());
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
 
     // Always peek line 0 for session_meta to verify this file belongs to our project.
     let mut first_line = String::new();
-    let first_n = reader
-        .read_line(&mut first_line)
-        .map_err(|e| e.to_string())?;
+    let Ok(first_n) = reader.read_line(&mut first_line) else {
+        return Ok(());
+    };
     if first_n == 0 || !first_line.ends_with('\n') {
         return Ok(());
     }
     let Ok(meta) = serde_json::from_str::<Value>(first_line.trim()) else {
-        save_cursor(store, &key, len, mtime_ms, prev_seq)?;
+        skipped_cursors.push((key, len, mtime_ms, prev_seq));
         return Ok(());
     };
     let payload = meta.get("payload");
     let cwd = payload.and_then(|p| p.get("cwd")).and_then(Value::as_str);
     let matches = cwd
-        .map(|c| path_matches_project(c, known_roots))
+        .map(|c| path_matches_project_cached(c, known_roots, path_match_cache))
         .unwrap_or(false);
     if !matches {
-        save_cursor(store, &key, len, mtime_ms, prev_seq)?;
+        skipped_cursors.push((key, len, mtime_ms, prev_seq));
         return Ok(());
     }
 
@@ -483,10 +645,8 @@ fn ingest_codex_file(
     } else {
         (start_offset, prev_seq)
     };
-    if seek_to > first_n as u64 {
-        reader
-            .seek(SeekFrom::Start(seek_to))
-            .map_err(|e| e.to_string())?;
+    if seek_to > first_n as u64 && reader.seek(SeekFrom::Start(seek_to)).is_err() {
+        return Ok(());
     }
 
     store
@@ -498,10 +658,17 @@ fn ingest_codex_file(
         let mut offset = seek_to;
         let mut line = String::new();
         let mut added_here = 0usize;
+        let mut session_ensured = false;
+        let mut session_max_ts = 0i64;
+        let mut session_thread_id: Option<String> = None;
+        let mut session_title: Option<String> = None;
+        let mut session_dirty = false;
 
         loop {
             line.clear();
-            let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+            let Ok(n) = reader.read_line(&mut line) else {
+                break;
+            };
             if n == 0 {
                 break;
             }
@@ -514,110 +681,129 @@ fn ingest_codex_file(
             if trimmed.is_empty() {
                 continue;
             }
+            // Fast pre-filter: only response_item lines produce events.
+            if !trimmed.contains("\"response_item\"") {
+                continue;
+            }
             let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
                 continue;
             };
 
-            let ts = parse_iso_ms(val.get("timestamp").and_then(Value::as_str)).unwrap_or(mtime_ms);
             let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind != "response_item" {
+                continue;
+            }
+            let ts = parse_iso_ms(val.get("timestamp").and_then(Value::as_str)).unwrap_or(mtime_ms);
             let Some(p) = val.get("payload") else {
                 continue;
             };
 
             let mut thread_id: Option<String> = None;
-            let parsed: Option<(String, Option<String>, String, Option<String>)> = match kind {
-                "response_item" => {
-                    let ptype = p.get("type").and_then(Value::as_str).unwrap_or("");
-                    match ptype {
-                        "message" => {
-                            let role = p.get("role").and_then(Value::as_str).unwrap_or("");
-                            if role == "user" || role == "assistant" {
-                                let raw = extract_codex_text(p.get("content"));
-                                let text = if role == "user" {
-                                    let (t, tid) = clean_user_prompt(&raw);
-                                    thread_id = tid;
-                                    t
-                                } else {
-                                    raw
-                                };
-                                if text.trim().is_empty() {
-                                    None
-                                } else {
-                                    Some((role.to_string(), None, text, None))
-                                }
-                            } else {
-                                None
-                            }
+            let ptype = p.get("type").and_then(Value::as_str).unwrap_or("");
+            let parsed: Option<(String, Option<String>, String, Option<String>)> = match ptype {
+                "message" => {
+                    let role = p.get("role").and_then(Value::as_str).unwrap_or("");
+                    if role == "user" || role == "assistant" {
+                        let raw = extract_codex_text(p.get("content"));
+                        let text = if role == "user" {
+                            let (t, tid) = clean_user_prompt(&raw);
+                            thread_id = tid;
+                            t
+                        } else {
+                            raw
+                        };
+                        if text.trim().is_empty() {
+                            None
+                        } else {
+                            Some((role.to_string(), None, text, None))
                         }
-                        "function_call" => {
-                            let name = p.get("name").and_then(Value::as_str).map(str::to_string);
-                            let args = p.get("arguments").and_then(Value::as_str).unwrap_or("");
-                            let files = serde_json::from_str::<Value>(args)
-                                .ok()
-                                .and_then(|v| extract_file_paths_from_json(&v));
-                            Some((
-                                "tool_call".to_string(),
-                                name.clone(),
-                                format!("{}: {}", name.as_deref().unwrap_or("tool"), args),
-                                files,
-                            ))
-                        }
-                        "custom_tool_call" => {
-                            let name = p.get("name").and_then(Value::as_str).map(str::to_string);
-                            let input_val = p.get("input");
-                            let input_str = match input_val {
-                                Some(Value::String(s)) => s.clone(),
-                                Some(other) => other.to_string(),
-                                None => String::new(),
-                            };
-                            let files = input_val
-                                .and_then(|v| match v {
-                                    Value::String(s) => serde_json::from_str::<Value>(s).ok(),
-                                    other => Some(other.clone()),
-                                })
-                                .and_then(|v| extract_file_paths_from_json(&v));
-                            Some((
-                                "tool_call".to_string(),
-                                name.clone(),
-                                format!("{}: {}", name.as_deref().unwrap_or("tool"), input_str),
-                                files,
-                            ))
-                        }
-                        "function_call_output" | "custom_tool_call_output" => {
-                            let out = extract_codex_text(p.get("output"));
-                            if out.is_empty() {
-                                None
-                            } else {
-                                Some(("tool_result".to_string(), None, out, None))
-                            }
-                        }
-                        _ => None,
+                    } else {
+                        None
+                    }
+                }
+                "function_call" => {
+                    let name = p.get("name").and_then(Value::as_str).map(str::to_string);
+                    let args = p.get("arguments").and_then(Value::as_str).unwrap_or("");
+                    let files = serde_json::from_str::<Value>(args)
+                        .ok()
+                        .and_then(|v| extract_file_paths_from_json(&v));
+                    Some((
+                        "tool_call".to_string(),
+                        name.clone(),
+                        format!("{}: {}", name.as_deref().unwrap_or("tool"), args),
+                        files,
+                    ))
+                }
+                "custom_tool_call" => {
+                    let name = p.get("name").and_then(Value::as_str).map(str::to_string);
+                    let input_val = p.get("input");
+                    let input_str = match input_val {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(other) => other.to_string(),
+                        None => String::new(),
+                    };
+                    let files = input_val
+                        .and_then(|v| match v {
+                            Value::String(s) => serde_json::from_str::<Value>(s).ok(),
+                            other => Some(other.clone()),
+                        })
+                        .and_then(|v| extract_file_paths_from_json(&v));
+                    Some((
+                        "tool_call".to_string(),
+                        name.clone(),
+                        format!("{}: {}", name.as_deref().unwrap_or("tool"), input_str),
+                        files,
+                    ))
+                }
+                "function_call_output" | "custom_tool_call_output" => {
+                    let out = extract_codex_text(p.get("output"));
+                    if out.is_empty() {
+                        None
+                    } else {
+                        Some(("tool_result".to_string(), None, out, None))
                     }
                 }
                 _ => None,
             };
 
             if let Some((ev_role, tool_name, text, files)) = parsed {
-                let auto_title = if ev_role == "user" {
+                let auto_title = if ev_role == "user" && session_title.is_none() {
                     let t = first_line_title(&text);
-                    if t.is_empty() {
-                        None
-                    } else {
-                        Some(t)
-                    }
+                    if t.is_empty() { None } else { Some(t) }
                 } else {
                     None
                 };
-                store.upsert_session(
-                    &sid,
-                    thread_id.as_deref(),
-                    "codex",
-                    branch.as_deref(),
-                    git_sha.as_deref(),
-                    ts,
-                    auto_title.as_deref(),
-                    false,
-                )?;
+                if !session_ensured {
+                    store.upsert_session(
+                        &sid,
+                        thread_id.as_deref(),
+                        "codex",
+                        branch.as_deref(),
+                        git_sha.as_deref(),
+                        ts,
+                        auto_title.as_deref(),
+                        false,
+                    )?;
+                    session_ensured = true;
+                    session_max_ts = ts;
+                    session_thread_id = thread_id;
+                    session_title = auto_title;
+                } else {
+                    if ts > session_max_ts {
+                        session_max_ts = ts;
+                        session_dirty = true;
+                    }
+                    if let Some(tid) = thread_id {
+                        if session_thread_id.as_deref() != Some(tid.as_str()) {
+                            session_thread_id = Some(tid);
+                            session_dirty = true;
+                        }
+                    }
+                    if session_title.is_none() && auto_title.is_some() {
+                        session_title = auto_title;
+                        session_dirty = true;
+                    }
+                }
                 store.append_event(
                     &sid,
                     Some(next_seq),
@@ -632,7 +818,21 @@ fn ingest_codex_file(
             }
         }
 
+        if session_dirty {
+            store.upsert_session(
+                &sid,
+                session_thread_id.as_deref(),
+                "codex",
+                branch.as_deref(),
+                git_sha.as_deref(),
+                session_max_ts,
+                session_title.as_deref(),
+                false,
+            )?;
+        }
+
         save_cursor(store, &key, offset, mtime_ms, next_seq)?;
+        cursors.insert(key, (offset, mtime_ms, next_seq));
         Ok(added_here)
     })();
 
@@ -806,8 +1006,9 @@ mod tests {
         fs::write(&log_path, format!("{part1}\n{part2_a}")).unwrap();
 
         let mut store = Store::open(&db_path).unwrap();
+        let mut cursors = CursorMap::new();
         let mut stats = SyncStats::default();
-        ingest_claude_file(&mut store, &log_path, &mut stats).unwrap();
+        ingest_claude_file(&mut store, &log_path, &mut cursors, &mut stats).unwrap();
         assert_eq!(stats.events_added, 1);
 
         // Now flush the rest of line 2.
@@ -816,7 +1017,7 @@ mod tests {
         drop(f);
 
         let mut stats2 = SyncStats::default();
-        ingest_claude_file(&mut store, &log_path, &mut stats2).unwrap();
+        ingest_claude_file(&mut store, &log_path, &mut cursors, &mut stats2).unwrap();
         assert_eq!(stats2.events_added, 1);
 
         let evs = store.read_session("s1", 0, 10, 4096).unwrap();
@@ -844,9 +1045,21 @@ mod tests {
         fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
 
         let mut store = Store::open(&db_path).unwrap();
+        let mut cursors = CursorMap::new();
+        let mut match_cache = HashMap::new();
+        let mut skipped = Vec::new();
         let mut stats = SyncStats::default();
         let roots = vec![fs::canonicalize(&base).unwrap_or(base.clone())];
-        ingest_codex_file(&mut store, &roots, &log_path, &mut stats).unwrap();
+        ingest_codex_file(
+            &mut store,
+            &roots,
+            &log_path,
+            &mut cursors,
+            &mut match_cache,
+            &mut skipped,
+            &mut stats,
+        )
+        .unwrap();
 
         // Injected `# AGENTS.md instructions` user message is stripped; 3 real events remain.
         assert_eq!(stats.events_added, 3);
@@ -889,9 +1102,10 @@ mod tests {
         .unwrap();
 
         let mut store = Store::open(&db_path).unwrap();
+        let mut cursors = CursorMap::new();
         let mut stats = SyncStats::default();
-        ingest_claude_file(&mut store, &parent_log, &mut stats).unwrap();
-        ingest_claude_file(&mut store, &sub_log, &mut stats).unwrap();
+        ingest_claude_file(&mut store, &parent_log, &mut cursors, &mut stats).unwrap();
+        ingest_claude_file(&mut store, &sub_log, &mut cursors, &mut stats).unwrap();
 
         assert_eq!(stats.events_added, 2);
         let parent_evs = store.read_session("p1", 0, 5, 4096).unwrap();
@@ -936,5 +1150,70 @@ mod tests {
             tid2.as_deref(),
             Some("46471924-ea15-444b-9ffe-9a8be44dc53b")
         );
+    }
+
+    #[test]
+    fn session_branch_updates_to_latest_mid_session() {
+        let base = env::temp_dir().join(format!("rem-sync-branch-{}", now_ms()));
+        fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("rem.db");
+        let log_path = base.join("sess.jsonl");
+
+        let lines = [
+            r#"{"type":"user","sessionId":"s-br","gitBranch":"main","sentAtMs":1000,"message":{"role":"user","content":"Start on main"}}"#,
+            r#"{"type":"assistant","sessionId":"s-br","gitBranch":"feat/new","sentAtMs":2000,"message":{"role":"assistant","content":"Switched branch"}}"#,
+        ];
+        fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let mut store = Store::open(&db_path).unwrap();
+        let mut cursors = CursorMap::new();
+        let mut stats = SyncStats::default();
+        ingest_claude_file(&mut store, &log_path, &mut cursors, &mut stats).unwrap();
+
+        let sessions = store
+            .list_sessions(Some("feat/new"), None, None, None, 10)
+            .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].branch.as_deref(), Some("feat/new"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_codex_file_does_not_abort_remaining_sync() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = env::temp_dir().join(format!("rem-sync-unreadable-{}", now_ms()));
+        let proj = base.join("proj");
+        let codex_dir = base.join(".codex/sessions/2026/12/05");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&codex_dir).unwrap();
+        let db_path = base.join("rem.db");
+
+        let bad_file = codex_dir.join("01-unreadable.jsonl");
+        let good_file = codex_dir.join("02-good.jsonl");
+        let proj_str = fs::canonicalize(&proj).unwrap().to_string_lossy().to_string();
+        fs::write(&bad_file, "secret\n").unwrap();
+        fs::set_permissions(&bad_file, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(
+            &good_file,
+            format!(
+                "{}\n{}\n",
+                format!(r#"{{"type":"session_meta","payload":{{"id":"c-good","cwd":"{proj_str}"}}}}"#),
+                r#"{"type":"response_item","timestamp":"2026-12-05T10:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Still synced"}]}}"#
+            ),
+        )
+        .unwrap();
+
+        let mut store = Store::open(&db_path).unwrap();
+        let mut cursors = CursorMap::new();
+        let mut match_cache = HashMap::new();
+        let mut stats = SyncStats::default();
+        let roots = vec![fs::canonicalize(&proj).unwrap()];
+        sync_codex(&mut store, &roots, &base, &mut cursors, &mut match_cache, &mut stats).unwrap();
+        assert_eq!(stats.events_added, 1);
+
+        let _ = fs::set_permissions(&bad_file, fs::Permissions::from_mode(0o644));
+        let _ = fs::remove_dir_all(&base);
     }
 }

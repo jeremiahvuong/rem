@@ -11,10 +11,11 @@
 use crate::db::{now_ms, Store};
 use crate::sync::{
     clean_user_prompt, extract_file_paths_from_json, file_mtime_and_len, first_line_title,
-    get_cursor, path_matches_project, save_cursor, SyncStats,
+    path_matches_project_cached, save_cursor, CursorMap, SyncStats,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -27,10 +28,24 @@ const STATUS_DONE: i64 = 3;
 
 type Event = (String, Option<String>, String, Option<String>); // (role, tool_name, text, files)
 
+#[cfg(test)]
 pub fn sync_antigravity(
     store: &mut Store,
     known_roots: &[PathBuf],
     home: &Path,
+    stats: &mut SyncStats,
+) -> Result<(), String> {
+    let mut cursors = store.load_all_cursors();
+    let mut match_cache = HashMap::new();
+    sync_antigravity_with_cache(store, known_roots, home, &mut cursors, &mut match_cache, stats)
+}
+
+pub(crate) fn sync_antigravity_with_cache(
+    store: &mut Store,
+    known_roots: &[PathBuf],
+    home: &Path,
+    cursors: &mut CursorMap,
+    path_match_cache: &mut HashMap<String, bool>,
     stats: &mut SyncStats,
 ) -> Result<(), String> {
     for dir in data_dirs(home) {
@@ -45,13 +60,13 @@ pub fn sync_antigravity(
             let in_project = uris
                 .iter()
                 .filter_map(|u| u.strip_prefix("file://"))
-                .any(|p| path_matches_project(&p.replace("%20", " "), known_roots));
+                .any(|p| path_matches_project_cached(&p.replace("%20", " "), known_roots, path_match_cache));
             if !in_project {
                 continue;
             }
             stats.files_scanned += 1;
             let db = dir.join("conversations").join(format!("{id}.db"));
-            ingest_conversation(store, &db, &id, &title, stats)?;
+            ingest_conversation(store, &db, &id, &title, cursors, stats)?;
         }
     }
     Ok(())
@@ -100,6 +115,7 @@ fn ingest_conversation(
     db: &Path,
     id: &str,
     title: &str,
+    cursors: &mut CursorMap,
     stats: &mut SyncStats,
 ) -> Result<(), String> {
     // Writes land in `-wal` first, so the newest of the two mtimes tells us if anything changed.
@@ -115,7 +131,7 @@ fn ingest_conversation(
     let key = db.to_string_lossy().to_string();
     // For Antigravity the cursor's byte_offset column holds the next step idx to read.
     // Re-check files modified within the last 2s to avoid missing same-ms status flips.
-    let (start_idx, prev_mtime, mut next_seq) = get_cursor(store, &key).unwrap_or((0, 0, 0));
+    let (start_idx, prev_mtime, mut next_seq) = cursors.get(&key).copied().unwrap_or((0, 0, 0));
     if prev_mtime == mtime && now_ms().saturating_sub(mtime) >= 2_000 {
         return Ok(());
     }
@@ -141,6 +157,12 @@ fn ingest_conversation(
         let mut next_idx = start_idx as i64;
         let mut added = 0usize;
         let mut stopped_on_running = false;
+        let mut session_ensured = false;
+        let mut session_max_ts = 0i64;
+        let mut session_thread_id: Option<String> = None;
+        let mut session_auto_title: Option<String> = None;
+        let mut session_dirty = false;
+
         while let Ok(Some(row)) = rows.next() {
             let (Ok(idx), Ok(step_type), Ok(status)) =
                 (row.get::<_, i64>(0), row.get::<_, i64>(1), row.get::<_, i64>(2))
@@ -154,12 +176,12 @@ fn ingest_conversation(
             }
             next_idx = idx + 1;
             let payload: Vec<u8> = row.get::<_, Option<Vec<u8>>>(3).ok().flatten().unwrap_or_default();
-            let (events, thread_id) = step_events(step_type, &payload);
+            let (events, thread_id, created_secs) = step_events_and_ts(step_type, &payload);
             if events.is_empty() && thread_id.is_none() {
                 continue;
             }
-            let ts = pb_varint(&payload, &[5, 1, 1]).map_or(mtime, |s| s as i64 * 1000);
-            let auto_title = if title.is_none() {
+            let ts = created_secs.map_or(mtime, |s| s as i64 * 1000);
+            let auto_title = if title.is_none() && session_auto_title.is_none() {
                 events
                     .iter()
                     .find(|(r, _, _, _)| r == "user")
@@ -168,11 +190,32 @@ fn ingest_conversation(
             } else {
                 None
             };
-            let (sess_title, overwrite) = match title {
-                Some(t) => (Some(t), true),
-                None => (auto_title.as_deref(), false),
-            };
-            store.upsert_session(id, thread_id.as_deref(), "antigravity", None, None, ts, sess_title, overwrite)?;
+            if !session_ensured {
+                let (sess_title, overwrite) = match title {
+                    Some(t) => (Some(t), true),
+                    None => (auto_title.as_deref(), false),
+                };
+                store.upsert_session(id, thread_id.as_deref(), "antigravity", None, None, ts, sess_title, overwrite)?;
+                session_ensured = true;
+                session_max_ts = ts;
+                session_thread_id = thread_id;
+                session_auto_title = auto_title;
+            } else {
+                if ts > session_max_ts {
+                    session_max_ts = ts;
+                    session_dirty = true;
+                }
+                if let Some(tid) = thread_id {
+                    if session_thread_id.as_deref() != Some(tid.as_str()) {
+                        session_thread_id = Some(tid);
+                        session_dirty = true;
+                    }
+                }
+                if session_auto_title.is_none() && auto_title.is_some() {
+                    session_auto_title = auto_title;
+                    session_dirty = true;
+                }
+            }
             for (role, tool_name, text, files) in events {
                 store.append_event(
                     id,
@@ -187,9 +230,26 @@ fn ingest_conversation(
                 added += 1;
             }
         }
+        if session_dirty {
+            let (sess_title, overwrite) = match title {
+                Some(t) => (Some(t), true),
+                None => (session_auto_title.as_deref(), false),
+            };
+            store.upsert_session(
+                id,
+                session_thread_id.as_deref(),
+                "antigravity",
+                None,
+                None,
+                session_max_ts,
+                sess_title,
+                overwrite,
+            )?;
+        }
         // When stopped on a running step, save mtime=0 so the next sync re-checks even within the same ms.
         let cursor_mtime = if stopped_on_running { 0 } else { mtime };
         save_cursor(store, &key, next_idx as u64, cursor_mtime, next_seq)?;
+        cursors.insert(key, (next_idx as u64, cursor_mtime, next_seq));
         Ok(added)
     })();
 
@@ -212,45 +272,174 @@ fn ingest_conversation(
     }
 }
 
+#[cfg(test)]
 fn step_events(step_type: i64, p: &[u8]) -> (Vec<Event>, Option<String>) {
-    let mut out: Vec<Event> = Vec::new();
-    let mut thread_id: Option<String> = None;
-    match step_type {
-        STEP_USER => {
-            if let Some(t) = pb_str(p, &[19, 2]) {
-                let (cleaned, tid) = clean_user_prompt(&t);
-                thread_id = tid;
-                out.push(("user".into(), None, cleaned, None));
-            }
-        }
-        STEP_MODEL => {
-            if let Some(t) = pb_str(p, &[20, 1]) {
-                out.push(("assistant".into(), None, t, None));
-            }
-            for call in pb_bytes(p, &[20, 7]) {
-                let name = pb_str(call, &[2]).unwrap_or_else(|| "tool".into());
-                let args = pb_str(call, &[3]).unwrap_or_default();
-                let files = serde_json::from_str::<Value>(&args)
-                    .ok()
-                    .and_then(|v| extract_file_paths_from_json(&v));
-                out.push(("tool_call".into(), Some(name.clone()), format!("{name}: {args}"), files));
-            }
-        }
-        STEP_TOOL => {
-            if let Some(t) = pb_str(p, &[140, 2, 1]) {
-                // e.g. "type.googleapis.com/exa.cortex.core.tools.RunCommand" -> "RunCommand"
-                let tool = pb_str(p, &[140, 2, 6, 1])
-                    .and_then(|u| u.rsplit('.').next().map(str::to_string));
-                out.push(("tool_result".into(), tool, t, None));
-            }
-        }
-        _ => {}
-    }
-    out.retain(|e| !e.2.trim().is_empty());
-    (out, thread_id)
+    let (ev, tid, _) = step_events_and_ts(step_type, p);
+    (ev, tid)
 }
 
-// --- Minimal schema-less protobuf reader -------------------------------------------------------
+/// Single-pass extraction of both timestamp (5.1.1) and step-type payload without intermediate Vecs.
+fn step_events_and_ts(step_type: i64, p: &[u8]) -> (Vec<Event>, Option<String>, Option<u64>) {
+    let mut out: Vec<Event> = Vec::new();
+    let mut thread_id: Option<String> = None;
+    let mut created_secs: Option<u64> = None;
+    let mut user_seen = false;
+    let mut reply_seen = false;
+    let mut tool_res_text: Option<&str> = None;
+    let mut tool_url: Option<&str> = None;
+
+    for (field, wire, _, data) in PbIter::new(p) {
+        if wire != 2 {
+            continue;
+        }
+        if field == 5 && created_secs.is_none() {
+            for (f1, w1, _, d1) in PbIter::new(data) {
+                if f1 == 1 && w1 == 2 {
+                    for (f2, w2, v2, _) in PbIter::new(d1) {
+                        if f2 == 1 && w2 == 0 {
+                            created_secs = Some(v2);
+                            break;
+                        }
+                    }
+                    if created_secs.is_some() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        match (step_type, field) {
+            (STEP_USER, 19) if !user_seen => {
+                if let Some(t) = pb_first_str(data, 2) {
+                    let (cleaned, tid) = clean_user_prompt(t);
+                    thread_id = tid;
+                    out.push(("user".into(), None, cleaned, None));
+                    user_seen = true;
+                }
+            }
+            (STEP_MODEL, 20) => {
+                for (f, w, _, d) in PbIter::new(data) {
+                    if w != 2 {
+                        continue;
+                    }
+                    if f == 1 && !reply_seen {
+                        if let Ok(s) = std::str::from_utf8(d) {
+                            if !s.is_empty() {
+                                out.push(("assistant".into(), None, s.to_string(), None));
+                                reply_seen = true;
+                            }
+                        }
+                    } else if f == 7 {
+                        let mut name: Option<&str> = None;
+                        let mut args: Option<&str> = None;
+                        for (cf, cw, _, cd) in PbIter::new(d) {
+                            if cw != 2 {
+                                continue;
+                            }
+                            if cf == 2 && name.is_none() {
+                                name = std::str::from_utf8(cd).ok().filter(|s| !s.is_empty());
+                            } else if cf == 3 && args.is_none() {
+                                args = std::str::from_utf8(cd).ok().filter(|s| !s.is_empty());
+                            }
+                        }
+                        let name_s = name.unwrap_or("tool");
+                        let args_s = args.unwrap_or("");
+                        let files = serde_json::from_str::<Value>(args_s)
+                            .ok()
+                            .and_then(|v| extract_file_paths_from_json(&v));
+                        out.push((
+                            "tool_call".into(),
+                            Some(name_s.to_string()),
+                            format!("{name_s}: {args_s}"),
+                            files,
+                        ));
+                    }
+                }
+            }
+            (STEP_TOOL, 140) => {
+                for (f, w, _, d) in PbIter::new(data) {
+                    if f == 2 && w == 2 {
+                        for (tf, tw, _, td) in PbIter::new(d) {
+                            if tw != 2 {
+                                continue;
+                            }
+                            if tf == 1 && tool_res_text.is_none() {
+                                tool_res_text = std::str::from_utf8(td).ok().filter(|s| !s.is_empty());
+                            } else if tf == 6 && tool_url.is_none() {
+                                tool_url = pb_first_str(td, 1);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = tool_res_text {
+        let tool = tool_url.and_then(|u| u.rsplit('.').next().map(str::to_string));
+        out.push(("tool_result".into(), tool, t.to_string(), None));
+    }
+    out.retain(|e| !e.2.trim().is_empty());
+    (out, thread_id, created_secs)
+}
+
+// --- Zero-allocation schema-less protobuf iterator ---------------------------------------------
+
+struct PbIter<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> PbIter<'a> {
+    fn new(b: &'a [u8]) -> Self {
+        Self { b, i: 0 }
+    }
+}
+
+impl<'a> Iterator for PbIter<'a> {
+    type Item = (u64, u64, u64, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.i < self.b.len() {
+            let key = varint(self.b, &mut self.i)?;
+            let (field, wire) = (key >> 3, key & 7);
+            match wire {
+                0 => {
+                    let v = varint(self.b, &mut self.i)?;
+                    return Some((field, wire, v, &self.b[..0]));
+                }
+                1 => {
+                    self.i = self.i.checked_add(8)?;
+                }
+                5 => {
+                    self.i = self.i.checked_add(4)?;
+                }
+                2 => {
+                    let n = varint(self.b, &mut self.i)?;
+                    let end = self.i.checked_add(n as usize).filter(|&e| e <= self.b.len())?;
+                    let slice = &self.b[self.i..end];
+                    self.i = end;
+                    return Some((field, wire, 0, slice));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+}
+
+fn pb_first_str(b: &[u8], target_field: u64) -> Option<&str> {
+    for (field, wire, _, data) in PbIter::new(b) {
+        if field == target_field && wire == 2 {
+            if let Ok(s) = std::str::from_utf8(data) {
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
+}
 
 fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
     let mut r = 0u64;
@@ -265,61 +454,29 @@ fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
     None
 }
 
-/// Top-level fields of a message as (field number, wire type, varint value, bytes value).
-/// Stops quietly at malformed input and returns what it parsed so far.
-fn pb_fields(b: &[u8]) -> Vec<(u64, u64, u64, &[u8])> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        let Some(key) = varint(b, &mut i) else { break };
-        let (field, wire) = (key >> 3, key & 7);
-        match wire {
-            0 => match varint(b, &mut i) {
-                Some(v) => out.push((field, wire, v, &b[..0])),
-                None => break,
-            },
-            1 => i += 8,
-            5 => i += 4,
-            2 => {
-                let Some(n) = varint(b, &mut i) else { break };
-                let Some(end) = i.checked_add(n as usize).filter(|&e| e <= b.len()) else {
-                    break;
-                };
-                out.push((field, wire, 0, &b[i..end]));
-                i = end;
-            }
-            _ => break,
-        }
-    }
-    out
-}
-
-/// Every length-delimited value at `path`, following repeated fields at each level.
-fn pb_bytes<'a>(b: &'a [u8], path: &[u64]) -> Vec<&'a [u8]> {
-    let Some((&first, rest)) = path.split_first() else {
-        return vec![b];
-    };
-    pb_fields(b)
-        .into_iter()
-        .filter(|f| f.0 == first && f.1 == 2)
-        .flat_map(|f| pb_bytes(f.3, rest))
-        .collect()
-}
-
-fn pb_str(b: &[u8], path: &[u64]) -> Option<String> {
-    pb_bytes(b, path)
-        .into_iter()
-        .find_map(|v| std::str::from_utf8(v).ok().filter(|s| !s.is_empty()))
-        .map(str::to_string)
-}
-
+#[cfg(test)]
 fn pb_varint(b: &[u8], path: &[u64]) -> Option<u64> {
     let (&last, parent) = path.split_last()?;
-    pb_bytes(b, parent)
-        .into_iter()
-        .flat_map(pb_fields)
-        .find(|f| f.0 == last && f.1 == 0)
-        .map(|f| f.2)
+    let mut cur = vec![b];
+    for &seg in parent {
+        let mut next = Vec::new();
+        for slice in cur {
+            for (f, w, _, d) in PbIter::new(slice) {
+                if f == seg && w == 2 {
+                    next.push(d);
+                }
+            }
+        }
+        cur = next;
+    }
+    for slice in cur {
+        for (f, w, v, _) in PbIter::new(slice) {
+            if f == last && w == 0 {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -389,6 +546,18 @@ mod tests {
 
         // Garbage never panics.
         assert!(step_events(STEP_MODEL, &[0xff, 0xff, 0x07, 0x12, 0x80]).0.is_empty());
+
+        // Repeated top-level fields must not produce duplicate user/assistant/tool_result events.
+        let dup_user = [ld(19, &ld(2, b"first")), ld(19, &ld(2, b"second"))].concat();
+        assert_eq!(step_events(STEP_USER, &dup_user).0.len(), 1);
+        let dup_model = [ld(20, &ld(1, b"r1")), ld(20, &ld(1, b"r2"))].concat();
+        assert_eq!(step_events(STEP_MODEL, &dup_model).0.len(), 1);
+        let dup_tool = [
+            ld(140, &ld(2, &ld(1, b"out1"))),
+            ld(140, &ld(2, &ld(1, b"out2"))),
+        ]
+        .concat();
+        assert_eq!(step_events(STEP_TOOL, &dup_tool).0.len(), 1);
     }
 
     #[test]

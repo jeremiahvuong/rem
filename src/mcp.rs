@@ -1,4 +1,4 @@
-use crate::db::{now_ms, read_only_query, Store};
+use crate::db::{now_ms, Store};
 use crate::project::ProjectContext;
 use crate::sync::sync_project_transcripts;
 use serde_json::{json, Value};
@@ -6,8 +6,24 @@ use std::collections::HashMap;
 use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-type ProjectCache = HashMap<PathBuf, (ProjectContext, Store)>;
+const SYNC_DEBOUNCE: Duration = Duration::from_millis(1500);
+
+struct CachedProject {
+    ctx: ProjectContext,
+    store: Store,
+    last_sync: Option<Instant>,
+}
+
+type ProjectCache = HashMap<PathBuf, CachedProject>;
+
+#[derive(Copy, Clone)]
+enum SyncMode {
+    Skip,
+    Debounced,
+    Force,
+}
 
 pub fn run_mcp_server() -> Result<(), String> {
     let stdin = io::stdin();
@@ -132,7 +148,7 @@ fn tool_definitions() -> Value {
                     "thread_id": { "type": "string", "description": "Filter by shared T3 thread_id across handed-off provider sessions." },
                     "since_hours": { "type": "number", "description": "Only return sessions updated within the last N hours." },
                     "limit": { "type": "integer", "description": "Max sessions to return (default 20, max 200)." },
-                    "sync": { "type": "boolean", "description": "Run incremental transcript sync before reading (default true)." }
+                    "sync": { "type": "boolean", "description": "Run incremental transcript sync before reading. When omitted, syncs if >1.5s since last sync; set true to force an immediate sync or false to skip." }
                 }
             }
         },
@@ -150,7 +166,7 @@ fn tool_definitions() -> Value {
                     "file": { "type": "string", "description": "Filter to events touching a file path substring." },
                     "since_hours": { "type": "number" },
                     "limit": { "type": "integer", "description": "Max hits to return (default 15, max 100)." },
-                    "sync": { "type": "boolean", "description": "Run incremental transcript sync before searching (default true)." }
+                    "sync": { "type": "boolean", "description": "Run incremental transcript sync before searching. When omitted, syncs if >1.5s since last sync; set true to force an immediate sync or false to skip." }
                 }
             }
         },
@@ -166,7 +182,7 @@ fn tool_definitions() -> Value {
                     "end_seq": { "type": "integer", "description": "Last sequence number inclusive for session_id, or end index for thread_id (default start_seq + 20)." },
                     "max_chars_per_event": { "type": "integer", "description": "Truncate individual events above this byte count (default 4000)." },
                     "project_dir": { "type": "string" },
-                    "sync": { "type": "boolean" }
+                    "sync": { "type": "boolean", "description": "Run incremental transcript sync before reading (debounced 1.5s when omitted; true forces sync, false skips)." }
                 }
             }
         },
@@ -180,7 +196,7 @@ fn tool_definitions() -> Value {
                     "sql": { "type": "string", "description": "Read-only SQL SELECT or WITH statement." },
                     "max_rows": { "type": "integer", "description": "Max rows to return (default 100, max 500)." },
                     "project_dir": { "type": "string" },
-                    "sync": { "type": "boolean" }
+                    "sync": { "type": "boolean", "description": "Run incremental transcript sync before reading (debounced 1.5s when omitted; true forces sync, false skips)." }
                 }
             }
         },
@@ -217,8 +233,8 @@ fn cache_key(args: &Value) -> PathBuf {
 fn get_or_open<'a>(
     cache: &'a mut ProjectCache,
     args: &Value,
-    should_sync: bool,
-) -> Result<&'a mut (ProjectContext, Store), String> {
+    sync_mode: SyncMode,
+) -> Result<&'a mut CachedProject, String> {
     let key = cache_key(args);
     if !cache.contains_key(&key) {
         let ctx = ProjectContext::resolve(Some(&key))?;
@@ -230,21 +246,41 @@ fn get_or_open<'a>(
             ));
         }
         let store = Store::open(&ctx.db_path)?;
-        cache.insert(key.clone(), (ctx, store));
+        cache.insert(
+            key.clone(),
+            CachedProject {
+                ctx,
+                store,
+                last_sync: None,
+            },
+        );
     }
     let entry = cache.get_mut(&key).unwrap();
+    let should_sync = match sync_mode {
+        SyncMode::Skip => false,
+        SyncMode::Force => true,
+        SyncMode::Debounced => entry
+            .last_sync
+            .map(|t| t.elapsed() >= SYNC_DEBOUNCE)
+            .unwrap_or(true),
+    };
     if should_sync {
-        let _ = sync_project_transcripts(&mut entry.1, &mut entry.0);
+        let _ = sync_project_transcripts(&mut entry.store, &mut entry.ctx);
+        entry.last_sync = Some(Instant::now());
     }
     Ok(entry)
 }
 
 fn dispatch_tool(cache: &mut ProjectCache, name: &str, args: &Value) -> Result<String, String> {
-    let do_sync = args.get("sync").and_then(Value::as_bool).unwrap_or(true);
+    let sync_mode = match args.get("sync").and_then(Value::as_bool) {
+        Some(false) => SyncMode::Skip,
+        Some(true) => SyncMode::Force,
+        None => SyncMode::Debounced,
+    };
 
     match name {
         "memory_list_sessions" => {
-            let (ctx, store) = get_or_open(cache, args, do_sync)?;
+            let entry = get_or_open(cache, args, sync_mode)?;
             let branch = args.get("branch").and_then(Value::as_str);
             let agent = args.get("agent").and_then(Value::as_str);
             let thread_id = args.get("thread_id").and_then(Value::as_str);
@@ -253,20 +289,22 @@ fn dispatch_tool(cache: &mut ProjectCache, name: &str, args: &Value) -> Result<S
                 .and_then(Value::as_f64)
                 .map(|h| now_ms() - (h * 3_600_000.0) as i64);
             let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(20);
-            let sessions = store.list_sessions(branch, agent, thread_id, since_ms, limit)?;
+            let sessions = entry
+                .store
+                .list_sessions(branch, agent, thread_id, since_ms, limit)?;
             let out = json!({
-                "db_path": ctx.db_path,
-                "canonical_root": ctx.canonical_root,
+                "db_path": entry.ctx.db_path,
+                "canonical_root": entry.ctx.canonical_root,
                 "sessions": sessions
             });
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            serde_json::to_string(&out).map_err(|e| e.to_string())
         }
         "memory_search" => {
             let query = args
                 .get("query")
                 .and_then(Value::as_str)
                 .ok_or("missing required argument: query")?;
-            let (ctx, store) = get_or_open(cache, args, do_sync)?;
+            let entry = get_or_open(cache, args, sync_mode)?;
             let branch = args.get("branch").and_then(Value::as_str);
             let role = args.get("role").and_then(Value::as_str);
             let file = args.get("file").and_then(Value::as_str);
@@ -275,13 +313,15 @@ fn dispatch_tool(cache: &mut ProjectCache, name: &str, args: &Value) -> Result<S
                 .and_then(Value::as_f64)
                 .map(|h| now_ms() - (h * 3_600_000.0) as i64);
             let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(15);
-            let hits = store.search(query, branch, role, file, since_ms, limit)?;
+            let hits = entry
+                .store
+                .search(query, branch, role, file, since_ms, limit)?;
             let out = json!({
-                "db_path": ctx.db_path,
+                "db_path": entry.ctx.db_path,
                 "query": query,
                 "hits": hits
             });
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            serde_json::to_string(&out).map_err(|e| e.to_string())
         }
         "memory_read" => {
             let session_id = args.get("session_id").and_then(Value::as_str);
@@ -289,7 +329,7 @@ fn dispatch_tool(cache: &mut ProjectCache, name: &str, args: &Value) -> Result<S
             if session_id.is_none() && thread_id.is_none() {
                 return Err("missing required argument: session_id or thread_id".to_string());
             }
-            let (_, store) = get_or_open(cache, args, do_sync)?;
+            let entry = get_or_open(cache, args, sync_mode)?;
             let start_seq = args.get("start_seq").and_then(Value::as_i64).unwrap_or(0);
             let end_seq = args
                 .get("end_seq")
@@ -301,9 +341,11 @@ fn dispatch_tool(cache: &mut ProjectCache, name: &str, args: &Value) -> Result<S
                 .unwrap_or(4000) as usize;
             let events = if let Some(tid) = thread_id {
                 let limit = (end_seq - start_seq + 1).max(1);
-                store.read_thread(tid, start_seq, limit, max_chars)?
+                entry.store.read_thread(tid, start_seq, limit, max_chars)?
             } else {
-                store.read_session(session_id.unwrap(), start_seq, end_seq, max_chars)?
+                entry
+                    .store
+                    .read_session(session_id.unwrap(), start_seq, end_seq, max_chars)?
             };
             let out = json!({
                 "session_id": session_id,
@@ -312,29 +354,29 @@ fn dispatch_tool(cache: &mut ProjectCache, name: &str, args: &Value) -> Result<S
                 "end_seq": end_seq,
                 "events": events
             });
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            serde_json::to_string(&out).map_err(|e| e.to_string())
         }
         "memory_query" => {
             let sql = args
                 .get("sql")
                 .and_then(Value::as_str)
                 .ok_or("missing required argument: sql")?;
-            let (ctx, _) = get_or_open(cache, args, do_sync)?;
+            let entry = get_or_open(cache, args, sync_mode)?;
             let max_rows = args.get("max_rows").and_then(Value::as_u64).unwrap_or(100) as usize;
-            let rows = read_only_query(&ctx.db_path, sql, max_rows)?;
+            let rows = entry.store.query_read_only(sql, max_rows)?;
             let out = json!({
                 "row_count": rows.len(),
                 "rows": rows
             });
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            serde_json::to_string(&out).map_err(|e| e.to_string())
         }
         "memory_append" => {
             let content = args
                 .get("content")
                 .and_then(Value::as_str)
                 .ok_or("missing required argument: content")?;
-            let (ctx, store) = get_or_open(cache, args, false)?;
-            ctx.refresh_git_head();
+            let entry = get_or_open(cache, args, SyncMode::Skip)?;
+            entry.ctx.refresh_git_head();
             let role = args
                 .get("role")
                 .and_then(Value::as_str)
@@ -345,7 +387,7 @@ fn dispatch_tool(cache: &mut ProjectCache, name: &str, args: &Value) -> Result<S
             let day_bucket = ts / 86_400_000;
             let default_sid = format!(
                 "manual-{}-{}",
-                ctx.branch.as_deref().unwrap_or("local"),
+                entry.ctx.branch.as_deref().unwrap_or("local"),
                 day_bucket
             );
             let session_id = args
@@ -364,17 +406,17 @@ fn dispatch_tool(cache: &mut ProjectCache, name: &str, args: &Value) -> Result<S
                 })
                 .filter(|s| !s.is_empty());
 
-            store.upsert_session(
+            entry.store.upsert_session(
                 session_id,
                 args.get("thread_id").and_then(Value::as_str),
                 agent,
-                ctx.branch.as_deref(),
-                ctx.git_sha.as_deref(),
+                entry.ctx.branch.as_deref(),
+                entry.ctx.git_sha.as_deref(),
                 ts,
                 title,
                 title.is_some(),
             )?;
-            let seq = store.append_event(
+            let seq = entry.store.append_event(
                 session_id,
                 None,
                 ts,
@@ -386,12 +428,12 @@ fn dispatch_tool(cache: &mut ProjectCache, name: &str, args: &Value) -> Result<S
 
             let out = json!({
                 "ok": true,
-                "db_path": ctx.db_path,
+                "db_path": entry.ctx.db_path,
                 "session_id": session_id,
                 "seq": seq,
                 "role": role
             });
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+            serde_json::to_string(&out).map_err(|e| e.to_string())
         }
         other => Err(format!("unknown tool: {other}")),
     }

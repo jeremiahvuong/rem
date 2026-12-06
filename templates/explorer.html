@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rem explorer</title>
+<style>
+  :root {
+    --bg: #ffffff; --bg2: #f7f7f8; --border: #e4e4e7; --fg: #18181b; --muted: #71717a;
+    --accent: #2563eb; --accent-bg: #eff6ff; --pill-bg: #f4f4f5; --code-bg: #f4f4f5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111113; --bg2: #18181b; --border: #27272a; --fg: #f4f4f5; --muted: #a1a1aa;
+      --accent: #60a5fa; --accent-bg: #1e293b; --pill-bg: #27272a; --code-bg: #1c1c20;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); height: 100vh; display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--bg2); flex-wrap: wrap; }
+  header h1 { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: -0.01em; }
+  .meta { color: var(--muted); font-size: 12px; }
+  .search-wrap { display: flex; gap: 6px; flex: 1; min-width: 240px; max-width: 520px; }
+  input[type=text], textarea { width: 100%; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; }
+  button { padding: 5px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--fg); font: 12px/1.2 inherit; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.active { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); font-weight: 500; }
+  .roles { display: flex; gap: 4px; flex-wrap: wrap; }
+  main { flex: 1; display: grid; grid-template-columns: 300px 1fr; min-height: 0; }
+  aside { border-right: 1px solid var(--border); overflow-y: auto; background: var(--bg2); }
+  section { overflow-y: auto; padding: 14px 18px; }
+  .sess { padding: 10px 12px; border-bottom: 1px solid var(--border); cursor: pointer; }
+  .sess:hover { background: var(--bg); }
+  .sess.selected { background: var(--accent-bg); border-left: 3px solid var(--accent); padding-left: 9px; }
+  .sess-title { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 3px; }
+  .tags { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; font-size: 11px; color: var(--muted); }
+  .pill { display: inline-block; padding: 1px 6px; border-radius: 999px; background: var(--pill-bg); font-size: 11px; }
+  .pill.thread { color: var(--accent); background: var(--accent-bg); cursor: pointer; }
+  .event { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 10px; overflow: hidden; }
+  .event-head { display: flex; justify-content: space-between; gap: 8px; padding: 6px 10px; background: var(--bg2); border-bottom: 1px solid var(--border); font-size: 11px; color: var(--muted); }
+  .event-body { margin: 0; padding: 10px 12px; white-space: pre-wrap; word-break: break-word; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--code-bg); max-height: 360px; overflow: auto; }
+  .hit { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; cursor: pointer; }
+  .hit:hover { border-color: var(--accent); }
+  .hit-snip { margin-top: 4px; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; }
+  .sql-box { display: none; margin-bottom: 14px; }
+  .sql-box.open { display: block; }
+  table { width: 100%; border-collapse: collapse; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; margin-top: 8px; }
+  th, td { border: 1px solid var(--border); padding: 5px 8px; text-align: left; vertical-align: top; max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
+  th { background: var(--bg2); }
+  .empty { color: var(--muted); padding: 24px 0; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>rem</h1>
+  <span id="meta" class="meta">loading…</span>
+  <div class="search-wrap">
+    <input id="q" type="text" placeholder="FTS5 search (Enter)…">
+    <button id="btn-search">Search</button>
+  </div>
+  <div class="roles" id="roles">
+    <button data-role="" class="active">all</button>
+    <button data-role="user">user</button>
+    <button data-role="assistant">assistant</button>
+    <button data-role="tool_call">commands</button>
+    <button data-role="tool_result">results</button>
+    <button data-role="handoff">handoff</button>
+  </div>
+  <button id="btn-sql">SQL</button>
+  <button id="btn-sync">Sync</button>
+</header>
+<main>
+  <aside id="sessions"></aside>
+  <section>
+    <div id="sql-box" class="sql-box">
+      <textarea id="sql-input" rows="3">SELECT s.agent, e.role, e.tool_name, substr(e.content, 1, 120) AS preview FROM events e JOIN sessions s USING(session_id) ORDER BY e.ts DESC LIMIT 30;</textarea>
+      <div style="margin-top:6px;display:flex;gap:8px;align-items:center">
+        <button id="btn-run-sql">Run read-only SQL</button>
+        <span id="sql-status" class="meta"></span>
+      </div>
+      <div id="sql-out"></div>
+    </div>
+    <div id="view"></div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let activeRole = "";
+let selectedKey = null;
+
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
+const fmtTs = (ms) => ms ? new Date(ms).toLocaleString() : "";
+
+async function api(url, opts) {
+  const r = await fetch(url, opts);
+  const data = await r.json();
+  if (!r.ok || data.error) throw new Error(data.error || r.statusText);
+  return data;
+}
+
+async function loadInfo() {
+  const info = await api("/api/info");
+  $("meta").textContent = `${info.project_root.split("/").pop()} · ${info.stats.sessions} sessions · ${info.stats.events} events`;
+}
+
+async function loadSessions() {
+  const sessions = await api("/api/sessions");
+  const el = $("sessions");
+  if (!sessions.length) { el.innerHTML = `<div class="empty">No sessions yet</div>`; return; }
+  el.innerHTML = sessions.map(s => `
+    <div class="sess ${selectedKey === "s:" + s.session_id ? "selected" : ""}" data-sid="${esc(s.session_id)}">
+      <div class="sess-title">${esc(s.title || s.session_id)}</div>
+      <div class="tags">
+        <span class="pill">${esc(s.agent)}</span>
+        ${s.branch ? `<span class="pill">${esc(s.branch)}</span>` : ""}
+        <span>${s.event_count} ev</span>
+        ${s.thread_id ? `<span class="pill thread" data-tid="${esc(s.thread_id)}" title="Read full handed-off thread">thread</span>` : ""}
+      </div>
+    </div>
+  `).join("");
+  el.querySelectorAll(".sess").forEach(node => {
+    node.onclick = (e) => {
+      const tid = e.target?.dataset?.tid;
+      if (tid) { e.stopPropagation(); openThread(tid); return; }
+      openSession(node.dataset.sid);
+    };
+  });
+}
+
+function renderEvents(header, events) {
+  const filtered = activeRole ? events.filter(e => e.role === activeRole) : events;
+  if (!filtered.length) {
+    $("view").innerHTML = `<div class="meta" style="margin-bottom:10px">${header}</div><div class="empty">No matching events</div>`;
+    return;
+  }
+  $("view").innerHTML = `<div class="meta" style="margin-bottom:10px">${header} (${filtered.length} events)</div>` +
+    filtered.map(e => `
+      <div class="event" id="seq-${e.seq}">
+        <div class="event-head">
+          <span><strong>#${e.seq} ${esc(e.role)}</strong>${e.tool_name ? ` · ${esc(e.tool_name)}` : ""}${e.files_touched ? ` · ${esc(e.files_touched)}` : ""}</span>
+          <span>${fmtTs(e.ts)}</span>
+        </div>
+        <pre class="event-body">${esc(e.content)}</pre>
+      </div>
+    `).join("");
+}
+
+async function openSession(sid, focusSeq) {
+  selectedKey = "s:" + sid;
+  await loadSessions();
+  const start = focusSeq != null ? Math.max(0, focusSeq - 10) : 0;
+  const end = focusSeq != null ? focusSeq + 30 : 200;
+  const data = await api(`/api/read?session_id=${encodeURIComponent(sid)}&start=${start}&end=${end}`);
+  renderEvents(`Session <code>${esc(sid)}</code>`, data.events);
+  if (focusSeq != null) {
+    const target = document.getElementById("seq-" + focusSeq);
+    if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+}
+
+async function openThread(tid) {
+  selectedKey = "t:" + tid;
+  await loadSessions();
+  const data = await api(`/api/read?thread_id=${encodeURIComponent(tid)}&start=0&end=200`);
+  renderEvents(`Thread <code>${esc(tid)}</code> (all handed-off providers)`, data.events);
+}
+
+async function runSearch() {
+  const q = $("q").value.trim();
+  if (!q) return;
+  selectedKey = null;
+  const url = `/api/search?q=${encodeURIComponent(q)}${activeRole ? `&role=${encodeURIComponent(activeRole)}` : ""}`;
+  const hits = await api(url);
+  if (!hits.length) { $("view").innerHTML = `<div class="empty">No FTS5 hits for "${esc(q)}"</div>`; return; }
+  $("view").innerHTML = `<div class="meta" style="margin-bottom:10px">${hits.length} hits for <code>${esc(q)}</code></div>` +
+    hits.map(h => `
+      <div class="hit" data-sid="${esc(h.session_id)}" data-seq="${h.seq}">
+        <div class="tags">
+          <span class="pill">${esc(h.agent)}</span>
+          <span class="pill">${esc(h.role)}${h.tool_name ? `:${esc(h.tool_name)}` : ""}</span>
+          <span>#${h.seq}</span>
+          <span>${fmtTs(h.ts)}</span>
+          ${h.thread_id ? `<span class="pill thread" data-tid="${esc(h.thread_id)}">thread</span>` : ""}
+        </div>
+        <div class="hit-snip">${esc(h.snippet)}</div>
+      </div>
+    `).join("");
+  $("view").querySelectorAll(".hit").forEach(node => {
+    node.onclick = (e) => {
+      const tid = e.target?.dataset?.tid;
+      if (tid) { e.stopPropagation(); openThread(tid); return; }
+      openSession(node.dataset.sid, Number(node.dataset.seq));
+    };
+  });
+}
+
+$("roles").querySelectorAll("button").forEach(btn => {
+  btn.onclick = () => {
+    $("roles").querySelectorAll("button").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    activeRole = btn.dataset.role;
+    if ($("q").value.trim()) runSearch();
+    else if (selectedKey?.startsWith("s:")) openSession(selectedKey.slice(2));
+    else if (selectedKey?.startsWith("t:")) openThread(selectedKey.slice(2));
+  };
+});
+$("btn-search").onclick = runSearch;
+$("q").onkeydown = (e) => { if (e.key === "Enter") runSearch(); };
+$("btn-sql").onclick = () => { $("sql-box").classList.toggle("open"); $("btn-sql").classList.toggle("active"); };
+$("btn-run-sql").onclick = async () => {
+  $("sql-status").textContent = "running…";
+  try {
+    const rows = await api("/api/sql", { method: "POST", body: $("sql-input").value });
+    $("sql-status").textContent = `${rows.length} rows`;
+    if (!rows.length) { $("sql-out").innerHTML = `<div class="empty">0 rows</div>`; return; }
+    const cols = Object.keys(rows[0]);
+    $("sql-out").innerHTML = `<table><thead><tr>${cols.map(c => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>` +
+      rows.map(r => `<tr>${cols.map(c => `<td>${esc(r[c])}</td>`).join("")}</tr>`).join("") + `</tbody></table>`;
+  } catch (err) {
+    $("sql-status").textContent = err.message;
+  }
+};
+$("btn-sync").onclick = async () => {
+  $("btn-sync").textContent = "Syncing…";
+  try { await api("/api/sync", { method: "POST" }); await loadInfo(); await loadSessions(); }
+  finally { $("btn-sync").textContent = "Sync"; }
+};
+
+(async () => {
+  await loadInfo();
+  await loadSessions();
+  const first = document.querySelector(".sess");
+  if (first) openSession(first.dataset.sid);
+})();
+</script>
+</body>
+</html>

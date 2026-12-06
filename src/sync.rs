@@ -1,0 +1,940 @@
+use crate::db::Store;
+use crate::project::ProjectContext;
+use rusqlite::params;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::env;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+#[derive(Debug, Default, Serialize)]
+pub struct SyncStats {
+    pub files_scanned: usize,
+    pub files_ingested: usize,
+    pub events_added: usize,
+}
+
+pub fn sync_project_transcripts(
+    store: &mut Store,
+    ctx: &mut ProjectContext,
+) -> Result<SyncStats, String> {
+    let Ok(home) = env::var("HOME") else {
+        return Ok(SyncStats::default());
+    };
+    let home = PathBuf::from(home);
+    ctx.refresh_worktrees();
+    let known_roots = store.record_and_load_roots(&ctx.worktree_roots);
+    let mut stats = SyncStats::default();
+
+    sync_claude_code(store, &known_roots, &home, &mut stats)?;
+    sync_codex(store, &known_roots, &home, &mut stats)?;
+    crate::antigravity::sync_antigravity(store, &known_roots, &home, &mut stats)?;
+
+    Ok(stats)
+}
+
+pub(crate) fn file_mtime_and_len(path: &Path) -> Option<(i64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime_ms = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_millis() as i64;
+    Some((mtime_ms, meta.len()))
+}
+
+pub(crate) fn get_cursor(store: &Store, file_path: &str) -> Option<(u64, i64, i64)> {
+    store
+        .conn()
+        .query_row(
+            "SELECT byte_offset, mtime_ms, next_seq FROM ingest_cursors WHERE file_path = ?1",
+            params![file_path],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .ok()
+}
+
+pub(crate) fn save_cursor(
+    store: &Store,
+    file_path: &str,
+    byte_offset: u64,
+    mtime_ms: i64,
+    next_seq: i64,
+) -> Result<(), String> {
+    store
+        .conn()
+        .execute(
+            "INSERT INTO ingest_cursors (file_path, byte_offset, mtime_ms, next_seq)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(file_path) DO UPDATE SET
+               byte_offset = excluded.byte_offset,
+               mtime_ms = excluded.mtime_ms,
+               next_seq = excluded.next_seq",
+            params![file_path, byte_offset as i64, mtime_ms, next_seq],
+        )
+        .map_err(|e| format!("save_cursor failed: {e}"))?;
+    Ok(())
+}
+
+/// Claude Code encodes project paths by replacing any non-alphanumeric char (other than `-`) with `-`.
+fn encode_claude_project_dir(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn sync_claude_code(
+    store: &mut Store,
+    known_roots: &[PathBuf],
+    home: &Path,
+    stats: &mut SyncStats,
+) -> Result<(), String> {
+    let projects_root = home.join(".claude/projects");
+    if !projects_root.is_dir() {
+        return Ok(());
+    }
+
+    let mut dirs_to_check = BTreeSet::new();
+    for root in known_roots {
+        let candidate = projects_root.join(encode_claude_project_dir(root));
+        if candidate.is_dir() {
+            dirs_to_check.insert(candidate);
+        }
+    }
+
+    let mut files = Vec::new();
+    for dir in dirs_to_check {
+        collect_jsonl_recursive(&dir, &mut files);
+    }
+
+    for path in files {
+        stats.files_scanned += 1;
+        ingest_claude_file(store, &path, stats)?;
+    }
+    Ok(())
+}
+
+fn ingest_claude_file(store: &mut Store, path: &Path, stats: &mut SyncStats) -> Result<(), String> {
+    let Some((mtime_ms, len)) = file_mtime_and_len(path) else {
+        return Ok(());
+    };
+    let key = path.to_string_lossy().to_string();
+    let (start_offset, prev_mtime, prev_seq) = get_cursor(store, &key).unwrap_or((0, 0, 0));
+    if start_offset == len && prev_mtime == mtime_ms {
+        return Ok(());
+    }
+    let (seek_to, mut next_seq) = if len < start_offset {
+        (0, 0)
+    } else {
+        (start_offset, prev_seq)
+    };
+
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(seek_to))
+        .map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(file);
+
+    let fallback_sid = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("claude-session")
+        .to_string();
+
+    store
+        .conn()
+        .execute_batch("BEGIN")
+        .map_err(|e| format!("begin tx failed: {e}"))?;
+
+    let result: Result<(u64, usize), String> = (|| {
+        let mut line = String::new();
+        let mut offset = seek_to;
+        let mut added_here = 0usize;
+
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            // Don't consume a half-written trailing line; wait until the writer flushes '\n'.
+            if !line.ends_with('\n') {
+                break;
+            }
+            offset += n as u64;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+
+            let base_sid = val
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .unwrap_or(&fallback_sid);
+            // Subagent files share their parent's sessionId; namespace with agentId to avoid seq collisions.
+            let sid = match val.get("agentId").and_then(Value::as_str) {
+                Some(aid) if !aid.is_empty() => format!("{base_sid}:subagent:{aid}"),
+                _ => base_sid.to_string(),
+            };
+
+            let branch = val.get("gitBranch").and_then(Value::as_str);
+            let ts = val
+                .get("sentAtMs")
+                .and_then(Value::as_i64)
+                .or_else(|| parse_iso_ms(val.get("timestamp").and_then(Value::as_str)))
+                .unwrap_or(mtime_ms);
+
+            let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind == "custom-title" {
+                if let Some(title) = val.get("customTitle").and_then(Value::as_str) {
+                    store.upsert_session(
+                        &sid,
+                        None,
+                        "claude-code",
+                        branch,
+                        None,
+                        ts,
+                        Some(title),
+                        true,
+                    )?;
+                }
+                continue;
+            }
+
+            if kind != "user" && kind != "assistant" {
+                continue;
+            }
+
+            let Some(msg) = val.get("message") else {
+                continue;
+            };
+            let msg_role = msg.get("role").and_then(Value::as_str).unwrap_or(kind);
+            let content_val = msg.get("content");
+
+            let extracted = extract_claude_content(msg_role, content_val);
+            if extracted.is_empty() {
+                continue;
+            }
+
+            // Clean user prompts once, extracting any T3 handoff thread_id and stripping replay bloat.
+            let mut thread_id: Option<String> = None;
+            let mut cleaned = Vec::with_capacity(extracted.len());
+            for (ev_role, tool_name, raw_text, files) in extracted {
+                let text = if ev_role == "user" {
+                    let (t, tid) = clean_user_prompt(&raw_text);
+                    if thread_id.is_none() {
+                        thread_id = tid;
+                    }
+                    t
+                } else {
+                    raw_text
+                };
+                if !text.trim().is_empty() {
+                    cleaned.push((ev_role, tool_name, text, files));
+                }
+            }
+            if cleaned.is_empty() && thread_id.is_none() {
+                continue;
+            }
+
+            // Only derive an automatic title from actual user text, never from tool_result blocks.
+            let auto_title = cleaned
+                .iter()
+                .find(|(r, _, _, _)| r == "user")
+                .map(|(_, _, text, _)| first_line_title(text))
+                .filter(|t| !t.is_empty());
+
+            store.upsert_session(
+                &sid,
+                thread_id.as_deref(),
+                "claude-code",
+                branch,
+                None,
+                ts,
+                auto_title.as_deref(),
+                false,
+            )?;
+
+            for (ev_role, tool_name, text, files) in cleaned {
+                store.append_event(
+                    &sid,
+                    Some(next_seq),
+                    ts,
+                    &ev_role,
+                    tool_name.as_deref(),
+                    &text,
+                    files.as_deref(),
+                )?;
+                next_seq += 1;
+                added_here += 1;
+            }
+        }
+
+        save_cursor(store, &key, offset, mtime_ms, next_seq)?;
+        Ok((offset, added_here))
+    })();
+
+    match result {
+        Ok((_, added_here)) => {
+            if let Err(e) = store.conn().execute_batch("COMMIT") {
+                let _ = store.conn().execute_batch("ROLLBACK");
+                return Err(format!("commit tx failed: {e}"));
+            }
+            if added_here > 0 {
+                stats.files_ingested += 1;
+                stats.events_added += added_here;
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = store.conn().execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+fn extract_claude_content(
+    msg_role: &str,
+    content: Option<&Value>,
+) -> Vec<(String, Option<String>, String, Option<String>)> {
+    let Some(content) = content else {
+        return Vec::new();
+    };
+    if let Some(s) = content.as_str() {
+        return vec![(msg_role.to_string(), None, s.to_string(), None)];
+    }
+    let Some(arr) = content.as_array() else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for block in arr {
+        let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+        match btype {
+            "text" => {
+                if let Some(t) = block.get("text").and_then(Value::as_str) {
+                    out.push((msg_role.to_string(), None, t.to_string(), None));
+                }
+            }
+            "tool_use" => {
+                let name = block
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let input = block.get("input").cloned().unwrap_or(Value::Null);
+                let files = extract_file_paths_from_json(&input);
+                let body = format!(
+                    "{}: {}",
+                    name.as_deref().unwrap_or("tool"),
+                    serde_json::to_string(&input).unwrap_or_default()
+                );
+                out.push(("tool_call".to_string(), name, body, files));
+            }
+            "tool_result" => {
+                let text = match block.get("content") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .filter_map(|i| i.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    Some(other) => other.to_string(),
+                    None => String::new(),
+                };
+                if !text.is_empty() {
+                    out.push(("tool_result".to_string(), None, text, None));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Codex stores transcripts under ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
+/// Line 0 is `{"type":"session_meta","payload":{"id":...,"cwd":...}}`.
+fn sync_codex(
+    store: &mut Store,
+    known_roots: &[PathBuf],
+    home: &Path,
+    stats: &mut SyncStats,
+) -> Result<(), String> {
+    let sessions_root = home.join(".codex/sessions");
+    if !sessions_root.is_dir() {
+        return Ok(());
+    }
+
+    let mut files = Vec::new();
+    collect_jsonl_recursive(&sessions_root, &mut files);
+
+    for path in files {
+        stats.files_scanned += 1;
+        ingest_codex_file(store, known_roots, &path, stats)?;
+    }
+    Ok(())
+}
+
+fn collect_jsonl_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_jsonl_recursive(&p, out);
+        } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            out.push(p);
+        }
+    }
+}
+
+pub(crate) fn path_matches_project(cwd: &str, known_roots: &[PathBuf]) -> bool {
+    let p = Path::new(cwd);
+    let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    known_roots
+        .iter()
+        .any(|r| canon == *r || canon.starts_with(r))
+}
+
+fn ingest_codex_file(
+    store: &mut Store,
+    known_roots: &[PathBuf],
+    path: &Path,
+    stats: &mut SyncStats,
+) -> Result<(), String> {
+    let Some((mtime_ms, len)) = file_mtime_and_len(path) else {
+        return Ok(());
+    };
+    let key = path.to_string_lossy().to_string();
+    let (start_offset, prev_mtime, prev_seq) = get_cursor(store, &key).unwrap_or((0, 0, 0));
+    if start_offset == len && prev_mtime == mtime_ms {
+        return Ok(());
+    }
+
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(file);
+
+    // Always peek line 0 for session_meta to verify this file belongs to our project.
+    let mut first_line = String::new();
+    let first_n = reader
+        .read_line(&mut first_line)
+        .map_err(|e| e.to_string())?;
+    if first_n == 0 || !first_line.ends_with('\n') {
+        return Ok(());
+    }
+    let Ok(meta) = serde_json::from_str::<Value>(first_line.trim()) else {
+        save_cursor(store, &key, len, mtime_ms, prev_seq)?;
+        return Ok(());
+    };
+    let payload = meta.get("payload");
+    let cwd = payload.and_then(|p| p.get("cwd")).and_then(Value::as_str);
+    let matches = cwd
+        .map(|c| path_matches_project(c, known_roots))
+        .unwrap_or(false);
+    if !matches {
+        save_cursor(store, &key, len, mtime_ms, prev_seq)?;
+        return Ok(());
+    }
+
+    let git_meta = payload.and_then(|p| p.get("git"));
+    let branch = git_meta
+        .and_then(|g| g.get("branch"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let git_sha = git_meta
+        .and_then(|g| g.get("commit_hash"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let sid = payload
+        .and_then(|p| p.get("id").or_else(|| p.get("session_id")))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("codex-session")
+                .to_string()
+        });
+
+    let (seek_to, mut next_seq) = if len < start_offset {
+        (first_n as u64, 0)
+    } else if start_offset < first_n as u64 {
+        (first_n as u64, prev_seq)
+    } else {
+        (start_offset, prev_seq)
+    };
+    if seek_to > first_n as u64 {
+        reader
+            .seek(SeekFrom::Start(seek_to))
+            .map_err(|e| e.to_string())?;
+    }
+
+    store
+        .conn()
+        .execute_batch("BEGIN")
+        .map_err(|e| format!("begin tx failed: {e}"))?;
+
+    let result: Result<usize, String> = (|| {
+        let mut offset = seek_to;
+        let mut line = String::new();
+        let mut added_here = 0usize;
+
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            // Don't consume a half-written trailing line; wait until '\n' arrives.
+            if !line.ends_with('\n') {
+                break;
+            }
+            offset += n as u64;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+
+            let ts = parse_iso_ms(val.get("timestamp").and_then(Value::as_str)).unwrap_or(mtime_ms);
+            let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
+            let Some(p) = val.get("payload") else {
+                continue;
+            };
+
+            let mut thread_id: Option<String> = None;
+            let parsed: Option<(String, Option<String>, String, Option<String>)> = match kind {
+                "response_item" => {
+                    let ptype = p.get("type").and_then(Value::as_str).unwrap_or("");
+                    match ptype {
+                        "message" => {
+                            let role = p.get("role").and_then(Value::as_str).unwrap_or("");
+                            if role == "user" || role == "assistant" {
+                                let raw = extract_codex_text(p.get("content"));
+                                let text = if role == "user" {
+                                    let (t, tid) = clean_user_prompt(&raw);
+                                    thread_id = tid;
+                                    t
+                                } else {
+                                    raw
+                                };
+                                if text.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some((role.to_string(), None, text, None))
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        "function_call" => {
+                            let name = p.get("name").and_then(Value::as_str).map(str::to_string);
+                            let args = p.get("arguments").and_then(Value::as_str).unwrap_or("");
+                            let files = serde_json::from_str::<Value>(args)
+                                .ok()
+                                .and_then(|v| extract_file_paths_from_json(&v));
+                            Some((
+                                "tool_call".to_string(),
+                                name.clone(),
+                                format!("{}: {}", name.as_deref().unwrap_or("tool"), args),
+                                files,
+                            ))
+                        }
+                        "custom_tool_call" => {
+                            let name = p.get("name").and_then(Value::as_str).map(str::to_string);
+                            let input_val = p.get("input");
+                            let input_str = match input_val {
+                                Some(Value::String(s)) => s.clone(),
+                                Some(other) => other.to_string(),
+                                None => String::new(),
+                            };
+                            let files = input_val
+                                .and_then(|v| match v {
+                                    Value::String(s) => serde_json::from_str::<Value>(s).ok(),
+                                    other => Some(other.clone()),
+                                })
+                                .and_then(|v| extract_file_paths_from_json(&v));
+                            Some((
+                                "tool_call".to_string(),
+                                name.clone(),
+                                format!("{}: {}", name.as_deref().unwrap_or("tool"), input_str),
+                                files,
+                            ))
+                        }
+                        "function_call_output" | "custom_tool_call_output" => {
+                            let out = extract_codex_text(p.get("output"));
+                            if out.is_empty() {
+                                None
+                            } else {
+                                Some(("tool_result".to_string(), None, out, None))
+                            }
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+
+            if let Some((ev_role, tool_name, text, files)) = parsed {
+                let auto_title = if ev_role == "user" {
+                    let t = first_line_title(&text);
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t)
+                    }
+                } else {
+                    None
+                };
+                store.upsert_session(
+                    &sid,
+                    thread_id.as_deref(),
+                    "codex",
+                    branch.as_deref(),
+                    git_sha.as_deref(),
+                    ts,
+                    auto_title.as_deref(),
+                    false,
+                )?;
+                store.append_event(
+                    &sid,
+                    Some(next_seq),
+                    ts,
+                    &ev_role,
+                    tool_name.as_deref(),
+                    &text,
+                    files.as_deref(),
+                )?;
+                next_seq += 1;
+                added_here += 1;
+            }
+        }
+
+        save_cursor(store, &key, offset, mtime_ms, next_seq)?;
+        Ok(added_here)
+    })();
+
+    match result {
+        Ok(added_here) => {
+            if let Err(e) = store.conn().execute_batch("COMMIT") {
+                let _ = store.conn().execute_batch("ROLLBACK");
+                return Err(format!("commit tx failed: {e}"));
+            }
+            if added_here > 0 {
+                stats.files_ingested += 1;
+                stats.events_added += added_here;
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = store.conn().execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+fn extract_codex_text(val: Option<&Value>) -> String {
+    let Some(val) = val else {
+        return String::new();
+    };
+    if let Some(s) = val.as_str() {
+        return s.to_string();
+    }
+    let Some(arr) = val.as_array() else {
+        return String::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            item.get("text")
+                .or_else(|| item.get("input_text"))
+                .or_else(|| item.get("output_text"))
+                .and_then(Value::as_str)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) fn extract_file_paths_from_json(val: &Value) -> Option<String> {
+    let obj = val.as_object()?;
+    let mut paths = Vec::new();
+    for key in [
+        "file_path",
+        "path",
+        "Path",
+        "TargetFile",
+        "filePath",
+        "filename",
+    ] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            if !s.is_empty() {
+                paths.push(s.to_string());
+            }
+        }
+    }
+    if paths.is_empty() {
+        None
+    } else {
+        Some(paths.join(" "))
+    }
+}
+
+/// Strip T3 harness wrappers (<t3_code_instructions> ... <user_request>...</user_request>),
+/// strip duplicated T3 provider context-handoff replay blocks (returning the T3 thread_id if present),
+/// and skip injected system-context user messages (# AGENTS.md instructions, <environment_context>).
+pub(crate) fn clean_user_prompt(text: &str) -> (String, Option<String>) {
+    let trimmed = text.trim();
+    // Only unwrap <user_request> when T3 actually wrapped the prompt (never mid-replay quotes).
+    let mut inner =
+        if trimmed.starts_with("<t3_code_instructions>") || trimmed.starts_with("<user_request>") {
+            trimmed
+                .split_once("<user_request>")
+                .and_then(|(_, rest)| rest.rsplit_once("</user_request>"))
+                .map(|(req, _)| req.trim())
+                .unwrap_or(trimmed)
+        } else {
+            trimmed
+        };
+
+    let mut thread_id = None;
+    if inner.starts_with("Context handoff (") {
+        thread_id = inner
+            .split_once("Thread: ")
+            .and_then(|(_, rest)| rest.split(|c: char| c == '.' || c.is_whitespace()).next())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some((_, msg)) = inner.rsplit_once("\nUser message:\n") {
+            inner = msg.trim();
+        }
+    }
+
+    if inner.starts_with("# AGENTS.md instructions") || inner.starts_with("<environment_context>") {
+        return (String::new(), thread_id);
+    }
+    (inner.to_string(), thread_id)
+}
+
+pub(crate) fn first_line_title(s: &str) -> String {
+    let line = s
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('<'))
+        .unwrap_or("");
+    let mut chars = line.chars();
+    let mut short: String = chars.by_ref().take(100).collect();
+    if chars.next().is_some() {
+        short.push_str("...");
+    }
+    short
+}
+
+/// Lightweight RFC3339 parser (YYYY-MM-DDTHH:MM:SS[.fff]Z) -> unix ms.
+fn parse_iso_ms(s: Option<&str>) -> Option<i64> {
+    let s = s?;
+    if s.len() < 19 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b'T' && b[10] != b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: i64 = s[5..7].parse().ok()?;
+    let day: i64 = s[8..10].parse().ok()?;
+    let hour: i64 = s[11..13].parse().ok()?;
+    let min: i64 = s[14..16].parse().ok()?;
+    let sec: i64 = s[17..19].parse().ok()?;
+
+    let days = days_from_civil(year, month, day);
+    let secs = days * 86_400 + hour * 3600 + min * 60 + sec;
+    Some(secs * 1000)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::now_ms;
+    use std::io::Write;
+
+    #[test]
+    fn half_written_line_is_preserved_until_newline() {
+        let base = env::temp_dir().join(format!("rem-sync-partial-{}", now_ms()));
+        fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("rem.db");
+        let log_path = base.join("sess.jsonl");
+
+        // Write one complete line and one partial line without trailing '\n'.
+        let part1 = r#"{"type":"user","sessionId":"s1","sentAtMs":1000,"message":{"role":"user","content":"Hello world"}}"#;
+        let part2_a = r#"{"type":"assistant","sessionId":"s1","sentAtMs":1001,"message":{"role":"assistant","content":"Partial "#;
+        let part2_b = "finished\"}}\n";
+
+        fs::write(&log_path, format!("{part1}\n{part2_a}")).unwrap();
+
+        let mut store = Store::open(&db_path).unwrap();
+        let mut stats = SyncStats::default();
+        ingest_claude_file(&mut store, &log_path, &mut stats).unwrap();
+        assert_eq!(stats.events_added, 1);
+
+        // Now flush the rest of line 2.
+        let mut f = fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+        f.write_all(part2_b.as_bytes()).unwrap();
+        drop(f);
+
+        let mut stats2 = SyncStats::default();
+        ingest_claude_file(&mut store, &log_path, &mut stats2).unwrap();
+        assert_eq!(stats2.events_added, 1);
+
+        let evs = store.read_session("s1", 0, 10, 4096).unwrap();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[1].content, "Partial finished");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn codex_ingests_custom_tool_call_and_array_output() {
+        let base = env::temp_dir().join(format!("rem-sync-codex-{}", now_ms()));
+        fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("rem.db");
+        let log_path = base.join("rollout.jsonl");
+
+        let proj_str = base.to_string_lossy().to_string();
+        let lines = [
+            format!(r#"{{"type":"session_meta","payload":{{"id":"codex-1","cwd":"{proj_str}","git":{{"branch":"feat/parser","commit_hash":"deadbeef1234"}}}}}}"#),
+            r##"{"type":"response_item","timestamp":"2026-12-05T10:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /repo"}]}}"##.to_string(),
+            r#"{"type":"response_item","timestamp":"2026-12-05T10:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix the parser bug"}]}}"#.to_string(),
+            r#"{"type":"response_item","timestamp":"2026-12-05T10:00:02Z","payload":{"type":"custom_tool_call","name":"exec","input":"cargo test"}}"#.to_string(),
+            r#"{"type":"response_item","timestamp":"2026-12-05T10:00:03Z","payload":{"type":"custom_tool_call_output","output":[{"type":"input_text","text":"test result: ok"}]}}"#.to_string(),
+        ];
+        fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let mut store = Store::open(&db_path).unwrap();
+        let mut stats = SyncStats::default();
+        let roots = vec![fs::canonicalize(&base).unwrap_or(base.clone())];
+        ingest_codex_file(&mut store, &roots, &log_path, &mut stats).unwrap();
+
+        // Injected `# AGENTS.md instructions` user message is stripped; 3 real events remain.
+        assert_eq!(stats.events_added, 3);
+        let sessions = store
+            .list_sessions(Some("feat/parser"), Some("codex"), None, None, 10)
+            .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].title.as_deref(), Some("Fix the parser bug"));
+        assert_eq!(sessions[0].git_sha.as_deref(), Some("deadbeef1234"));
+
+        let hits = store
+            .search("cargo test", None, Some("tool_call"), None, None, 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        let out_hits = store
+            .search("test result", None, Some("tool_result"), None, None, 10)
+            .unwrap();
+        assert_eq!(out_hits.len(), 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn claude_subagent_namespaces_session_id() {
+        let base = env::temp_dir().join(format!("rem-sync-subagent-{}", now_ms()));
+        fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("rem.db");
+        let parent_log = base.join("parent.jsonl");
+        let sub_log = base.join("agent-abc.jsonl");
+
+        fs::write(
+            &parent_log,
+            "{\"type\":\"user\",\"sessionId\":\"p1\",\"sentAtMs\":1000,\"message\":{\"role\":\"user\",\"content\":\"Parent turn\"}}\n",
+        )
+        .unwrap();
+        fs::write(
+            &sub_log,
+            "{\"type\":\"user\",\"sessionId\":\"p1\",\"agentId\":\"abc\",\"sentAtMs\":1001,\"message\":{\"role\":\"user\",\"content\":\"Subagent turn\"}}\n",
+        )
+        .unwrap();
+
+        let mut store = Store::open(&db_path).unwrap();
+        let mut stats = SyncStats::default();
+        ingest_claude_file(&mut store, &parent_log, &mut stats).unwrap();
+        ingest_claude_file(&mut store, &sub_log, &mut stats).unwrap();
+
+        assert_eq!(stats.events_added, 2);
+        let parent_evs = store.read_session("p1", 0, 5, 4096).unwrap();
+        let sub_evs = store.read_session("p1:subagent:abc", 0, 5, 4096).unwrap();
+        assert_eq!(parent_evs.len(), 1);
+        assert_eq!(sub_evs.len(), 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn encodes_claude_project_dir_for_spaces_and_underscores() {
+        assert_eq!(
+            encode_claude_project_dir(Path::new("/Users/jv/my_repo.v2/foo bar")),
+            "-Users-jv-my-repo-v2-foo-bar"
+        );
+    }
+
+    #[test]
+    fn first_line_title_skips_markup_and_truncates() {
+        assert_eq!(first_line_title("\n<system>\n  Hello"), "Hello");
+        assert_eq!(first_line_title(&"b".repeat(100)), "b".repeat(100));
+        assert_eq!(
+            first_line_title(&"a".repeat(101)),
+            format!("{}...", "a".repeat(100))
+        );
+        assert_eq!(first_line_title(""), "");
+    }
+
+    #[test]
+    fn strips_t3_context_handoff_and_extracts_thread_id() {
+        let raw = "<t3_code_instructions>stuff</t3_code_instructions>\n<user_request>\nContext handoff (delta_since_target_last_seen):\nProvider context handoff. Thread: 46471924-ea15-444b-9ffe-9a8be44dc53b. Covered app runs: 1-2.\n[Historical assistant] huge replay\n\nUser message:\nFix the bug\n</user_request>";
+        let (cleaned, tid) = clean_user_prompt(raw);
+        assert_eq!(cleaned, "Fix the bug");
+        assert_eq!(tid.as_deref(), Some("46471924-ea15-444b-9ffe-9a8be44dc53b"));
+
+        // Claude handoff (no outer <t3_code_instructions>) whose replay quotes <user_request> tags.
+        let claude_handoff = "Context handoff (delta_since_target_last_seen):\nProvider context handoff. Thread: 46471924-ea15-444b-9ffe-9a8be44dc53b.\n[Historical assistant] strips <user_request>foo</user_request> tags\n\nUser message:\nReview code";
+        let (cleaned2, tid2) = clean_user_prompt(claude_handoff);
+        assert_eq!(cleaned2, "Review code");
+        assert_eq!(
+            tid2.as_deref(),
+            Some("46471924-ea15-444b-9ffe-9a8be44dc53b")
+        );
+    }
+}

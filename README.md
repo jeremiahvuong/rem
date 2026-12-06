@@ -1,0 +1,44 @@
+# Rem
+
+Rem is a thin, low-latency, single-binary Rust MCP server for shared project memory backed by **SQLite WAL + FTS5**.
+
+Inspired by Hatchery's [_The bitter lesson for agent memory_](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory): instead of lossy write-time fact extraction or wikis, `rem` keeps an immutable append-only log of raw turns and lets agents query it with FTS5 and read-only SQL.
+
+Specifically made in mind for [T3 Code](https://t3.codes/), however works with vanilla CLI Claude Code, Antigravity, and Codex.
+
+## Architecture
+
+<img src="figures/architecture.svg" alt="rem ingestion and shared SQLite WAL + FTS5 architecture" style="display:block;width:100%">
+
+- **Opt-in per project across git worktrees:** only `rem init` creates `<git-common-dir>/rem.db` (shared by all worktrees, invisible to `git status`; falls back to `~/.local/share/rem/<slug>-<hash>.db` for non-git dirs).
+- **Lazy incremental sync:** on read, ingests new turns from **Claude Code** (including subagents), **Codex**, and **Antigravity** (T3 provider + CLI), skipping unchanged files via `mtime + cursor`.
+- **Clean & redact:** strips T3 harness wrappers and duplicate handoff replays (extracting `thread_id`), redacts common secrets, and caps oversized blobs.
+
+## MCP
+
+<img src="figures/query_flow.svg" alt="Progressive disclosure query flow" style="display:block;width:100%">
+
+### Agent Tools:
+
+- `memory_list_sessions` — orient on recent sessions, branches, and `thread_id`s
+- `memory_search` — FTS5 BM25 search returning ranked snippets (`session_id`, `thread_id`, `seq`)
+- `memory_read` — read verbatim turns by `session_id` (`start_seq..=end_seq`) or chronologically across a handed-off `thread_id`
+- `memory_query` — read-only SQLite `SELECT`/`WITH` escape hatch (2s timeout)
+- `memory_append` — append an explicit `handoff`, `decision`, or `note`
+
+## Build & Setup
+
+```bash
+cargo build --release
+ln -sf "$(pwd)/target/release/rem" /usr/local/bin/rem
+```
+
+Register once as a global MCP server in T3 Code (`command`: `/Users/jv/workplace/rem/target/release/rem`, `args`: `["mcp"]`), then opt in per project:
+
+```bash
+cd /path/to/project
+rem init
+rem explorer   # optional local web UI for sessions, commands, search & read-only SQL
+```
+
+`rem init` creates `<git-common-dir>/rem.db`, syncs existing transcripts, installs `.agents/skills/rem/SKILL.md` (Antigravity + Codex) with a `.claude/skills/rem` symlink (Claude Code), and adds the `rem` section to `AGENTS.md` (pass `--no-skill` or `--no-agents` to skip either).

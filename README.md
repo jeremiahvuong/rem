@@ -26,6 +26,17 @@ Specifically made in mind for [T3 Code](https://t3.codes/), however works with v
 - `memory_query` — read-only SQLite `SELECT`/`WITH` escape hatch (2s timeout)
 - `memory_append` — append an explicit `handoff`, `decision`, or `note`
 
+## Explorer
+
+```bash
+rem explorer [dir] [--port N] [--no-open]   # alias: rem ui
+```
+
+Starts a zero-dependency local web UI (`127.0.0.1`) to browse project memory directly in your browser:
+- Browse sessions across Claude Code, Codex, and Antigravity, or click **thread** to view a handed-off T3 thread chronologically.
+- Instant FTS5 search with role filters (`user`, `assistant`, `commands`, `results`, `handoff`).
+- Built-in read-only SQL box (2s timeout) and on-demand **Sync**.
+
 ## Build & Setup
 
 ```bash

@@ -281,28 +281,7 @@ fn ingest_claude_file(
             let msg_role = msg.get("role").and_then(Value::as_str).unwrap_or(kind);
             let content_val = msg.get("content");
 
-            let extracted = extract_claude_content(msg_role, content_val);
-            if extracted.is_empty() {
-                continue;
-            }
-
-            // Clean user prompts once, extracting any T3 handoff thread_id and stripping replay bloat.
-            let mut thread_id: Option<String> = None;
-            let mut cleaned = Vec::with_capacity(extracted.len());
-            for (ev_role, tool_name, raw_text, files) in extracted {
-                let text = if ev_role == "user" {
-                    let (t, tid) = clean_user_prompt(&raw_text);
-                    if thread_id.is_none() {
-                        thread_id = tid;
-                    }
-                    t
-                } else {
-                    raw_text
-                };
-                if !text.trim().is_empty() {
-                    cleaned.push((ev_role, tool_name, text, files));
-                }
-            }
+            let (cleaned, thread_id) = extract_claude_content(msg_role, content_val);
             if cleaned.is_empty() && thread_id.is_none() {
                 continue;
             }
@@ -413,61 +392,88 @@ fn ingest_claude_file(
     }
 }
 
+type ExtractedEvent = (String, Option<String>, String, Option<String>);
+
+/// Splits a Claude message into events. User text is cleaned (T3 wrappers, handoff replay) *before*
+/// attachment markers are added, so markers are never stripped and never lead a title. Markers trail
+/// the next non-empty text block, else the last one, else become a standalone event.
 fn extract_claude_content(
     msg_role: &str,
     content: Option<&Value>,
-) -> Vec<(String, Option<String>, String, Option<String>)> {
-    let Some(content) = content else {
-        return Vec::new();
+) -> (Vec<ExtractedEvent>, Option<String>) {
+    let mut thread_id = None;
+    let mut clean = |t: &str| -> String {
+        if msg_role != "user" {
+            return t.to_string();
+        }
+        let (c, tid) = clean_user_prompt(t);
+        if thread_id.is_none() {
+            thread_id = tid;
+        }
+        c
     };
-    if let Some(s) = content.as_str() {
-        return vec![(msg_role.to_string(), None, s.to_string(), None)];
-    }
-    let Some(arr) = content.as_array() else {
-        return Vec::new();
-    };
+    let mut out: Vec<ExtractedEvent> = Vec::new();
+    let mut pending: Vec<String> = Vec::new();
+    let mut last_text: Option<usize> = None;
 
-    let mut out = Vec::new();
-    for block in arr {
-        let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
-        match btype {
-            "text" => {
-                if let Some(t) = block.get("text").and_then(Value::as_str) {
-                    out.push((msg_role.to_string(), None, t.to_string(), None));
+    match content {
+        Some(Value::String(s)) => {
+            let t = clean(s);
+            if !t.trim().is_empty() {
+                out.push((msg_role.to_string(), None, t, None));
+            }
+        }
+        Some(Value::Array(arr)) => {
+            for block in arr {
+                match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "text" => {
+                        let Some(t) = block.get("text").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let t = clean(t);
+                        if t.trim().is_empty() {
+                            continue;
+                        }
+                        last_text = Some(out.len());
+                        out.push((msg_role.to_string(), None, append_markers(t, pending.drain(..)), None));
+                    }
+                    "tool_use" => {
+                        let name = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let input = block.get("input");
+                        let files = input.and_then(extract_file_paths_from_json);
+                        let input_str = input
+                            .and_then(|v| serde_json::to_string(v).ok())
+                            .unwrap_or_else(|| "null".to_string());
+                        let body = format!("{}: {}", name.as_deref().unwrap_or("tool"), input_str);
+                        out.push(("tool_call".to_string(), name, body, files));
+                    }
+                    "tool_result" => {
+                        let text = match block.get("content") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(Value::Array(items)) => text_with_markers(items),
+                            Some(other) => other.to_string(),
+                            None => String::new(),
+                        };
+                        if !text.trim().is_empty() {
+                            out.push(("tool_result".to_string(), None, text, None));
+                        }
+                    }
+                    _ => pending.extend(attachment_marker(block)),
                 }
             }
-            "tool_use" => {
-                let name = block
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let input = block.get("input");
-                let files = input.and_then(extract_file_paths_from_json);
-                let input_str = input
-                    .and_then(|v| serde_json::to_string(v).ok())
-                    .unwrap_or_else(|| "null".to_string());
-                let body = format!("{}: {}", name.as_deref().unwrap_or("tool"), input_str);
-                out.push(("tool_call".to_string(), name, body, files));
-            }
-            "tool_result" => {
-                let text = match block.get("content") {
-                    Some(Value::String(s)) => s.clone(),
-                    Some(Value::Array(items)) => items
-                        .iter()
-                        .filter_map(|i| i.get("text").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    Some(other) => other.to_string(),
-                    None => String::new(),
-                };
-                if !text.is_empty() {
-                    out.push(("tool_result".to_string(), None, text, None));
-                }
-            }
-            _ => {}
+        }
+        _ => {}
+    }
+    if !pending.is_empty() {
+        match last_text {
+            Some(i) => out[i].2 = append_markers(std::mem::take(&mut out[i].2), pending.drain(..)),
+            None => out.push((msg_role.to_string(), None, pending.join("\n"), None)),
         }
     }
-    out
+    (out, thread_id)
 }
 
 /// Codex stores transcripts under ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
@@ -704,7 +710,7 @@ fn ingest_codex_file(
                 "message" => {
                     let role = p.get("role").and_then(Value::as_str).unwrap_or("");
                     if role == "user" || role == "assistant" {
-                        let raw = extract_codex_text(p.get("content"));
+                        let (raw, markers) = split_codex_content(p.get("content"));
                         let text = if role == "user" {
                             let (t, tid) = clean_user_prompt(&raw);
                             thread_id = tid;
@@ -712,6 +718,7 @@ fn ingest_codex_file(
                         } else {
                             raw
                         };
+                        let text = append_markers(text, markers);
                         if text.trim().is_empty() {
                             None
                         } else {
@@ -856,24 +863,128 @@ fn ingest_codex_file(
 }
 
 fn extract_codex_text(val: Option<&Value>) -> String {
-    let Some(val) = val else {
-        return String::new();
-    };
-    if let Some(s) = val.as_str() {
-        return s.to_string();
+    let (text, markers) = split_codex_content(val);
+    append_markers(text, markers)
+}
+
+/// Returns the joined text parts and attachment markers of a Codex content/output value.
+fn split_codex_content(val: Option<&Value>) -> (String, Vec<String>) {
+    match val {
+        Some(Value::String(s)) => (s.clone(), Vec::new()),
+        Some(Value::Array(items)) => split_text_and_markers(items),
+        _ => (String::new(), Vec::new()),
     }
-    let Some(arr) = val.as_array() else {
-        return String::new();
+}
+
+fn split_text_and_markers(items: &[Value]) -> (String, Vec<String>) {
+    let mut text = String::new();
+    let mut markers = Vec::new();
+    for item in items {
+        let t = item
+            .get("text")
+            .or_else(|| item.get("input_text"))
+            .or_else(|| item.get("output_text"))
+            .and_then(Value::as_str);
+        match t {
+            Some(t) => {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(t);
+            }
+            None => markers.extend(attachment_marker(item)),
+        }
+    }
+    (text, markers)
+}
+
+fn text_with_markers(items: &[Value]) -> String {
+    let (text, markers) = split_text_and_markers(items);
+    append_markers(text, markers)
+}
+
+/// Appends markers after text (one per line), so titles and prompt cleaning only ever see the text.
+fn append_markers(mut text: String, markers: impl IntoIterator<Item = String>) -> String {
+    for m in markers {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&m);
+    }
+    text
+}
+
+/// Builds a placeholder for an attachment block without decoding or storing its bytes.
+/// Handles Claude `image`/`document` blocks (`source.{type,media_type,data,url,file_id}`) and
+/// Codex `input_image`/`image`/`input_file` items (data URLs, raw base64, `filename`).
+fn attachment_marker(block: &Value) -> Option<String> {
+    let kind = match str_at(block, "type")? {
+        "image" | "input_image" | "local_image" => "image",
+        "document" => "document",
+        "file" | "input_file" => "file",
+        _ => return None,
     };
-    arr.iter()
-        .filter_map(|item| {
-            item.get("text")
-                .or_else(|| item.get("input_text"))
-                .or_else(|| item.get("output_text"))
-                .and_then(Value::as_str)
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let src = block.get("source").unwrap_or(&Value::Null);
+    let mut media = str_at(src, "media_type")
+        .or_else(|| str_at(block, "media_type"))
+        .or_else(|| str_at(block, "mimeType"))
+        .or_else(|| str_at(block, "mime_type"));
+    let mut size = match (str_at(src, "data"), str_at(src, "type")) {
+        (Some(d), Some("text")) => Some(d.len() as u64),
+        (Some(d), _) => Some(base64_decoded_len(d)),
+        _ => str_at(block, "data").map(base64_decoded_len),
+    };
+    let mut location = str_at(src, "url")
+        .or_else(|| str_at(src, "file_id"))
+        .or_else(|| str_at(block, "path"))
+        .or_else(|| str_at(block, "file_id"))
+        .or_else(|| str_at(block, "file_url"));
+
+    let image_url = str_at(block, "image_url").or_else(|| block.get("image_url").and_then(|u| str_at(u, "url")));
+    // Inline payloads (data URLs, raw base64 `file_data`) only ever contribute media + size.
+    for inline in [image_url, str_at(block, "file_data")].into_iter().flatten() {
+        match inline.strip_prefix("data:").and_then(|r| r.split_once(',')) {
+            Some((meta, payload)) => {
+                media = media.or(meta.split(';').next().filter(|m| !m.is_empty()));
+                let n = if meta.ends_with(";base64") { base64_decoded_len(payload) } else { payload.len() as u64 };
+                size = size.or(Some(n));
+            }
+            None if inline.starts_with("data:") => {}
+            None if Some(inline) == image_url => location = location.or(Some(inline)),
+            None => size = size.or(Some(base64_decoded_len(inline))),
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::with_capacity(4);
+    parts.extend(media.map(str::to_string));
+    parts.extend(size.map(human_bytes));
+    parts.extend(str_at(block, "title").or_else(|| str_at(block, "filename")).map(|n| format!("\"{n}\"")));
+    parts.extend(location.map(str::to_string));
+    Some(if parts.is_empty() {
+        format!("[{kind}]")
+    } else {
+        format!("[{kind}: {}]", parts.join(", "))
+    })
+}
+
+fn str_at<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+fn base64_decoded_len(s: &str) -> u64 {
+    let b = s.trim_end().as_bytes();
+    let pad = b.iter().rev().take(2).take_while(|&&c| c == b'=').count();
+    ((b.len() as u64) * 3 / 4).saturating_sub(pad as u64)
+}
+
+fn human_bytes(n: u64) -> String {
+    if n < 1024 {
+        format!("{n} B")
+    } else if n < 1024 * 1024 - 512 {
+        format!("{} KB", (n + 512) / 1024)
+    } else {
+        format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
+    }
 }
 
 pub(crate) fn extract_file_paths_from_json(val: &Value) -> Option<String> {
@@ -1215,5 +1326,176 @@ mod tests {
 
         let _ = fs::set_permissions(&bad_file, fs::Permissions::from_mode(0o644));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn attachment_marker_formats_claude_and_codex_shapes() {
+        let claude_img = serde_json::json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw=="}});
+        assert_eq!(attachment_marker(&claude_img).as_deref(), Some("[image: image/png, 4 B]"));
+
+        let big = "A".repeat(4 * 16_384); // 49_152 decoded bytes
+        let claude_jpeg = serde_json::json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":big}});
+        assert_eq!(attachment_marker(&claude_jpeg).as_deref(), Some("[image: image/jpeg, 48 KB]"));
+
+        let claude_url = serde_json::json!({"type":"image","source":{"type":"url","url":"https://x.test/a.png"}});
+        assert_eq!(attachment_marker(&claude_url).as_deref(), Some("[image: https://x.test/a.png]"));
+
+        let pdf = serde_json::json!({"type":"document","title":"spec.pdf","source":{"type":"base64","media_type":"application/pdf","data":"AAAA"}});
+        assert_eq!(attachment_marker(&pdf).as_deref(), Some("[document: application/pdf, 3 B, \"spec.pdf\"]"));
+
+        let codex_data = serde_json::json!({"type":"input_image","image_url":"data:image/png;base64,AAAAAAAA"});
+        assert_eq!(attachment_marker(&codex_data).as_deref(), Some("[image: image/png, 6 B]"));
+
+        let codex_remote = serde_json::json!({"type":"input_image","image_url":"https://x.test/b.jpg"});
+        assert_eq!(attachment_marker(&codex_remote).as_deref(), Some("[image: https://x.test/b.jpg]"));
+
+        let codex_file = serde_json::json!({"type":"input_file","filename":"notes.pdf","file_data":"data:application/pdf;base64,AAAA"});
+        assert_eq!(attachment_marker(&codex_file).as_deref(), Some("[file: application/pdf, 3 B, \"notes.pdf\"]"));
+
+        let mcp_img = serde_json::json!({"type":"image","data":"AAAA","mimeType":"image/webp"});
+        assert_eq!(attachment_marker(&mcp_img).as_deref(), Some("[image: image/webp, 3 B]"));
+
+        assert_eq!(attachment_marker(&serde_json::json!({"type":"text","text":"hi"})), None);
+        assert_eq!(attachment_marker(&serde_json::json!({"type":"image"})).as_deref(), Some("[image]"));
+    }
+
+    #[test]
+    fn claude_attachments_become_markers_without_storing_bytes() {
+        let base = env::temp_dir().join(format!("rem-sync-attach-{}", now_ms()));
+        fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("rem.db");
+        let log = base.join("s.jsonl");
+        let payload = "QUJD".repeat(1000); // 3000 decoded bytes, never stored
+        let lines = [
+            // Image + prompt: marker trails the prompt so the session title stays the prompt.
+            format!(r#"{{"type":"user","sessionId":"img","sentAtMs":1000,"message":{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{payload}"}}}},{{"type":"text","text":"why is this orange?"}}]}}}}"#),
+            // Image-only message still yields an event.
+            format!(r#"{{"type":"user","sessionId":"img","sentAtMs":1001,"message":{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/jpeg","data":"{payload}"}}}}]}}}}"#),
+            // Tool result with screenshot keeps text + marker in order.
+            format!(r#"{{"type":"user","sessionId":"img","sentAtMs":1002,"message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":[{{"type":"text","text":"captured"}},{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{payload}"}}}}]}}]}}}}"#),
+        ];
+        fs::write(&log, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let mut store = Store::open(&db_path).unwrap();
+        let mut cursors = CursorMap::new();
+        let mut stats = SyncStats::default();
+        ingest_claude_file(&mut store, &log, &mut cursors, &mut stats).unwrap();
+        assert_eq!(stats.events_added, 3);
+
+        let evs = store.read_session("img", 0, 10, 4096).unwrap();
+        let contents: Vec<&str> = evs.iter().map(|e| e.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            vec![
+                "why is this orange?\n[image: image/png, 3 KB]",
+                "[image: image/jpeg, 3 KB]",
+                "captured\n[image: image/png, 3 KB]",
+            ]
+        );
+        assert_eq!(evs[2].role, "tool_result");
+        assert!(contents.iter().all(|c| !c.contains("QUJD")));
+
+        let sessions = store.list_sessions(None, Some("claude-code"), None, None, 10).unwrap();
+        assert_eq!(sessions[0].title.as_deref(), Some("why is this orange?"));
+
+        let hits = store.search("png", None, None, None, None, 10).unwrap();
+        assert_eq!(hits.len(), 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn codex_attachments_become_markers() {
+        let base = env::temp_dir().join(format!("rem-sync-codex-attach-{}", now_ms()));
+        fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("rem.db");
+        let log_path = base.join("rollout.jsonl");
+        let proj_str = base.to_string_lossy().to_string();
+        let lines = [
+            format!(r#"{{"type":"session_meta","payload":{{"id":"codex-img","cwd":"{proj_str}"}}}}"#),
+            r#"{"type":"response_item","timestamp":"2026-12-05T10:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Remove export button"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}}"#.to_string(),
+            r#"{"type":"response_item","timestamp":"2026-12-05T10:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/jpeg;base64,AAAA"}]}}"#.to_string(),
+            r#"{"type":"response_item","timestamp":"2026-12-05T10:00:03Z","payload":{"type":"function_call_output","output":[{"type":"input_image","image_url":"data:image/png;base64,AAAAAAAA"}]}}"#.to_string(),
+        ];
+        fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let mut store = Store::open(&db_path).unwrap();
+        let mut cursors = CursorMap::new();
+        let mut match_cache = HashMap::new();
+        let mut skipped = Vec::new();
+        let mut stats = SyncStats::default();
+        let roots = vec![fs::canonicalize(&base).unwrap_or(base.clone())];
+        ingest_codex_file(&mut store, &roots, &log_path, &mut cursors, &mut match_cache, &mut skipped, &mut stats).unwrap();
+
+        // Previously the image-only message and image-only tool output were dropped (1 event).
+        assert_eq!(stats.events_added, 3);
+        let evs = store.read_session("codex-img", 0, 10, 4096).unwrap();
+        let contents: Vec<&str> = evs.iter().map(|e| e.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            vec![
+                "Remove export button\n[image: image/png, 3 B]",
+                "[image: image/jpeg, 3 B]",
+                "[image: image/png, 6 B]",
+            ]
+        );
+        let sessions = store.list_sessions(None, Some("codex"), None, None, 10).unwrap();
+        assert_eq!(sessions[0].title.as_deref(), Some("Remove export button"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn attachment_marker_edge_cases() {
+        // Raw base64 file_data (no data: prefix) is sized, never stored as a location.
+        let raw = serde_json::json!({"type":"input_file","filename":"a.pdf","file_data":"QUJD".repeat(1000)});
+        assert_eq!(attachment_marker(&raw).as_deref(), Some("[file: 3 KB, \"a.pdf\"]"));
+        // Malformed data: URI never leaks.
+        let bad = serde_json::json!({"type":"input_image","image_url":"data:image/png;base64AAAA"});
+        assert_eq!(attachment_marker(&bad).as_deref(), Some("[image]"));
+        // Non-base64 data URI uses raw length.
+        let svg = serde_json::json!({"type":"input_image","image_url":"data:image/svg+xml,<svg/>"});
+        assert_eq!(attachment_marker(&svg).as_deref(), Some("[image: image/svg+xml, 6 B]"));
+        // Empty fields are ignored instead of producing "[image: , ...]".
+        let empty = serde_json::json!({"type":"image","source":{"type":"base64","media_type":"","data":"AAAA"}});
+        assert_eq!(attachment_marker(&empty).as_deref(), Some("[image: 3 B]"));
+        // Plain-text document source is sized by raw length.
+        let txt = serde_json::json!({"type":"document","source":{"type":"text","media_type":"text/plain","data":"hello"}});
+        assert_eq!(attachment_marker(&txt).as_deref(), Some("[document: text/plain, 5 B]"));
+        assert_eq!(human_bytes(1024 * 1024 - 100), "1.0 MB");
+    }
+
+    #[test]
+    fn markers_survive_prompt_cleaning_and_block_order() {
+        let img = serde_json::json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}});
+        let m = "[image: image/png, 3 B]";
+        let text = |t: &str| serde_json::json!({"type":"text","text":t});
+        let run = |blocks: Vec<Value>| extract_claude_content("user", Some(&Value::Array(blocks)));
+
+        // T3-wrapped prompt: wrapper stripped, marker kept.
+        let (evs, _) = run(vec![img.clone(), text("<t3_code_instructions>x</t3_code_instructions>\n<user_request>fix it</user_request>")]);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].2, format!("fix it\n{m}"));
+
+        // Text before image: still one event.
+        let (evs, _) = run(vec![text("fix this"), img.clone()]);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].2, format!("fix this\n{m}"));
+
+        // Empty/system-only text doesn't swallow the marker.
+        let (evs, _) = run(vec![img.clone(), text("  "), text("# AGENTS.md instructions for /x"), text("real")]);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].2, format!("real\n{m}"));
+
+        // Codex: leading input_image no longer defeats unwrapping or becomes the title.
+        let content = serde_json::json!([
+            {"type":"input_image","image_url":"data:image/png;base64,AAAA"},
+            {"type":"input_text","text":"<user_request>ship it</user_request>"}
+        ]);
+        let (raw, markers) = split_codex_content(Some(&content));
+        let (cleaned, _) = clean_user_prompt(&raw);
+        let joined = append_markers(cleaned, markers);
+        assert_eq!(joined, format!("ship it\n{m}"));
+        assert_eq!(first_line_title(&joined), "ship it");
     }
 }

@@ -2,6 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 #[derive(Debug, Clone)]
 pub struct ProjectContext {
@@ -11,6 +12,9 @@ pub struct ProjectContext {
     pub branch: Option<String>,
     pub git_sha: Option<String>,
     pub is_git: bool,
+    git_dir: Option<PathBuf>,
+    common_dir: Option<PathBuf>,
+    worktrees_mtime: Option<SystemTime>,
 }
 
 impl ProjectContext {
@@ -27,25 +31,17 @@ impl ProjectContext {
             .ok()
             .filter(|s| !s.trim().is_empty());
 
-        if let Some(common_dir) = git_common_dir(&base_dir) {
-            // Prefer --show-toplevel so submodules and separate git dirs don't resolve into .git/modules/.
-            let toplevel = git_cmd(&base_dir, &["rev-parse", "--show-toplevel"])
-                .map(PathBuf::from)
-                .map(|p| fs::canonicalize(&p).unwrap_or(p));
-            let canonical_root = toplevel.unwrap_or_else(|| {
-                common_dir
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| base_dir.clone())
-            });
-            let canonical_root = fs::canonicalize(&canonical_root).unwrap_or(canonical_root);
+        let git_info = discover_git_fast(&base_dir).or_else(|| discover_git_subprocess(&base_dir));
+
+        if let Some((toplevel, git_dir, common_dir)) = git_info {
+            let canonical_root = fs::canonicalize(&toplevel).unwrap_or(toplevel);
 
             let db_path = match env_db_override {
                 Some(p) => PathBuf::from(p),
                 None => common_dir.join("rem.db"),
             };
 
-            let mut worktree_roots = git_worktree_roots(&base_dir);
+            let (mut worktree_roots, worktrees_mtime) = read_worktree_roots_fast(&common_dir);
             if !worktree_roots.contains(&canonical_root) {
                 worktree_roots.push(canonical_root.clone());
             }
@@ -53,7 +49,7 @@ impl ProjectContext {
                 worktree_roots.push(base_dir.clone());
             }
 
-            let (branch, git_sha) = git_head_info(&base_dir);
+            let (branch, git_sha) = read_head_info_fast(&git_dir, &common_dir);
 
             Ok(Self {
                 db_path,
@@ -62,6 +58,9 @@ impl ProjectContext {
                 branch,
                 git_sha,
                 is_git: true,
+                git_dir: Some(git_dir),
+                common_dir: Some(common_dir),
+                worktrees_mtime,
             })
         } else {
             let db_path = match env_db_override {
@@ -75,28 +74,188 @@ impl ProjectContext {
                 branch: None,
                 git_sha: None,
                 is_git: false,
+                git_dir: None,
+                common_dir: None,
+                worktrees_mtime: None,
             })
         }
     }
 
     pub fn refresh_git_head(&mut self) {
-        if self.is_git {
-            let (branch, git_sha) = git_head_info(&self.canonical_root);
+        if let (Some(git_dir), Some(common_dir)) = (&self.git_dir, &self.common_dir) {
+            let (branch, git_sha) = read_head_info_fast(git_dir, common_dir);
             self.branch = branch;
             self.git_sha = git_sha;
         }
     }
 
     pub fn refresh_worktrees(&mut self) {
-        if !self.is_git {
+        let Some(common_dir) = &self.common_dir else {
+            return;
+        };
+        let cur_mtime = fs::metadata(common_dir.join("worktrees"))
+            .and_then(|m| m.modified())
+            .ok();
+        if cur_mtime == self.worktrees_mtime {
             return;
         }
-        for root in git_worktree_roots(&self.canonical_root) {
+        let (roots, new_mtime) = read_worktree_roots_fast(common_dir);
+        self.worktrees_mtime = new_mtime;
+        for root in roots {
             if !self.worktree_roots.contains(&root) {
                 self.worktree_roots.push(root);
             }
         }
     }
+}
+
+/// Fast zero-subprocess git discovery by walking upward for `.git` (dir or file).
+/// Falls back to `git` subprocess if `GIT_DIR` / `GIT_WORK_TREE` env overrides are active.
+fn discover_git_fast(base_dir: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    if env::var_os("GIT_DIR").is_some() || env::var_os("GIT_WORK_TREE").is_some() {
+        return None;
+    }
+    let mut cur = Some(base_dir);
+    while let Some(dir) = cur {
+        let dot_git = dir.join(".git");
+        let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+            cur = dir.parent();
+            continue;
+        };
+        let git_dir = if meta.is_dir() {
+            dot_git
+        } else if meta.is_file() {
+            let text = fs::read_to_string(&dot_git).ok()?;
+            let raw = text.trim().strip_prefix("gitdir:")?.trim();
+            let p = PathBuf::from(raw);
+            if p.is_absolute() { p } else { dir.join(p) }
+        } else {
+            cur = dir.parent();
+            continue;
+        };
+        let git_dir = fs::canonicalize(&git_dir).unwrap_or(git_dir);
+        let common_dir = match fs::read_to_string(git_dir.join("commondir")) {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    git_dir.clone()
+                } else {
+                    let p = PathBuf::from(trimmed);
+                    let abs = if p.is_absolute() { p } else { git_dir.join(p) };
+                    fs::canonicalize(&abs).unwrap_or(abs)
+                }
+            }
+            Err(_) => git_dir.clone(),
+        };
+        return Some((dir.to_path_buf(), git_dir, common_dir));
+    }
+    None
+}
+
+fn discover_git_subprocess(base_dir: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let raw_common = git_cmd(base_dir, &["rev-parse", "--git-common-dir"])?;
+    let p = PathBuf::from(&raw_common);
+    let abs = if p.is_absolute() { p } else { base_dir.join(p) };
+    let common_dir = fs::canonicalize(&abs).unwrap_or(abs);
+
+    let raw_git = git_cmd(base_dir, &["rev-parse", "--git-dir"]).unwrap_or(raw_common);
+    let gp = PathBuf::from(&raw_git);
+    let gabs = if gp.is_absolute() { gp } else { base_dir.join(gp) };
+    let git_dir = fs::canonicalize(&gabs).unwrap_or(gabs);
+
+    let toplevel = git_cmd(base_dir, &["rev-parse", "--show-toplevel"])
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            common_dir
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| base_dir.to_path_buf())
+        });
+    Some((toplevel, git_dir, common_dir))
+}
+
+fn read_worktree_roots_fast(common_dir: &Path) -> (Vec<PathBuf>, Option<SystemTime>) {
+    let mut roots = Vec::new();
+    // Main worktree root is the parent of `.git` when non-bare.
+    if common_dir.file_name().and_then(|n| n.to_str()) == Some(".git") {
+        if let Some(parent) = common_dir.parent() {
+            let canon = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            roots.push(canon);
+        }
+    }
+    let worktrees_dir = common_dir.join("worktrees");
+    let mtime = fs::metadata(&worktrees_dir)
+        .and_then(|m| m.modified())
+        .ok();
+    if let Ok(entries) = fs::read_dir(&worktrees_dir) {
+        for entry in entries.flatten() {
+            let gitdir_file = entry.path().join("gitdir");
+            let Ok(raw) = fs::read_to_string(&gitdir_file) else {
+                continue;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(trimmed);
+            let wt_root = if p.file_name().and_then(|n| n.to_str()) == Some(".git") {
+                p.parent().map(Path::to_path_buf).unwrap_or(p)
+            } else {
+                p
+            };
+            let canon = fs::canonicalize(&wt_root).unwrap_or(wt_root);
+            if !roots.contains(&canon) {
+                roots.push(canon);
+            }
+        }
+    }
+    (roots, mtime)
+}
+
+fn read_head_info_fast(git_dir: &Path, common_dir: &Path) -> (Option<String>, Option<String>) {
+    let Ok(head_raw) = fs::read_to_string(git_dir.join("HEAD")) else {
+        return (None, None);
+    };
+    let head = head_raw.trim();
+    if let Some(ref_name) = head.strip_prefix("ref:") {
+        let ref_name = ref_name.trim();
+        let branch = ref_name
+            .strip_prefix("refs/heads/")
+            .unwrap_or(ref_name)
+            .to_string();
+        let sha = resolve_ref_sha(git_dir, common_dir, ref_name);
+        (Some(branch), sha)
+    } else if head.len() >= 12 && head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        (None, Some(head[..12].to_string()))
+    } else {
+        (None, None)
+    }
+}
+
+fn resolve_ref_sha(git_dir: &Path, common_dir: &Path, ref_name: &str) -> Option<String> {
+    // 1. Loose ref in git_dir or common_dir.
+    for base in [git_dir, common_dir] {
+        if let Ok(raw) = fs::read_to_string(base.join(ref_name)) {
+            let s = raw.trim();
+            if s.len() >= 12 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(s[..12].to_string());
+            }
+        }
+    }
+    // 2. Fallback to packed-refs.
+    let packed = fs::read_to_string(common_dir.join("packed-refs")).ok()?;
+    for line in packed.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+            continue;
+        }
+        if let Some((sha, name)) = line.split_once(' ') {
+            if name.trim() == ref_name && sha.len() >= 12 {
+                return Some(sha[..12].to_string());
+            }
+        }
+    }
+    None
 }
 
 fn git_cmd(dir: &Path, args: &[&str]) -> Option<String> {
@@ -114,38 +273,6 @@ fn git_cmd(dir: &Path, args: &[&str]) -> Option<String> {
     } else {
         Some(s)
     }
-}
-
-fn git_common_dir(dir: &Path) -> Option<PathBuf> {
-    let raw = git_cmd(dir, &["rev-parse", "--git-common-dir"])?;
-    let p = PathBuf::from(&raw);
-    let abs = if p.is_absolute() { p } else { dir.join(p) };
-    Some(fs::canonicalize(&abs).unwrap_or(abs))
-}
-
-fn git_worktree_roots(dir: &Path) -> Vec<PathBuf> {
-    let Some(out) = git_cmd(dir, &["worktree", "list", "--porcelain"]) else {
-        return Vec::new();
-    };
-    let mut roots = Vec::new();
-    for line in out.lines() {
-        if let Some(rest) = line.strip_prefix("worktree ") {
-            let p = PathBuf::from(rest.trim());
-            let canon = fs::canonicalize(&p).unwrap_or(p);
-            if !roots.contains(&canon) {
-                roots.push(canon);
-            }
-        }
-    }
-    roots
-}
-
-fn git_head_info(dir: &Path) -> (Option<String>, Option<String>) {
-    // symbolic-ref works even on a fresh repo with zero commits.
-    let branch = git_cmd(dir, &["symbolic-ref", "--short", "HEAD"])
-        .or_else(|| git_cmd(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).filter(|b| b != "HEAD"));
-    let sha = git_cmd(dir, &["rev-parse", "--short=12", "HEAD"]);
-    (branch, sha)
 }
 
 fn fallback_db_path(dir: &Path) -> Result<PathBuf, String> {

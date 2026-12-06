@@ -1,4 +1,4 @@
-use crate::db::{read_only_query, Store};
+use crate::db::Store;
 use crate::project::ProjectContext;
 use crate::sync::sync_project_transcripts;
 use serde_json::json;
@@ -169,7 +169,7 @@ fn handle_connection(
             Ok(stats) => write_json(&mut stream, "200 OK", &json!(stats)),
             Err(e) => write_json(&mut stream, "500 Internal Server Error", &json!({ "error": e })),
         },
-        ("POST", "/api/sql") => match read_only_query(&ctx.db_path, &body, 200) {
+        ("POST", "/api/sql") => match store.query_read_only(&body, 200) {
             Ok(rows) => write_json(&mut stream, "200 OK", &json!(rows)),
             Err(e) => write_json(&mut stream, "400 Bad Request", &json!({ "error": e })),
         },

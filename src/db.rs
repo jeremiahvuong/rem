@@ -1,11 +1,14 @@
 use rusqlite::{params, types::ValueRef, Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAX_EVENT_CHARS: usize = 32_768;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+const SCHEMA_VERSION: i64 = 2;
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -16,6 +19,9 @@ pub fn now_ms() -> i64 {
 
 pub struct Store {
     conn: Connection,
+    db_path: PathBuf,
+    ro_conn: Option<Connection>,
+    known_roots_cache: Option<Vec<PathBuf>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -77,11 +83,19 @@ impl Store {
             "PRAGMA journal_mode = WAL;
              PRAGMA busy_timeout = 5000;
              PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;",
+             PRAGMA foreign_keys = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA mmap_size = 268435456;
+             PRAGMA cache_size = -16000;",
         )
         .map_err(|e| format!("failed to configure pragmas: {e}"))?;
 
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            db_path: db_path.to_path_buf(),
+            ro_conn: None,
+            known_roots_cache: None,
+        };
         store.init_schema()?;
         Ok(store)
     }
@@ -91,6 +105,14 @@ impl Store {
     }
 
     fn init_schema(&self) -> Result<(), String> {
+        let ver: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if ver >= SCHEMA_VERSION {
+            return Ok(());
+        }
+
         self.conn
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS sessions (
@@ -119,6 +141,7 @@ impl Store {
                 CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq);
                 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
                 CREATE INDEX IF NOT EXISTS idx_events_role ON events(role);
+                CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at DESC);
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
                     content,
@@ -168,18 +191,33 @@ impl Store {
                 [],
             )
             .map_err(|e| format!("failed to create thread_id index: {e}"))?;
+        let _ = self
+            .conn
+            .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"));
         Ok(())
     }
 
-    pub fn record_and_load_roots(&self, current: &[PathBuf]) -> Vec<PathBuf> {
-        for r in current {
-            let _ = self.conn.execute(
-                "INSERT OR IGNORE INTO known_roots (root) VALUES (?1)",
-                params![r.to_string_lossy().as_ref()],
-            );
+    pub fn record_and_load_roots(&mut self, current: &[PathBuf]) -> Vec<PathBuf> {
+        if let Some(ref mut cached) = self.known_roots_cache {
+            let mut changed = false;
+            for r in current {
+                if !cached.contains(r) {
+                    if let Ok(mut stmt) = self
+                        .conn
+                        .prepare_cached("INSERT OR IGNORE INTO known_roots (root) VALUES (?1)")
+                    {
+                        let _ = stmt.execute(params![r.to_string_lossy().as_ref()]);
+                    }
+                    cached.push(r.clone());
+                    changed = true;
+                }
+            }
+            let _ = changed;
+            return cached.clone();
         }
-        let mut all = current.to_vec();
-        if let Ok(mut stmt) = self.conn.prepare("SELECT root FROM known_roots") {
+
+        let mut all = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare_cached("SELECT root FROM known_roots") {
             if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
                 for s in rows.flatten() {
                     let p = PathBuf::from(s);
@@ -189,7 +227,49 @@ impl Store {
                 }
             }
         }
+        for r in current {
+            if !all.contains(r) {
+                if let Ok(mut stmt) = self
+                    .conn
+                    .prepare_cached("INSERT OR IGNORE INTO known_roots (root) VALUES (?1)")
+                {
+                    let _ = stmt.execute(params![r.to_string_lossy().as_ref()]);
+                }
+                all.push(r.clone());
+            }
+        }
+        self.known_roots_cache = Some(all.clone());
         all
+    }
+
+    pub fn load_all_cursors(&self) -> HashMap<String, (u64, i64, i64)> {
+        let mut map = HashMap::new();
+        if let Ok(mut stmt) = self
+            .conn
+            .prepare_cached("SELECT file_path, byte_offset, mtime_ms, next_seq FROM ingest_cursors")
+        {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            }) {
+                for (path, off, mtime, seq) in rows.flatten() {
+                    map.insert(path, (off, mtime, seq));
+                }
+            }
+        }
+        map
+    }
+
+    pub fn query_read_only(&mut self, sql: &str, max_rows: usize) -> Result<Vec<Value>, String> {
+        if self.ro_conn.is_none() {
+            let conn = open_read_only_conn(&self.db_path)?;
+            self.ro_conn = Some(conn);
+        }
+        exec_read_only_query(self.ro_conn.as_ref().unwrap(), sql, max_rows)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -204,8 +284,9 @@ impl Store {
         title: Option<&str>,
         overwrite_title: bool,
     ) -> Result<(), String> {
-        self.conn
-            .execute(
+        let mut stmt = self
+            .conn
+            .prepare_cached(
                 "INSERT INTO sessions (session_id, thread_id, agent, branch, git_sha, started_at, updated_at, title)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)
                  ON CONFLICT(session_id) DO UPDATE SET
@@ -215,9 +296,19 @@ impl Store {
                     updated_at = MAX(sessions.updated_at, excluded.updated_at),
                     title = CASE WHEN ?8 THEN COALESCE(excluded.title, sessions.title)
                                  ELSE COALESCE(sessions.title, excluded.title) END",
-                params![session_id, thread_id, agent, branch, git_sha, ts, title, overwrite_title],
             )
-            .map_err(|e| format!("upsert_session failed: {e}"))?;
+            .map_err(|e| format!("upsert_session prepare failed: {e}"))?;
+        stmt.execute(params![
+            session_id,
+            thread_id,
+            agent,
+            branch,
+            git_sha,
+            ts,
+            title,
+            overwrite_title
+        ])
+        .map_err(|e| format!("upsert_session failed: {e}"))?;
         Ok(())
     }
 
@@ -231,22 +322,33 @@ impl Store {
         raw_content: &str,
         files_touched: Option<&str>,
     ) -> Result<i64, String> {
-        let content = sanitize_content(raw_content);
+        let content = sanitize_content_cow(raw_content);
 
         if let Some(explicit_seq) = seq {
-            self.conn
-                .execute(
+            let mut stmt = self
+                .conn
+                .prepare_cached(
                     "INSERT OR IGNORE INTO events (session_id, seq, ts, role, tool_name, content, files_touched)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![session_id, explicit_seq, ts, role, tool_name, content, files_touched],
                 )
-                .map_err(|e| format!("append_event failed: {e}"))?;
+                .map_err(|e| format!("append_event prepare failed: {e}"))?;
+            stmt.execute(params![
+                session_id,
+                explicit_seq,
+                ts,
+                role,
+                tool_name,
+                content.as_ref(),
+                files_touched
+            ])
+            .map_err(|e| format!("append_event failed: {e}"))?;
             return Ok(explicit_seq);
         }
 
         // Single-statement INSERT ... SELECT MAX(seq)+1 is atomic under SQLite's writer serialization.
-        self.conn
-            .query_row(
+        let mut stmt = self
+            .conn
+            .prepare_cached(
                 "INSERT INTO events (session_id, seq, ts, role, tool_name, content, files_touched)
                  VALUES (
                      ?1,
@@ -254,10 +356,13 @@ impl Store {
                      ?2, ?3, ?4, ?5, ?6
                  )
                  RETURNING seq",
-                params![session_id, ts, role, tool_name, content, files_touched],
-                |r| r.get::<_, i64>(0),
             )
-            .map_err(|e| format!("append_event failed: {e}"))
+            .map_err(|e| format!("append_event prepare failed: {e}"))?;
+        stmt.query_row(
+            params![session_id, ts, role, tool_name, content.as_ref(), files_touched],
+            |r| r.get::<_, i64>(0),
+        )
+        .map_err(|e| format!("append_event failed: {e}"))
     }
 
     pub fn list_sessions(
@@ -271,7 +376,7 @@ impl Store {
         let limit = limit.clamp(1, 200);
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT s.session_id, s.thread_id, s.agent, s.branch, s.git_sha, s.started_at, s.updated_at, s.title,
                         (SELECT COUNT(*) FROM events e WHERE e.session_id = s.session_id) AS event_count
                  FROM sessions s
@@ -346,7 +451,7 @@ impl Store {
     ) -> Result<Vec<SearchHit>, String> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT e.session_id, s.thread_id, e.seq, e.ts, s.agent, s.branch, e.role, e.tool_name, e.files_touched,
                         snippet(events_fts, 0, '[', ']', '...', 28) AS snip,
                         bm25(events_fts) AS score
@@ -400,7 +505,7 @@ impl Store {
     ) -> Result<Vec<EventRecord>, String> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, session_id, seq, ts, role, tool_name, content, files_touched
                  FROM events
                  WHERE session_id = ?1 AND seq BETWEEN ?2 AND ?3
@@ -446,7 +551,7 @@ impl Store {
         let offset = offset.max(0);
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT e.id, e.session_id, e.seq, e.ts, e.role, e.tool_name, e.content, e.files_touched
                  FROM events e
                  JOIN sessions s ON s.session_id = e.session_id
@@ -503,63 +608,82 @@ impl Store {
     }
 }
 
-pub fn read_only_query(db_path: &Path, sql: &str, max_rows: usize) -> Result<Vec<Value>, String> {
-    let trimmed = sql.trim();
-    let upper = trimmed.to_ascii_uppercase();
-    if !(upper.starts_with("SELECT") || upper.starts_with("WITH") || upper.starts_with("EXPLAIN")) {
-        return Err("only read-only SELECT / WITH / EXPLAIN queries are permitted".to_string());
-    }
-
+fn open_read_only_conn(db_path: &Path) -> Result<Connection, String> {
     let conn = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| format!("failed to open read-only connection: {e}"))?;
 
-    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")
-        .map_err(|e| format!("failed to set read-only pragma: {e}"))?;
+    conn.execute_batch(
+        "PRAGMA query_only = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA mmap_size = 268435456;",
+    )
+    .map_err(|e| format!("failed to set read-only pragma: {e}"))?;
+    Ok(conn)
+}
+
+#[cfg(test)]
+pub fn read_only_query(db_path: &Path, sql: &str, max_rows: usize) -> Result<Vec<Value>, String> {
+    let conn = open_read_only_conn(db_path)?;
+    exec_read_only_query(&conn, sql, max_rows)
+}
+
+fn exec_read_only_query(conn: &Connection, sql: &str, max_rows: usize) -> Result<Vec<Value>, String> {
+    let trimmed = sql.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if !(upper.starts_with("SELECT") || upper.starts_with("WITH") || upper.starts_with("EXPLAIN")) {
+        return Err("only read-only SELECT / WITH / EXPLAIN queries are permitted".to_string());
+    }
 
     // Guard against runaway user SQL freezing the single-threaded MCP server.
     let deadline = Instant::now() + QUERY_TIMEOUT;
     conn.progress_handler(1000, Some(move || Instant::now() >= deadline));
 
-    let mut stmt = conn
-        .prepare(trimmed)
-        .map_err(|e| format!("SQL prepare error: {e}"))?;
-    let col_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let res = (|| -> Result<Vec<Value>, String> {
+        let mut stmt = conn
+            .prepare(trimmed)
+            .map_err(|e| format!("SQL prepare error: {e}"))?;
+        let col_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
 
-    let mut rows = stmt
-        .query([])
-        .map_err(|e| format!("SQL query error: {e}"))?;
-    let mut results = Vec::new();
-    let cap = max_rows.clamp(1, 500);
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| format!("SQL query error: {e}"))?;
+        let mut results = Vec::new();
+        let cap = max_rows.clamp(1, 500);
 
-    while let Some(row) = rows.next().map_err(|e| format!("SQL row error: {e}"))? {
-        if results.len() >= cap {
-            break;
-        }
-        let mut obj = Map::new();
-        for (i, name) in col_names.iter().enumerate() {
-            let val = match row.get_ref(i).map_err(|e| e.to_string())? {
-                ValueRef::Null => Value::Null,
-                ValueRef::Integer(n) => Value::from(n),
-                ValueRef::Real(f) => Value::from(f),
-                ValueRef::Text(bytes) => {
-                    let s = String::from_utf8_lossy(bytes);
-                    if s.len() > 8192 {
-                        Value::String(truncate_utf8(&s, 8192))
-                    } else {
-                        Value::String(s.into_owned())
+        while let Some(row) = rows.next().map_err(|e| format!("SQL row error: {e}"))? {
+            if results.len() >= cap {
+                break;
+            }
+            let mut obj = Map::new();
+            for (i, name) in col_names.iter().enumerate() {
+                let val = match row.get_ref(i).map_err(|e| e.to_string())? {
+                    ValueRef::Null => Value::Null,
+                    ValueRef::Integer(n) => Value::from(n),
+                    ValueRef::Real(f) => Value::from(f),
+                    ValueRef::Text(bytes) => {
+                        let s = String::from_utf8_lossy(bytes);
+                        if s.len() > 8192 {
+                            Value::String(truncate_utf8(&s, 8192))
+                        } else {
+                            Value::String(s.into_owned())
+                        }
                     }
-                }
-                ValueRef::Blob(bytes) => Value::String(format!("<blob {} bytes>", bytes.len())),
-            };
-            obj.insert(name.clone(), val);
+                    ValueRef::Blob(bytes) => Value::String(format!("<blob {} bytes>", bytes.len())),
+                };
+                obj.insert(name.clone(), val);
+            }
+            results.push(Value::Object(obj));
         }
-        results.push(Value::Object(obj));
-    }
 
-    Ok(results)
+        Ok(results)
+    })();
+
+    conn.progress_handler(0, None::<fn() -> bool>);
+    res
 }
 
 pub fn escape_fts_query(raw: &str) -> String {
@@ -575,13 +699,22 @@ pub fn escape_fts_query(raw: &str) -> String {
     }
 }
 
-pub fn sanitize_content(input: &str) -> String {
-    let redacted = redact_secrets(input);
-    if redacted.len() > MAX_EVENT_CHARS {
-        truncate_utf8(&redacted, MAX_EVENT_CHARS)
-    } else {
-        redacted
+pub fn sanitize_content_cow(input: &str) -> Cow<'_, str> {
+    // Bound the redaction window before scanning so multi-megabyte tool outputs don't get scanned in full.
+    if input.len() > MAX_EVENT_CHARS {
+        let mut scan_end = (MAX_EVENT_CHARS + 512).min(input.len());
+        while scan_end > 0 && !input.is_char_boundary(scan_end) {
+            scan_end -= 1;
+        }
+        let redacted = redact_secrets_cow(&input[..scan_end]);
+        let mut cut = MAX_EVENT_CHARS.min(redacted.len());
+        while cut > 0 && !redacted.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let dropped = input.len().saturating_sub(cut);
+        return Cow::Owned(format!("{}\n...[truncated {} bytes]", &redacted[..cut], dropped));
     }
+    redact_secrets_cow(input)
 }
 
 pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -599,90 +732,148 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     )
 }
 
+#[cfg(test)]
 pub fn redact_secrets(input: &str) -> String {
-    let mut out = redact_pem_blocks(input);
-    for prefix in [
-        "sk-ant-",
-        "sk-proj-",
-        "sk-",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-        "AKIA",
-        "AIza",
-        "Bearer ",
-    ] {
-        out = redact_token_prefix(&out, prefix, 16);
-    }
-    out
+    redact_secrets_cow(input).into_owned()
 }
 
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-fn redact_token_prefix(input: &str, prefix: &str, min_suffix_len: usize) -> String {
-    let mut result = String::with_capacity(input.len());
-    let mut rest = input;
-    let mut prev_byte: Option<u8> = None;
-
-    while let Some(idx) = rest.find(prefix) {
-        let before = &rest[..idx];
-        let boundary_byte = before.as_bytes().last().copied().or(prev_byte);
-        result.push_str(before);
-
-        let at_word_boundary = boundary_byte.map(|b| !is_word_byte(b)).unwrap_or(true);
-        let after_prefix = &rest[idx + prefix.len()..];
-        let token_len = after_prefix
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-' || *b == b'.')
-            .count();
-
-        if at_word_boundary && token_len >= min_suffix_len {
-            result.push_str(prefix);
-            result.push_str("[REDACTED]");
-            prev_byte = Some(b']');
-            rest = &after_prefix[token_len..];
-        } else {
-            result.push_str(prefix);
-            prev_byte = prefix.as_bytes().last().copied();
-            rest = after_prefix;
-        }
-    }
-    result.push_str(rest);
-    result
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.'
 }
 
-fn redact_pem_blocks(input: &str) -> String {
-    let mut result = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find("-----BEGIN ") {
-        let after_begin = &rest[start..];
-        let line_end = after_begin.find('\n').unwrap_or(after_begin.len());
-        let header_line = &after_begin[..line_end];
-        let Some(header_pos) = header_line.find("PRIVATE KEY-----") else {
-            result.push_str(&rest[..start + 11]);
-            rest = &rest[start + 11..];
-            continue;
-        };
-        result.push_str(&rest[..start]);
-        let after_header = &after_begin[header_pos + 16..];
-        if let Some(end_idx) = after_header.find("-----END ") {
-            let tail = &after_header[end_idx..];
-            let end_line_len = tail.find('\n').unwrap_or(tail.len());
-            result.push_str("[PRIVATE KEY REDACTED]");
-            rest = &tail[end_line_len..];
-        } else {
-            result.push_str("[PRIVATE KEY REDACTED]");
-            rest = "";
+/// Single-pass, zero-allocation (when clean) secret redactor.
+pub fn redact_secrets_cow(input: &str) -> Cow<'_, str> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out: Option<String> = None;
+    let mut last_copied = 0usize;
+    let mut prev_emitted_byte: Option<u8> = None;
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        match b {
+            b'-' if bytes[i..].starts_with(b"-----BEGIN ") => {
+                let after_begin = &input[i..];
+                let line_end = after_begin.find('\n').unwrap_or(after_begin.len());
+                let header_line = &after_begin[..line_end];
+                if let Some(header_pos) = header_line.find("PRIVATE KEY-----") {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(len));
+                    buf.push_str(&input[last_copied..i]);
+                    buf.push_str("[PRIVATE KEY REDACTED]");
+                    prev_emitted_byte = Some(b']');
+
+                    let after_header = &after_begin[header_pos + 16..];
+                    if let Some(end_idx) = after_header.find("-----END ") {
+                        let tail = &after_header[end_idx..];
+                        let end_line_len = tail.find('\n').unwrap_or(tail.len());
+                        i = i + header_pos + 16 + end_idx + end_line_len;
+                    } else {
+                        i = len;
+                    }
+                    last_copied = i;
+                    continue;
+                }
+                i += 11;
+            }
+            b's' | b'g' | b'x' | b'A' | b'B' => {
+                let rest = &bytes[i..];
+                let prefix: Option<&[u8]> = match b {
+                    b's' => {
+                        if rest.starts_with(b"sk-ant-") {
+                            Some(b"sk-ant-")
+                        } else if rest.starts_with(b"sk-proj-") {
+                            Some(b"sk-proj-")
+                        } else if rest.starts_with(b"sk-") {
+                            Some(b"sk-")
+                        } else {
+                            None
+                        }
+                    }
+                    b'g' => {
+                        if rest.starts_with(b"ghp_") {
+                            Some(b"ghp_")
+                        } else if rest.starts_with(b"gho_") {
+                            Some(b"gho_")
+                        } else if rest.starts_with(b"ghu_") {
+                            Some(b"ghu_")
+                        } else if rest.starts_with(b"ghs_") {
+                            Some(b"ghs_")
+                        } else if rest.starts_with(b"github_pat_") {
+                            Some(b"github_pat_")
+                        } else {
+                            None
+                        }
+                    }
+                    b'x' => {
+                        if rest.starts_with(b"xoxb-") {
+                            Some(b"xoxb-")
+                        } else if rest.starts_with(b"xoxp-") {
+                            Some(b"xoxp-")
+                        } else {
+                            None
+                        }
+                    }
+                    b'A' => {
+                        if rest.starts_with(b"AKIA") {
+                            Some(b"AKIA")
+                        } else if rest.starts_with(b"AIza") {
+                            Some(b"AIza")
+                        } else {
+                            None
+                        }
+                    }
+                    b'B' => {
+                        if rest.starts_with(b"Bearer ") {
+                            Some(b"Bearer ")
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+
+                if let Some(pfx) = prefix {
+                    let boundary_byte = if i > last_copied {
+                        Some(bytes[i - 1])
+                    } else {
+                        prev_emitted_byte
+                    };
+                    let at_word_boundary = boundary_byte.map(|c| !is_word_byte(c)).unwrap_or(true);
+                    let after_pfx = &bytes[i + pfx.len()..];
+                    let token_len = after_pfx.iter().take_while(|&&c| is_token_byte(c)).count();
+
+                    if at_word_boundary && token_len >= 16 {
+                        let buf = out.get_or_insert_with(|| String::with_capacity(len));
+                        buf.push_str(&input[last_copied..i + pfx.len()]);
+                        buf.push_str("[REDACTED]");
+                        prev_emitted_byte = Some(b']');
+                        i += pfx.len() + token_len;
+                        last_copied = i;
+                        continue;
+                    }
+                    i += pfx.len();
+                } else {
+                    i += 1;
+                }
+            }
+            _ => {
+                i += 1;
+            }
         }
     }
-    result.push_str(rest);
-    result
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[last_copied..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
 }
 
 #[cfg(test)]

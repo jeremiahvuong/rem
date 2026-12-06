@@ -21,7 +21,6 @@ pub struct Store {
     conn: Connection,
     db_path: PathBuf,
     ro_conn: Option<Connection>,
-    known_roots_cache: Option<Vec<PathBuf>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -94,7 +93,6 @@ impl Store {
             conn,
             db_path: db_path.to_path_buf(),
             ro_conn: None,
-            known_roots_cache: None,
         };
         store.init_schema()?;
         Ok(store)
@@ -198,24 +196,6 @@ impl Store {
     }
 
     pub fn record_and_load_roots(&mut self, current: &[PathBuf]) -> Vec<PathBuf> {
-        if let Some(ref mut cached) = self.known_roots_cache {
-            let mut changed = false;
-            for r in current {
-                if !cached.contains(r) {
-                    if let Ok(mut stmt) = self
-                        .conn
-                        .prepare_cached("INSERT OR IGNORE INTO known_roots (root) VALUES (?1)")
-                    {
-                        let _ = stmt.execute(params![r.to_string_lossy().as_ref()]);
-                    }
-                    cached.push(r.clone());
-                    changed = true;
-                }
-            }
-            let _ = changed;
-            return cached.clone();
-        }
-
         let mut all = Vec::new();
         if let Ok(mut stmt) = self.conn.prepare_cached("SELECT root FROM known_roots") {
             if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
@@ -227,6 +207,7 @@ impl Store {
                 }
             }
         }
+        // Only acquire a write lock when a genuinely new root appears.
         for r in current {
             if !all.contains(r) {
                 if let Ok(mut stmt) = self
@@ -238,7 +219,6 @@ impl Store {
                 all.push(r.clone());
             }
         }
-        self.known_roots_cache = Some(all.clone());
         all
     }
 
@@ -284,6 +264,7 @@ impl Store {
         title: Option<&str>,
         overwrite_title: bool,
     ) -> Result<(), String> {
+        let redacted_title = title.map(redact_secrets_cow);
         let mut stmt = self
             .conn
             .prepare_cached(
@@ -305,7 +286,7 @@ impl Store {
             branch,
             git_sha,
             ts,
-            title,
+            redacted_title.as_deref(),
             overwrite_title
         ])
         .map_err(|e| format!("upsert_session failed: {e}"))?;
@@ -700,21 +681,12 @@ pub fn escape_fts_query(raw: &str) -> String {
 }
 
 pub fn sanitize_content_cow(input: &str) -> Cow<'_, str> {
-    // Bound the redaction window before scanning so multi-megabyte tool outputs don't get scanned in full.
-    if input.len() > MAX_EVENT_CHARS {
-        let mut scan_end = (MAX_EVENT_CHARS + 512).min(input.len());
-        while scan_end > 0 && !input.is_char_boundary(scan_end) {
-            scan_end -= 1;
-        }
-        let redacted = redact_secrets_cow(&input[..scan_end]);
-        let mut cut = MAX_EVENT_CHARS.min(redacted.len());
-        while cut > 0 && !redacted.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        let dropped = input.len().saturating_sub(cut);
-        return Cow::Owned(format!("{}\n...[truncated {} bytes]", &redacted[..cut], dropped));
+    let redacted = redact_secrets_cow(input);
+    if redacted.len() > MAX_EVENT_CHARS {
+        Cow::Owned(truncate_utf8(&redacted, MAX_EVENT_CHARS))
+    } else {
+        redacted
     }
-    redact_secrets_cow(input)
 }
 
 pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -855,6 +827,21 @@ pub fn redact_secrets_cow(input: &str) -> Cow<'_, str> {
                         i += pfx.len() + token_len;
                         last_copied = i;
                         continue;
+                    }
+                    // If `sk-ant-` or `sk-proj-` had <16 suffix chars, fall back to `sk-` (whose suffix
+                    // includes `ant-`/`proj-`), matching the multi-pass behavior.
+                    if at_word_boundary && (pfx == b"sk-ant-" || pfx == b"sk-proj-") {
+                        let sk_after = &bytes[i + 3..];
+                        let sk_len = sk_after.iter().take_while(|&&c| is_token_byte(c)).count();
+                        if sk_len >= 16 {
+                            let buf = out.get_or_insert_with(|| String::with_capacity(len));
+                            buf.push_str(&input[last_copied..i + 3]);
+                            buf.push_str("[REDACTED]");
+                            prev_emitted_byte = Some(b']');
+                            i += 3 + sk_len;
+                            last_copied = i;
+                            continue;
+                        }
                     }
                     i += pfx.len();
                 } else {
@@ -998,6 +985,64 @@ mod tests {
             redact_secrets("-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\nkeep\n-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----"),
             "-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\nkeep\n[PRIVATE KEY REDACTED]"
         );
+        // Short sk-ant- / sk-proj- suffixes (<16 after sk-ant-, >=16 after sk-) must still redact via sk-.
+        assert_eq!(
+            redact_secrets("key=sk-ant-123456789012 end"),
+            "key=sk-[REDACTED] end"
+        );
+        assert_eq!(
+            redact_secrets("key=sk-proj-12345678901 end"),
+            "key=sk-[REDACTED] end"
+        );
+        // Large event that fits after PEM redaction must not be truncated.
+        let big_pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\ntail_preserved",
+            "A".repeat(MAX_EVENT_CHARS + 500)
+        );
+        let sanitized = sanitize_content_cow(&big_pem);
+        assert_eq!(sanitized.as_ref(), "[PRIVATE KEY REDACTED]\ntail_preserved");
+    }
+
+    #[test]
+    fn record_and_load_roots_sees_external_inserts() {
+        let path = env::temp_dir().join(format!("rem-roots-{}.db", now_ms()));
+        let mut s1 = Store::open(&path).unwrap();
+        let mut s2 = Store::open(&path).unwrap();
+        let r1 = PathBuf::from("/tmp/wt1");
+        let r2 = PathBuf::from("/tmp/wt2");
+        assert_eq!(s1.record_and_load_roots(&[r1.clone()]), vec![r1.clone()]);
+        s2.record_and_load_roots(&[r2.clone()]);
+        let loaded = s1.record_and_load_roots(&[r1.clone()]);
+        assert!(loaded.contains(&r1) && loaded.contains(&r2));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn session_title_is_redacted() {
+        let path = env::temp_dir().join(format!("rem-title-redact-{}.db", now_ms()));
+        let store = Store::open(&path).unwrap();
+        store
+            .upsert_session(
+                "s-secret",
+                None,
+                "claude-code",
+                Some("main"),
+                None,
+                1000,
+                Some("Debug sk-proj-1234567890abcdef1234567890 failure"),
+                false,
+            )
+            .unwrap();
+        let sessions = store.list_sessions(None, None, None, None, 10).unwrap();
+        assert_eq!(
+            sessions[0].title.as_deref(),
+            Some("Debug sk-proj-[REDACTED] failure")
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 
     #[test]

@@ -163,9 +163,12 @@ fn ingest_claude_file(
         (start_offset, prev_seq)
     };
 
-    let mut file = File::open(path).map_err(|e| e.to_string())?;
-    file.seek(SeekFrom::Start(seek_to))
-        .map_err(|e| e.to_string())?;
+    let Ok(mut file) = File::open(path) else {
+        return Ok(());
+    };
+    if file.seek(SeekFrom::Start(seek_to)).is_err() {
+        return Ok(());
+    }
     let mut reader = BufReader::with_capacity(64 * 1024, file);
 
     let fallback_sid = path
@@ -187,7 +190,9 @@ fn ingest_claude_file(
 
         loop {
             line.clear();
-            let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+            let Ok(n) = reader.read_line(&mut line) else {
+                break;
+            };
             if n == 0 {
                 break;
             }
@@ -314,13 +319,17 @@ fn ingest_claude_file(
                     ps.max_ts = ts;
                     ps.dirty = true;
                 }
-                if ps.thread_id.is_none() && thread_id.is_some() {
-                    ps.thread_id = thread_id;
-                    ps.dirty = true;
+                if let Some(tid) = thread_id {
+                    if ps.thread_id.as_deref() != Some(tid.as_str()) {
+                        ps.thread_id = Some(tid);
+                        ps.dirty = true;
+                    }
                 }
-                if ps.branch.is_none() && branch.is_some() {
-                    ps.branch = branch.map(str::to_string);
-                    ps.dirty = true;
+                if let Some(b) = branch {
+                    if ps.branch.as_deref() != Some(b) {
+                        ps.branch = Some(b.to_string());
+                        ps.dirty = true;
+                    }
                 }
                 if ps.title.is_none() && auto_title.is_some() {
                     ps.title = auto_title;
@@ -479,12 +488,13 @@ fn sync_codex(
     let mut files = Vec::new();
     collect_jsonl_recursive(&sessions_root, &mut files);
 
-    // Batch non-matching cursor updates into a single transaction at the end.
+    // Batch non-matching cursor updates into a single transaction (flushing even if a later file fails).
     let mut skipped_cursors: Vec<(String, u64, i64, i64)> = Vec::new();
+    let mut first_err: Option<String> = None;
 
     for path in files {
         stats.files_scanned += 1;
-        ingest_codex_file(
+        if let Err(e) = ingest_codex_file(
             store,
             known_roots,
             &path,
@@ -492,7 +502,10 @@ fn sync_codex(
             path_match_cache,
             &mut skipped_cursors,
             stats,
-        )?;
+        ) {
+            first_err = Some(e);
+            break;
+        }
     }
 
     if !skipped_cursors.is_empty() {
@@ -519,6 +532,9 @@ fn sync_codex(
                 return Err(e);
             }
         }
+    }
+    if let Some(e) = first_err {
+        return Err(e);
     }
     Ok(())
 }
@@ -574,14 +590,16 @@ fn ingest_codex_file(
         return Ok(());
     }
 
-    let file = File::open(path).map_err(|e| e.to_string())?;
+    let Ok(file) = File::open(path) else {
+        return Ok(());
+    };
     let mut reader = BufReader::with_capacity(64 * 1024, file);
 
     // Always peek line 0 for session_meta to verify this file belongs to our project.
     let mut first_line = String::new();
-    let first_n = reader
-        .read_line(&mut first_line)
-        .map_err(|e| e.to_string())?;
+    let Ok(first_n) = reader.read_line(&mut first_line) else {
+        return Ok(());
+    };
     if first_n == 0 || !first_line.ends_with('\n') {
         return Ok(());
     }
@@ -627,10 +645,8 @@ fn ingest_codex_file(
     } else {
         (start_offset, prev_seq)
     };
-    if seek_to > first_n as u64 {
-        reader
-            .seek(SeekFrom::Start(seek_to))
-            .map_err(|e| e.to_string())?;
+    if seek_to > first_n as u64 && reader.seek(SeekFrom::Start(seek_to)).is_err() {
+        return Ok(());
     }
 
     store
@@ -650,7 +666,9 @@ fn ingest_codex_file(
 
         loop {
             line.clear();
-            let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+            let Ok(n) = reader.read_line(&mut line) else {
+                break;
+            };
             if n == 0 {
                 break;
             }
@@ -775,9 +793,11 @@ fn ingest_codex_file(
                         session_max_ts = ts;
                         session_dirty = true;
                     }
-                    if session_thread_id.is_none() && thread_id.is_some() {
-                        session_thread_id = thread_id;
-                        session_dirty = true;
+                    if let Some(tid) = thread_id {
+                        if session_thread_id.as_deref() != Some(tid.as_str()) {
+                            session_thread_id = Some(tid);
+                            session_dirty = true;
+                        }
                     }
                     if session_title.is_none() && auto_title.is_some() {
                         session_title = auto_title;
@@ -1130,5 +1150,70 @@ mod tests {
             tid2.as_deref(),
             Some("46471924-ea15-444b-9ffe-9a8be44dc53b")
         );
+    }
+
+    #[test]
+    fn session_branch_updates_to_latest_mid_session() {
+        let base = env::temp_dir().join(format!("rem-sync-branch-{}", now_ms()));
+        fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("rem.db");
+        let log_path = base.join("sess.jsonl");
+
+        let lines = [
+            r#"{"type":"user","sessionId":"s-br","gitBranch":"main","sentAtMs":1000,"message":{"role":"user","content":"Start on main"}}"#,
+            r#"{"type":"assistant","sessionId":"s-br","gitBranch":"feat/new","sentAtMs":2000,"message":{"role":"assistant","content":"Switched branch"}}"#,
+        ];
+        fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let mut store = Store::open(&db_path).unwrap();
+        let mut cursors = CursorMap::new();
+        let mut stats = SyncStats::default();
+        ingest_claude_file(&mut store, &log_path, &mut cursors, &mut stats).unwrap();
+
+        let sessions = store
+            .list_sessions(Some("feat/new"), None, None, None, 10)
+            .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].branch.as_deref(), Some("feat/new"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_codex_file_does_not_abort_remaining_sync() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = env::temp_dir().join(format!("rem-sync-unreadable-{}", now_ms()));
+        let proj = base.join("proj");
+        let codex_dir = base.join(".codex/sessions/2026/12/05");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&codex_dir).unwrap();
+        let db_path = base.join("rem.db");
+
+        let bad_file = codex_dir.join("01-unreadable.jsonl");
+        let good_file = codex_dir.join("02-good.jsonl");
+        let proj_str = fs::canonicalize(&proj).unwrap().to_string_lossy().to_string();
+        fs::write(&bad_file, "secret\n").unwrap();
+        fs::set_permissions(&bad_file, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(
+            &good_file,
+            format!(
+                "{}\n{}\n",
+                format!(r#"{{"type":"session_meta","payload":{{"id":"c-good","cwd":"{proj_str}"}}}}"#),
+                r#"{"type":"response_item","timestamp":"2026-12-05T10:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Still synced"}]}}"#
+            ),
+        )
+        .unwrap();
+
+        let mut store = Store::open(&db_path).unwrap();
+        let mut cursors = CursorMap::new();
+        let mut match_cache = HashMap::new();
+        let mut stats = SyncStats::default();
+        let roots = vec![fs::canonicalize(&proj).unwrap()];
+        sync_codex(&mut store, &roots, &base, &mut cursors, &mut match_cache, &mut stats).unwrap();
+        assert_eq!(stats.events_added, 1);
+
+        let _ = fs::set_permissions(&bad_file, fs::Permissions::from_mode(0o644));
+        let _ = fs::remove_dir_all(&base);
     }
 }

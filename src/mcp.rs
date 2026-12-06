@@ -148,7 +148,7 @@ fn tool_definitions() -> Value {
                     "thread_id": { "type": "string", "description": "Filter by shared T3 thread_id across handed-off provider sessions." },
                     "since_hours": { "type": "number", "description": "Only return sessions updated within the last N hours." },
                     "limit": { "type": "integer", "description": "Max sessions to return (default 20, max 200)." },
-                    "sync": { "type": "boolean", "description": "Run incremental transcript sync before reading (default true)." }
+                    "sync": { "type": "boolean", "description": "Run incremental transcript sync before reading. When omitted, syncs if >1.5s since last sync; set true to force an immediate sync or false to skip." }
                 }
             }
         },
@@ -166,7 +166,7 @@ fn tool_definitions() -> Value {
                     "file": { "type": "string", "description": "Filter to events touching a file path substring." },
                     "since_hours": { "type": "number" },
                     "limit": { "type": "integer", "description": "Max hits to return (default 15, max 100)." },
-                    "sync": { "type": "boolean", "description": "Run incremental transcript sync before searching (default true)." }
+                    "sync": { "type": "boolean", "description": "Run incremental transcript sync before searching. When omitted, syncs if >1.5s since last sync; set true to force an immediate sync or false to skip." }
                 }
             }
         },
@@ -182,7 +182,7 @@ fn tool_definitions() -> Value {
                     "end_seq": { "type": "integer", "description": "Last sequence number inclusive for session_id, or end index for thread_id (default start_seq + 20)." },
                     "max_chars_per_event": { "type": "integer", "description": "Truncate individual events above this byte count (default 4000)." },
                     "project_dir": { "type": "string" },
-                    "sync": { "type": "boolean" }
+                    "sync": { "type": "boolean", "description": "Run incremental transcript sync before reading (debounced 1.5s when omitted; true forces sync, false skips)." }
                 }
             }
         },
@@ -196,7 +196,7 @@ fn tool_definitions() -> Value {
                     "sql": { "type": "string", "description": "Read-only SQL SELECT or WITH statement." },
                     "max_rows": { "type": "integer", "description": "Max rows to return (default 100, max 500)." },
                     "project_dir": { "type": "string" },
-                    "sync": { "type": "boolean" }
+                    "sync": { "type": "boolean", "description": "Run incremental transcript sync before reading (debounced 1.5s when omitted; true forces sync, false skips)." }
                 }
             }
         },

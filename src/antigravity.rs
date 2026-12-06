@@ -205,9 +205,11 @@ fn ingest_conversation(
                     session_max_ts = ts;
                     session_dirty = true;
                 }
-                if session_thread_id.is_none() && thread_id.is_some() {
-                    session_thread_id = thread_id;
-                    session_dirty = true;
+                if let Some(tid) = thread_id {
+                    if session_thread_id.as_deref() != Some(tid.as_str()) {
+                        session_thread_id = Some(tid);
+                        session_dirty = true;
+                    }
                 }
                 if session_auto_title.is_none() && auto_title.is_some() {
                     session_auto_title = auto_title;
@@ -281,6 +283,10 @@ fn step_events_and_ts(step_type: i64, p: &[u8]) -> (Vec<Event>, Option<String>, 
     let mut out: Vec<Event> = Vec::new();
     let mut thread_id: Option<String> = None;
     let mut created_secs: Option<u64> = None;
+    let mut user_seen = false;
+    let mut reply_seen = false;
+    let mut tool_res_text: Option<&str> = None;
+    let mut tool_url: Option<&str> = None;
 
     for (field, wire, _, data) in PbIter::new(p) {
         if wire != 2 {
@@ -303,17 +309,15 @@ fn step_events_and_ts(step_type: i64, p: &[u8]) -> (Vec<Event>, Option<String>, 
             continue;
         }
         match (step_type, field) {
-            (STEP_USER, 19) => {
+            (STEP_USER, 19) if !user_seen => {
                 if let Some(t) = pb_first_str(data, 2) {
                     let (cleaned, tid) = clean_user_prompt(t);
-                    if thread_id.is_none() {
-                        thread_id = tid;
-                    }
+                    thread_id = tid;
                     out.push(("user".into(), None, cleaned, None));
+                    user_seen = true;
                 }
             }
             (STEP_MODEL, 20) => {
-                let mut reply_seen = false;
                 for (f, w, _, d) in PbIter::new(data) {
                     if w != 2 {
                         continue;
@@ -355,27 +359,25 @@ fn step_events_and_ts(step_type: i64, p: &[u8]) -> (Vec<Event>, Option<String>, 
             (STEP_TOOL, 140) => {
                 for (f, w, _, d) in PbIter::new(data) {
                     if f == 2 && w == 2 {
-                        let mut res_text: Option<&str> = None;
-                        let mut tool_url: Option<&str> = None;
                         for (tf, tw, _, td) in PbIter::new(d) {
                             if tw != 2 {
                                 continue;
                             }
-                            if tf == 1 && res_text.is_none() {
-                                res_text = std::str::from_utf8(td).ok().filter(|s| !s.is_empty());
+                            if tf == 1 && tool_res_text.is_none() {
+                                tool_res_text = std::str::from_utf8(td).ok().filter(|s| !s.is_empty());
                             } else if tf == 6 && tool_url.is_none() {
                                 tool_url = pb_first_str(td, 1);
                             }
-                        }
-                        if let Some(t) = res_text {
-                            let tool = tool_url.and_then(|u| u.rsplit('.').next().map(str::to_string));
-                            out.push(("tool_result".into(), tool, t.to_string(), None));
                         }
                     }
                 }
             }
             _ => {}
         }
+    }
+    if let Some(t) = tool_res_text {
+        let tool = tool_url.and_then(|u| u.rsplit('.').next().map(str::to_string));
+        out.push(("tool_result".into(), tool, t.to_string(), None));
     }
     out.retain(|e| !e.2.trim().is_empty());
     (out, thread_id, created_secs)
@@ -544,6 +546,18 @@ mod tests {
 
         // Garbage never panics.
         assert!(step_events(STEP_MODEL, &[0xff, 0xff, 0x07, 0x12, 0x80]).0.is_empty());
+
+        // Repeated top-level fields must not produce duplicate user/assistant/tool_result events.
+        let dup_user = [ld(19, &ld(2, b"first")), ld(19, &ld(2, b"second"))].concat();
+        assert_eq!(step_events(STEP_USER, &dup_user).0.len(), 1);
+        let dup_model = [ld(20, &ld(1, b"r1")), ld(20, &ld(1, b"r2"))].concat();
+        assert_eq!(step_events(STEP_MODEL, &dup_model).0.len(), 1);
+        let dup_tool = [
+            ld(140, &ld(2, &ld(1, b"out1"))),
+            ld(140, &ld(2, &ld(1, b"out2"))),
+        ]
+        .concat();
+        assert_eq!(step_events(STEP_TOOL, &dup_tool).0.len(), 1);
     }
 
     #[test]

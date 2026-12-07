@@ -123,6 +123,10 @@ impl Store {
         &self.conn
     }
 
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
     fn init_schema(&self) -> Result<(), String> {
         let ver: i64 = self
             .conn
@@ -263,45 +267,6 @@ impl Store {
             }
         }
         map
-    }
-
-    pub fn session_ids_without_thread(&self) -> Vec<String> {
-        let Ok(mut stmt) = self
-            .conn
-            .prepare_cached("SELECT session_id FROM sessions WHERE thread_id IS NULL")
-        else {
-            return Vec::new();
-        };
-        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
-            return Vec::new();
-        };
-        rows.flatten().collect()
-    }
-
-    /// Fill in `thread_id` for sessions that have none; never overwrites an existing one.
-    pub fn fill_thread_ids(&mut self, pairs: &[(String, String)]) -> Result<usize, String> {
-        if pairs.is_empty() {
-            return Ok(0);
-        }
-        let tx = self
-            .conn
-            .transaction()
-            .map_err(|e| format!("begin tx failed: {e}"))?;
-        let mut n = 0;
-        {
-            let mut stmt = tx
-                .prepare_cached(
-                    "UPDATE sessions SET thread_id = ?2 WHERE session_id = ?1 AND thread_id IS NULL",
-                )
-                .map_err(|e| format!("fill_thread_ids prepare failed: {e}"))?;
-            for (sid, tid) in pairs {
-                n += stmt
-                    .execute(params![sid, tid])
-                    .map_err(|e| format!("fill_thread_ids failed: {e}"))?;
-            }
-        }
-        tx.commit().map_err(|e| format!("commit failed: {e}"))?;
-        Ok(n)
     }
 
     pub fn query_read_only(&mut self, sql: &str, max_rows: usize) -> Result<Vec<Value>, String> {

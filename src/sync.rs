@@ -53,7 +53,7 @@ pub fn sync_project_transcripts(
 
     // Only new events can mean new sessions; skip the T3 lookup on idle syncs.
     if stats.events_added > 0 {
-        crate::t3::fill_thread_ids(store, &crate::t3::state_db_path(&home));
+        crate::t3::fill_thread_ids(store, &home);
     }
 
     Ok(stats)

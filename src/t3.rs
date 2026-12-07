@@ -1,67 +1,72 @@
 //! Read-only lookups in T3 Code's local state db (`<T3CODE_HOME or ~/.t3>/userdata/statev2.sqlite`).
 //!
-//! T3 records, for every provider session it runs, which T3 thread it belongs to:
-//! `orchestration_v2_projection_provider_threads.payload_json.nativeThreadRef.nativeId` is the
-//! provider's own session id (Claude `sessionId`, Codex `session_meta.id`, Antigravity conversation
-//! id), which is exactly the `session_id` rem stores for top-level sessions. This catches sessions
-//! that carry no `Context handoff` block, such as the first session of a thread or a `freshContext`
-//! restart. The schema is private to T3, so every failure here is silent and leaves rem unchanged.
+//! Maps provider session ids (`nativeThreadRef.nativeId`) to T3 `thread_id` for sessions without a
+//! `Context handoff` block (first session of a thread, `freshContext` restarts). Private schema:
+//! every failure is silent and leaves rem unchanged.
 
 use crate::db::{open_foreign, Store};
-use std::collections::HashMap;
+use rusqlite::params;
+use std::collections::HashSet;
 use std::env;
 use std::path::{Path, PathBuf};
 
-pub(crate) fn state_db_path(home: &Path) -> PathBuf {
+/// Fill missing `sessions.thread_id` values from T3's state db. Never overwrites existing ids.
+pub(crate) fn fill_thread_ids(store: &mut Store, home: &Path) {
+    let _ = try_fill(store, &state_db_path(home));
+}
+
+fn state_db_path(home: &Path) -> PathBuf {
     let base = env::var("T3CODE_HOME")
         .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| PathBuf::from(s.trim()))
         .unwrap_or_else(|| home.join(".t3"));
     base.join("userdata").join("statev2.sqlite")
 }
 
-/// Set `thread_id` on sessions that have none, using T3's provider-session map.
-/// Returns how many sessions were updated.
-pub(crate) fn fill_thread_ids(store: &mut Store, state_db: &Path) -> usize {
-    let missing = store.session_ids_without_thread();
-    if missing.is_empty() || !state_db.is_file() {
-        return 0;
-    }
-    let Some(by_native) = native_thread_map(state_db) else {
-        return 0;
-    };
-    let pairs: Vec<(String, String)> = missing
-        .into_iter()
-        .filter_map(|sid| by_native.get(&sid).map(|tid| (sid, tid.clone())))
+fn try_fill(store: &mut Store, state_db: &Path) -> Option<usize> {
+    let missing: HashSet<String> = store
+        .conn()
+        .prepare_cached("SELECT session_id FROM sessions WHERE thread_id IS NULL")
+        .ok()?
+        .query_map([], |r| r.get(0))
+        .ok()?
+        .flatten()
         .collect();
-    store.fill_thread_ids(&pairs).unwrap_or(0)
-}
+    if missing.is_empty() {
+        return Some(0);
+    }
 
-fn native_thread_map(state_db: &Path) -> Option<HashMap<String, String>> {
-    let conn = open_foreign(state_db)?;
-    let mut stmt = conn
+    let pairs: Vec<(String, String)> = open_foreign(state_db)?
         .prepare(
             "SELECT json_extract(payload_json, '$.nativeThreadRef.nativeId'), thread_id
              FROM orchestration_v2_projection_provider_threads
              WHERE json_valid(payload_json)",
         )
-        .ok()?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
-        })
-        .ok()?;
-    let mut map = HashMap::new();
-    for (native, thread) in rows.flatten() {
-        if let (Some(n), Some(t)) = (native, thread) {
-            if !n.is_empty() && !t.is_empty() {
-                map.insert(n, t);
-            }
+        .ok()?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .ok()?
+        .flatten()
+        .filter(|(n, t)| !t.is_empty() && missing.contains(n))
+        .collect();
+    if pairs.is_empty() {
+        return Some(0);
+    }
+
+    let tx = store.conn_mut().transaction().ok()?;
+    let mut updated = 0;
+    {
+        let mut stmt = tx
+            .prepare_cached(
+                "UPDATE sessions SET thread_id = ?2 WHERE session_id = ?1 AND thread_id IS NULL",
+            )
+            .ok()?;
+        for (sid, tid) in &pairs {
+            updated += stmt.execute(params![sid, tid]).unwrap_or(0);
         }
     }
-    Some(map)
+    tx.commit().ok()?;
+    Some(updated)
 }
 
 #[cfg(test)]
@@ -71,80 +76,58 @@ mod tests {
     use rusqlite::Connection;
     use std::fs;
 
-    fn t3_state(path: &Path, rows: &[(&str, &str)]) {
-        let c = Connection::open(path).unwrap();
-        c.execute_batch(
-            "CREATE TABLE orchestration_v2_projection_provider_threads (
-                provider_thread_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, payload_json TEXT NOT NULL)",
-        )
-        .unwrap();
-        for (i, (native, thread)) in rows.iter().enumerate() {
-            let payload = format!(r#"{{"nativeThreadRef":{{"nativeId":"{native}","strength":"strong"}}}}"#);
-            c.execute(
-                "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?1, ?2, ?3)",
-                rusqlite::params![format!("pt{i}"), thread, payload],
-            )
-            .unwrap();
-        }
-        // A provider thread that has not started yet has no native id.
-        c.execute(
-            "INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pending', 't-pending', '{}')",
-            [],
-        )
-        .unwrap();
-    }
-
     #[test]
-    fn fills_missing_thread_ids_without_overwriting() {
-        let base = env::temp_dir().join(format!("rem-t3-fill-{}", now_ms()));
+    fn fills_missing_thread_ids_and_fails_open() {
+        let base = env::temp_dir().join(format!("rem-t3-{}", now_ms()));
         fs::create_dir_all(&base).unwrap();
-        let state = base.join("statev2.sqlite");
-        t3_state(
-            &state,
-            &[("claude-1", "thread-a"), ("fresh-2", "thread-a"), ("codex-3", "thread-b")],
-        );
 
         let mut store = Store::open(&base.join("rem.db")).unwrap();
-        for sid in ["claude-1", "fresh-2", "codex-3", "cli-only"] {
-            store.upsert_session(sid, None, "claude", None, None, 1, None, false).unwrap();
+        for sid in ["s1", "s2", "cli-only"] {
+            store.upsert_session(sid, None, "claude-code", None, None, 1, None, false).unwrap();
         }
         store
-            .upsert_session("handoff-4", Some("thread-from-handoff"), "codex", None, None, 1, None, false)
+            .upsert_session("kept", Some("from-handoff"), "codex", None, None, 1, None, false)
             .unwrap();
 
-        assert_eq!(fill_thread_ids(&mut store, &state), 3);
+        // Missing file and foreign schema both fail open.
+        assert_eq!(try_fill(&mut store, &base.join("absent.sqlite")).unwrap_or(0), 0);
+        let foreign = base.join("other.sqlite");
+        Connection::open(&foreign)
+            .unwrap()
+            .execute_batch("CREATE TABLE unrelated (x INTEGER)")
+            .unwrap();
+        assert_eq!(try_fill(&mut store, &foreign).unwrap_or(0), 0);
+
+        // Synthetic T3 state: two sessions on one thread, a conflict for `kept`, pending, and invalid JSON.
+        let state = base.join("statev2.sqlite");
+        Connection::open(&state)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE orchestration_v2_projection_provider_threads (
+                    provider_thread_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, payload_json TEXT NOT NULL);
+                 INSERT INTO orchestration_v2_projection_provider_threads VALUES
+                    ('p1', 'thread-a', '{\"nativeThreadRef\":{\"nativeId\":\"s1\"}}'),
+                    ('p2', 'thread-a', '{\"nativeThreadRef\":{\"nativeId\":\"s2\"}}'),
+                    ('p3', 'thread-t3', '{\"nativeThreadRef\":{\"nativeId\":\"kept\"}}'),
+                    ('p4', 'thread-p', '{}'),
+                    ('p5', 'thread-bad', 'not-json');",
+            )
+            .unwrap();
+
+        assert_eq!(try_fill(&mut store, &state), Some(2));
         let tid = |sid: &str| -> Option<String> {
             store
                 .conn()
                 .query_row("SELECT thread_id FROM sessions WHERE session_id = ?1", [sid], |r| r.get(0))
                 .unwrap()
         };
-        assert_eq!(tid("claude-1").as_deref(), Some("thread-a"));
-        assert_eq!(tid("fresh-2").as_deref(), Some("thread-a"));
-        assert_eq!(tid("codex-3").as_deref(), Some("thread-b"));
+        assert_eq!(tid("s1").as_deref(), Some("thread-a"));
+        assert_eq!(tid("s2").as_deref(), Some("thread-a"));
+        assert_eq!(tid("kept").as_deref(), Some("from-handoff"));
         assert_eq!(tid("cli-only"), None);
-        assert_eq!(tid("handoff-4").as_deref(), Some("thread-from-handoff"));
 
-        // Nothing left to fill: a second pass is a no-op.
-        assert_eq!(fill_thread_ids(&mut store, &state), 0);
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn missing_or_foreign_schema_is_ignored() {
-        let base = env::temp_dir().join(format!("rem-t3-schema-{}", now_ms()));
-        fs::create_dir_all(&base).unwrap();
-        let mut store = Store::open(&base.join("rem.db")).unwrap();
-        store.upsert_session("s1", None, "claude", None, None, 1, None, false).unwrap();
-
-        assert_eq!(fill_thread_ids(&mut store, &base.join("absent.sqlite")), 0);
-
-        let other = base.join("other.sqlite");
-        Connection::open(&other)
-            .unwrap()
-            .execute_batch("CREATE TABLE unrelated (x INTEGER)")
-            .unwrap();
-        assert_eq!(fill_thread_ids(&mut store, &other), 0);
+        // Idempotent second pass.
+        assert_eq!(try_fill(&mut store, &state), Some(0));
         let _ = fs::remove_dir_all(&base);
     }
 }

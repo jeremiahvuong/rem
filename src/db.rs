@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAX_EVENT_CHARS: usize = 32_768;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -200,6 +200,11 @@ impl Store {
 
                 CREATE TABLE IF NOT EXISTS known_roots (
                     root TEXT PRIMARY KEY
+                );
+
+                CREATE TABLE IF NOT EXISTS adopted_threads (
+                    thread_id   TEXT PRIMARY KEY,
+                    origin_root TEXT NOT NULL
                 );",
             )
             .map_err(|e| format!("failed to initialize schema: {e}"))?;

@@ -15,7 +15,7 @@ use crate::sync::{
 };
 use rusqlite::Connection;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -36,12 +36,21 @@ pub fn sync_antigravity(
 ) -> Result<(), String> {
     let mut cursors = store.load_all_cursors();
     let mut match_cache = HashMap::new();
-    sync_antigravity_with_cache(store, known_roots, home, &mut cursors, &mut match_cache, stats)
+    sync_antigravity_with_cache(
+        store,
+        known_roots,
+        &HashSet::new(),
+        home,
+        &mut cursors,
+        &mut match_cache,
+        stats,
+    )
 }
 
 pub(crate) fn sync_antigravity_with_cache(
     store: &mut Store,
     known_roots: &[PathBuf],
+    adopted: &HashSet<String>,
     home: &Path,
     cursors: &mut CursorMap,
     path_match_cache: &mut HashMap<String, bool>,
@@ -55,12 +64,13 @@ pub(crate) fn sync_antigravity_with_cache(
             continue;
         };
         for (id, title, uris) in convs {
-            let uris: Vec<String> = serde_json::from_str(&uris).unwrap_or_default();
-            let in_project = uris
-                .iter()
-                .filter_map(|u| u.strip_prefix("file://"))
-                .any(|p| path_matches_project_cached(&p.replace("%20", " "), known_roots, path_match_cache));
-            if !in_project {
+            let include = adopted.contains(&id)
+                || serde_json::from_str::<Vec<String>>(&uris)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|u| u.strip_prefix("file://"))
+                    .any(|p| path_matches_project_cached(&p.replace("%20", " "), known_roots, path_match_cache));
+            if !include {
                 continue;
             }
             stats.files_scanned += 1;

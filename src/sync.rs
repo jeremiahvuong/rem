@@ -3,7 +3,7 @@ use crate::project::ProjectContext;
 use rusqlite::params;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
@@ -33,27 +33,37 @@ pub fn sync_project_transcripts(
     let mut path_match_cache: HashMap<String, bool> = HashMap::new();
     let mut stats = SyncStats::default();
 
-    sync_claude_code(store, &known_roots, &home, &mut cursors, &mut stats)?;
-    sync_codex(
-        store,
-        &known_roots,
-        &home,
-        &mut cursors,
-        &mut path_match_cache,
-        &mut stats,
-    )?;
-    crate::antigravity::sync_antigravity_with_cache(
-        store,
-        &known_roots,
-        &home,
-        &mut cursors,
-        &mut path_match_cache,
-        &mut stats,
-    )?;
+    for _ in 0..4 {
+        let adopted = crate::t3::adopted_sessions(store, &home);
+        let before = stats.events_added;
+        sync_claude_code(store, &known_roots, &adopted, &home, &mut cursors, &mut stats)?;
+        sync_codex(
+            store,
+            &known_roots,
+            &adopted.ids,
+            &home,
+            &mut cursors,
+            &mut path_match_cache,
+            &mut stats,
+        )?;
+        crate::antigravity::sync_antigravity_with_cache(
+            store,
+            &known_roots,
+            &adopted.ids,
+            &home,
+            &mut cursors,
+            &mut path_match_cache,
+            &mut stats,
+        )?;
 
-    // Only new events can mean new sessions; skip the T3 lookup on idle syncs.
-    if stats.events_added > 0 {
-        crate::t3::fill_thread_ids(store, &home);
+        // Only new events can mean new sessions or launches; skip T3 lookups on idle syncs.
+        if stats.events_added == before {
+            break;
+        }
+        // Fill thread ids and ingest any newly adopted threads in this same sync.
+        if !crate::t3::fill_and_adopt(store, &home, &known_roots) {
+            break;
+        }
     }
 
     Ok(stats)
@@ -110,6 +120,7 @@ fn encode_claude_project_dir(path: &Path) -> String {
 fn sync_claude_code(
     store: &mut Store,
     known_roots: &[PathBuf],
+    adopted: &crate::t3::Adopted,
     home: &Path,
     cursors: &mut CursorMap,
     stats: &mut SyncStats,
@@ -128,8 +139,22 @@ fn sync_claude_code(
     }
 
     let mut files = Vec::new();
-    for dir in dirs_to_check {
-        collect_jsonl_recursive(&dir, &mut files);
+    for dir in &dirs_to_check {
+        collect_jsonl_recursive(dir, &mut files);
+    }
+    // Adopted threads ran in other folders: take only their `<id>.jsonl` and `<id>/subagents/`.
+    for root in &adopted.roots {
+        let dir = projects_root.join(encode_claude_project_dir(root));
+        if dirs_to_check.contains(&dir) {
+            continue;
+        }
+        for id in &adopted.ids {
+            let log = dir.join(format!("{id}.jsonl"));
+            if log.is_file() {
+                files.push(log);
+            }
+            collect_jsonl_recursive(&dir.join(id), &mut files);
+        }
     }
 
     for path in files {
@@ -486,6 +511,7 @@ fn extract_claude_content(
 fn sync_codex(
     store: &mut Store,
     known_roots: &[PathBuf],
+    adopted: &HashSet<String>,
     home: &Path,
     cursors: &mut CursorMap,
     path_match_cache: &mut HashMap<String, bool>,
@@ -508,6 +534,7 @@ fn sync_codex(
         if let Err(e) = ingest_codex_file(
             store,
             known_roots,
+            adopted,
             &path,
             cursors,
             path_match_cache,
@@ -583,9 +610,11 @@ pub(crate) fn path_matches_project_cached(
     matched
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ingest_codex_file(
     store: &mut Store,
     known_roots: &[PathBuf],
+    adopted: &HashSet<String>,
     path: &Path,
     cursors: &mut CursorMap,
     path_match_cache: &mut HashMap<String, bool>,
@@ -596,7 +625,17 @@ fn ingest_codex_file(
         return Ok(());
     };
     let key = path.to_string_lossy().to_string();
-    let (start_offset, prev_mtime, prev_seq) = cursors.get(&key).copied().unwrap_or((0, 0, 0));
+    // `rollout-<timestamp>-<session id>.jsonl`; the id is what T3 records for adopted threads.
+    let adopted_id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.get(s.len().saturating_sub(36)..))
+        .filter(|id| adopted.contains(*id));
+    // A previously skipped rollout has seq == 0 at its old end; reset it once adopted.
+    let (start_offset, prev_mtime, prev_seq) = match cursors.get(&key) {
+        Some(&c) if adopted_id.is_none() || c.2 > 0 => c,
+        _ => (0, 0, 0),
+    };
     if start_offset == len && prev_mtime == mtime_ms {
         return Ok(());
     }
@@ -620,9 +659,8 @@ fn ingest_codex_file(
     };
     let payload = meta.get("payload");
     let cwd = payload.and_then(|p| p.get("cwd")).and_then(Value::as_str);
-    let matches = cwd
-        .map(|c| path_matches_project_cached(c, known_roots, path_match_cache))
-        .unwrap_or(false);
+    let matches = adopted_id.is_some()
+        || cwd.is_some_and(|c| path_matches_project_cached(c, known_roots, path_match_cache));
     if !matches {
         skipped_cursors.push((key, len, mtime_ms, prev_seq));
         return Ok(());
@@ -1169,6 +1207,7 @@ mod tests {
         ingest_codex_file(
             &mut store,
             &roots,
+            &HashSet::new(),
             &log_path,
             &mut cursors,
             &mut match_cache,
@@ -1195,6 +1234,46 @@ mod tests {
             .unwrap();
         assert_eq!(out_hits.len(), 1);
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn adopted_codex_file_ignores_earlier_skip_cursor() {
+        let base = env::temp_dir().join(format!("rem-sync-adopt-{}", now_ms()));
+        let (proj, other) = (base.join("proj"), base.join("blog"));
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let id = "01a1ae2c-eb40-7780-a3ad-3e5d1cba3b4c";
+        let log = base.join(format!("rollout-2026-12-07T10-00-00-{id}.jsonl"));
+        let other_str = other.to_string_lossy();
+        fs::write(
+            &log,
+            format!(
+                r#"{{"type":"session_meta","payload":{{"id":"{id}","cwd":"{other_str}"}}}}
+{{"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"Write the post"}}]}}}}
+"#
+            ),
+        )
+        .unwrap();
+
+        let mut store = Store::open(&base.join("rem.db")).unwrap();
+        let roots = vec![fs::canonicalize(&proj).unwrap()];
+        let (mut cursors, mut cache, mut stats) = (CursorMap::new(), HashMap::new(), SyncStats::default());
+        let mut ingest = |store: &mut Store, adopted: &HashSet<String>, cursors: &mut CursorMap| {
+            let mut skipped = Vec::new();
+            ingest_codex_file(store, &roots, adopted, &log, cursors, &mut cache, &mut skipped, &mut stats).unwrap();
+            for (k, off, mtime, seq) in skipped {
+                cursors.insert(k, (off, mtime, seq));
+            }
+        };
+
+        // Outside the project: skipped, leaving a cursor at the end of the file.
+        ingest(&mut store, &HashSet::new(), &mut cursors);
+        assert!(store.read_session(id, 0, 5, 4096).unwrap().is_empty());
+
+        // Once adopted, the whole file is ingested despite that cursor.
+        ingest(&mut store, &HashSet::from([id.to_string()]), &mut cursors);
+        assert_eq!(store.read_session(id, 0, 5, 4096).unwrap().len(), 1);
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1326,7 +1405,7 @@ mod tests {
         let mut match_cache = HashMap::new();
         let mut stats = SyncStats::default();
         let roots = vec![fs::canonicalize(&proj).unwrap()];
-        sync_codex(&mut store, &roots, &base, &mut cursors, &mut match_cache, &mut stats).unwrap();
+        sync_codex(&mut store, &roots, &HashSet::new(), &base, &mut cursors, &mut match_cache, &mut stats).unwrap();
         assert_eq!(stats.events_added, 1);
 
         let _ = fs::set_permissions(&bad_file, fs::Permissions::from_mode(0o644));
@@ -1430,7 +1509,7 @@ mod tests {
         let mut skipped = Vec::new();
         let mut stats = SyncStats::default();
         let roots = vec![fs::canonicalize(&base).unwrap_or(base.clone())];
-        ingest_codex_file(&mut store, &roots, &log_path, &mut cursors, &mut match_cache, &mut skipped, &mut stats).unwrap();
+        ingest_codex_file(&mut store, &roots, &HashSet::new(), &log_path, &mut cursors, &mut match_cache, &mut skipped, &mut stats).unwrap();
 
         // Previously the image-only message and image-only tool output were dropped (1 event).
         assert_eq!(stats.events_added, 3);

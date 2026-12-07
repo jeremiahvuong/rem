@@ -145,7 +145,7 @@ fn handle_connection(
         ("GET", "/api/search") => {
             let q = params.get("q").map(String::as_str).unwrap_or("");
             let role = params.get("role").map(String::as_str).filter(|s| !s.is_empty());
-            match store.search(q, None, role, None, None, 50) {
+            match store.search(q, None, role, None, None, None, 50) {
                 Ok(hits) => write_json(&mut stream, "200 OK", &json!(hits)),
                 Err(e) => write_json(&mut stream, "400 Bad Request", &json!({ "error": e })),
             }

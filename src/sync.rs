@@ -1226,11 +1226,11 @@ mod tests {
         assert_eq!(sessions[0].git_sha.as_deref(), Some("deadbeef1234"));
 
         let hits = store
-            .search("cargo test", None, Some("tool_call"), None, None, 10)
+            .search("cargo test", None, Some("tool_call"), None, None, None, 10)
             .unwrap();
         assert_eq!(hits.len(), 1);
         let out_hits = store
-            .search("test result", None, Some("tool_result"), None, None, 10)
+            .search("test result", None, Some("tool_result"), None, None, None, 10)
             .unwrap();
         assert_eq!(out_hits.len(), 1);
 
@@ -1482,7 +1482,7 @@ mod tests {
         let sessions = store.list_sessions(None, Some("claude-code"), None, None, 10).unwrap();
         assert_eq!(sessions[0].title.as_deref(), Some("why is this orange?"));
 
-        let hits = store.search("png", None, None, None, None, 10).unwrap();
+        let hits = store.search("png", None, None, None, None, None, 10).unwrap();
         assert_eq!(hits.len(), 2);
 
         let _ = fs::remove_dir_all(&base);

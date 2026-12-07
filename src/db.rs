@@ -446,6 +446,7 @@ impl Store {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn search(
         &self,
         query: &str,
@@ -453,6 +454,7 @@ impl Store {
         role: Option<&str>,
         file: Option<&str>,
         since_ms: Option<i64>,
+        exclude_session: Option<&str>,
         limit: i64,
     ) -> Result<Vec<SearchHit>, String> {
         if query.trim().is_empty() {
@@ -460,8 +462,9 @@ impl Store {
         }
         let limit = limit.clamp(1, 100);
         let file_like = file.map(|f| format!("%{f}%"));
-        let run =
-            |q: &str| self.run_fts_query(q, branch, role, file_like.as_deref(), since_ms, limit);
+        let run = |q: &str| {
+            self.run_fts_query(q, branch, role, file_like.as_deref(), since_ms, exclude_session, limit)
+        };
 
         let hits = run(query)
             .or_else(|_| run(&escape_fts_query(query, true)))
@@ -475,6 +478,7 @@ impl Store {
         Ok(hits)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_fts_query(
         &self,
         fts_query: &str,
@@ -482,6 +486,7 @@ impl Store {
         role: Option<&str>,
         file_like: Option<&str>,
         since_ms: Option<i64>,
+        exclude_session: Option<&str>,
         limit: i64,
     ) -> Result<Vec<SearchHit>, String> {
         let mut stmt = self
@@ -520,6 +525,7 @@ impl Store {
                    ))
                    AND (?4 IS NULL OR COALESCE(e.files_touched, '') LIKE ?4)
                    AND (?5 IS NULL OR e.ts >= ?5)
+                   AND (?7 IS NULL OR e.session_id <> ?7)
                  ORDER BY score ASC, e.ts DESC
                  LIMIT ?6",
             )
@@ -527,7 +533,7 @@ impl Store {
 
         let rows = stmt
             .query_map(
-                params![fts_query, branch, role, file_like, since_ms, limit],
+                params![fts_query, branch, role, file_like, since_ms, limit, exclude_session],
                 |r| {
                     Ok(SearchHit {
                         session_id: r.get(0)?,
@@ -1047,7 +1053,7 @@ mod tests {
         assert_eq!((s0, s1), (0, 1));
 
         let hits = store
-            .search("refreshToken", None, None, Some("auth.rs"), None, 10)
+            .search("refreshToken", None, None, Some("auth.rs"), None, None, 10)
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, "sess-1");
@@ -1213,7 +1219,7 @@ mod tests {
         assert_eq!(local_list, vec!["local-1:subagent:a1", "local-1"]);
 
         let main_hits = store
-            .search("sharedterm", Some("main"), None, None, None, 10)
+            .search("sharedterm", Some("main"), None, None, None, None, 10)
             .unwrap();
         assert_eq!(main_hits.len(), 2);
         assert!(main_hits.iter().all(|h| h.origin.is_none()));
@@ -1322,7 +1328,7 @@ mod tests {
 
         // Default search (role = None) suppresses rem self-echoes and puts decision first.
         let hits = store
-            .search("cross-project adoption", None, None, None, None, 10)
+            .search("cross-project adoption", None, None, None, None, None, 10)
             .unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].role, "decision");
@@ -1332,6 +1338,7 @@ mod tests {
         let none = store
             .search(
                 "cross-project AND nonexistentword",
+                None,
                 None,
                 None,
                 None,
@@ -1349,10 +1356,41 @@ mod tests {
                 Some("tool_call"),
                 None,
                 None,
+                None,
                 10,
             )
             .unwrap();
         assert_eq!(raw_calls.len(), 3);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn search_excludes_only_the_exact_caller_session() {
+        let path = env::temp_dir().join(format!("rem-exclude-{}.db", now_ms()));
+        let store = Store::open(&path).unwrap();
+        for sid in ["live", "live:subagent:a", "older"] {
+            store
+                .upsert_session(sid, None, "claude-code", None, None, 1000, None, false)
+                .unwrap();
+            store
+                .append_event(sid, Some(0), 1000, "user", None, "roadmap", None)
+                .unwrap();
+        }
+        let ids = |exclude| -> Vec<String> {
+            let mut ids: Vec<_> = store
+                .search("roadmap", None, None, None, None, exclude, 10)
+                .unwrap()
+                .into_iter()
+                .map(|h| h.session_id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids(None), ["live", "live:subagent:a", "older"]);
+        assert_eq!(ids(Some("live")), ["live:subagent:a", "older"]);
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
@@ -1379,9 +1417,9 @@ mod tests {
             .unwrap();
 
         // Bare/misplaced boolean operators fall back to literal matching instead of throwing an FTS5 error.
-        assert!(store.search("NOT NULL", None, None, None, None, 10).is_ok());
-        assert!(store.search("foo AND", None, None, None, None, 10).is_ok());
-        assert!(store.search("   ", None, None, None, None, 10).unwrap().is_empty());
+        assert!(store.search("NOT NULL", None, None, None, None, None, 10).is_ok());
+        assert!(store.search("foo AND", None, None, None, None, None, 10).is_ok());
+        assert!(store.search("   ", None, None, None, None, None, 10).unwrap().is_empty());
 
         // Non-verbatim word ("disable") fails strict AND and falls back to OR.
         let hits = store
@@ -1390,7 +1428,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
+                None, None,
                 5,
             )
             .unwrap();

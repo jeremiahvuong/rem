@@ -16,7 +16,7 @@ const SCHEMA_SUMMARY: &str = "Tables: sessions(session_id, thread_id, agent, bra
 const SERVER_INSTRUCTIONS: &str = "\
 Full-text recall over this project's past sessions: Claude Code, Codex, Antigravity, git worktrees, and T3 threads it launched in other folders. \
 Use it when context from another session isn't in the current code: many past sessions, content buried mid-conversation, another agent's work, or a cross-project thread. Skip otherwise to avoid bloating context. \
-Start with `memory_search`; hits carry session_id, thread_id, seq, and title. \
+Start with `memory_search`; hits carry session_id, thread_id, seq, and title, and when known your current session is left out (`excluded_session`). \
 Then `memory_read(thread_id, roles: [\"user\", \"assistant\"])` reads a thread from the start, or `memory_read(session_id, start_seq: <hit seq>)` reads from a hit; pass `next_start` back as `start_seq` for more. \
 `memory_query` runs read-only SQL for structured lookups, e.g. every user turn in a thread or sessions that touched a file. \
 Omit `branch` unless narrowing to local Claude/Codex sessions (`branch` is NULL for Antigravity and excludes adopted cross-project threads).";
@@ -112,7 +112,8 @@ pub fn run_mcp_server() -> Result<(), String> {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                match dispatch_tool(&mut cache, name, &args) {
+                let caller = (name == "memory_search").then(caller_session).flatten();
+                match dispatch_tool(&mut cache, name, &args, caller.as_deref()) {
                     Ok(payload) => json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -183,7 +184,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "memory_search",
-            "description": "FTS5 BM25 search over past turns, tool logs, decisions, and handoffs (decisions/handoffs rank first). Returns snippets with session_id, thread_id, seq, and session title; follow up with memory_read.",
+            "description": "FTS5 BM25 search over past turns, tool logs, decisions, and handoffs (decisions/handoffs rank first). Returns snippets with session_id, thread_id, seq, and session title (leaving out the caller's own session as excluded_session when known); follow up with memory_read.",
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
@@ -309,7 +310,39 @@ fn get_or_open<'a>(
     Ok(entry)
 }
 
-fn dispatch_tool(cache: &mut ProjectCache, name: &str, args: &Value) -> Result<String, String> {
+/// The calling agent's own session, which search hides because it is already in the caller's context.
+/// Under Claude Code on Unix, reads the live session id from `~/.claude/sessions/<parent pid>.json`
+/// first, falling back to `CLAUDE_CODE_SESSION_ID`.
+fn caller_session() -> Option<String> {
+    let claude_env = env::var("CLAUDE_CODE_SESSION_ID")
+        .ok()
+        .filter(|s| !s.is_empty())?;
+    claude_live_session().or(Some(claude_env))
+}
+
+#[cfg(unix)]
+fn claude_live_session() -> Option<String> {
+    let home = env::var("HOME").ok()?;
+    let pid = std::os::unix::process::parent_id();
+    let path = PathBuf::from(home).join(format!(".claude/sessions/{pid}.json"));
+    let json: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    json["sessionId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+#[cfg(not(unix))]
+fn claude_live_session() -> Option<String> {
+    None
+}
+
+fn dispatch_tool(
+    cache: &mut ProjectCache,
+    name: &str,
+    args: &Value,
+    caller: Option<&str>,
+) -> Result<String, String> {
     let sync_mode = match args.get("sync").and_then(Value::as_bool) {
         Some(false) => SyncMode::Skip,
         Some(true) => SyncMode::Force,
@@ -353,19 +386,22 @@ fn dispatch_tool(cache: &mut ProjectCache, name: &str, args: &Value) -> Result<S
             let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(15);
             let hits = entry
                 .store
-                .search(query, branch, role, file, since_ms, limit)?;
+                .search(query, branch, role, file, since_ms, caller, limit)?;
             // Antigravity and adopted sessions have no local branch, so `branch` silently hides them.
             let branch_hid_matches = hits.is_empty()
                 && branch.is_some()
                 && !entry
                     .store
-                    .search(query, None, role, file, since_ms, 1)?
+                    .search(query, None, role, file, since_ms, caller, 1)?
                     .is_empty();
             let mut out = json!({
                 "db_path": entry.ctx.db_path,
                 "query": query,
                 "hits": hits
             });
+            if let Some(sid) = caller {
+                out["excluded_session"] = json!(sid);
+            }
             if branch_hid_matches {
                 out["hint"] = json!("0 hits with `branch`, but matches exist without it (Antigravity and adopted sessions have no branch). Retry omitting `branch`.");
             }
@@ -567,7 +603,7 @@ mod tests {
             args.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            dispatch_tool(&mut cache, name, &args)
+            dispatch_tool(&mut cache, name, &args, None)
         };
 
         // A branch filter hides Antigravity (branch=NULL) sessions; the hint says so.
@@ -576,6 +612,7 @@ mod tests {
         )
         .unwrap();
         assert!(search["hits"].as_array().unwrap().is_empty());
+        assert!(search.get("excluded_session").is_none());
         assert!(search["hint"]
             .as_str()
             .unwrap()
@@ -606,6 +643,21 @@ mod tests {
         let sql_err =
             call("memory_query", json!({"sql": "SELECT nope FROM sessions"})).unwrap_err();
         assert!(sql_err.contains("sessions("));
+
+        // If the only matching session is the caller itself, branch_hid_matches stays quiet.
+        let self_only: Value = serde_json::from_str(
+            &dispatch_tool(
+                &mut cache,
+                "memory_search",
+                &json!({"project_dir": dir_s, "sync": false, "query": "OOM", "branch": "main"}),
+                Some("ag-1"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(self_only["hits"].as_array().unwrap().is_empty());
+        assert_eq!(self_only["excluded_session"], "ag-1");
+        assert!(self_only.get("hint").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -683,7 +735,7 @@ mod tests {
             args.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            serde_json::from_str(&dispatch_tool(&mut cache, name, &args).unwrap()).unwrap()
+            serde_json::from_str(&dispatch_tool(&mut cache, name, &args, None).unwrap()).unwrap()
         };
 
         // Roles filter before the page limit, so prose past raw seq 20 is reached, uncapped.
@@ -753,6 +805,27 @@ mod tests {
             .collect();
         assert!(titles.contains(&("s1", Some("Bio roadmap"))));
         assert!(titles.contains(&("s1:subagent:a", Some("Bio roadmap"))));
+        assert!(hits.get("excluded_session").is_none());
+
+        // Caller exclusion reports excluded_session and keeps subagents searchable.
+        let excluded: Value = serde_json::from_str(
+            &dispatch_tool(
+                &mut cache,
+                "memory_search",
+                &json!({"project_dir": dir_s, "sync": false, "query": "roadmap"}),
+                Some("s1"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(excluded["excluded_session"], "s1");
+        let excluded_sids: Vec<_> = excluded["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["session_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(excluded_sids, vec!["s1:subagent:a"]);
 
         // A memory_read result ingested as a tool_result is hidden from default search.
         let store = &cache.get_mut(&dir).unwrap().store;
@@ -762,7 +835,7 @@ mod tests {
         store
             .append_event("echo", Some(0), 3000, "tool_result", None, &raw_text, None)
             .unwrap();
-        let echo_hits = store.search("db_path", None, None, None, None, 10).unwrap();
+        let echo_hits = store.search("db_path", None, None, None, None, None, 10).unwrap();
         assert!(echo_hits.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);

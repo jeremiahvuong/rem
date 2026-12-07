@@ -9,6 +9,15 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const SYNC_DEBOUNCE: Duration = Duration::from_millis(1500);
+/// Newest first; an unsupported request gets the newest.
+const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+const SCHEMA_SUMMARY: &str = "Tables: sessions(session_id, thread_id, agent, branch, git_sha, started_at, updated_at, title), events(id, session_id, seq, ts, role, tool_name, content, files_touched), events_fts(content, files_touched), adopted_threads(thread_id, origin_root).";
+
+const SERVER_INSTRUCTIONS: &str = "\
+Shared append-only project memory across Claude Code, Codex, Antigravity, and git worktrees. \
+Only query when you think (or the request suggests) prior sessions or another thread hold context not in current code — e.g. past decisions/tradeoffs, what happened earlier, a handed-off/cross-project thread, or a recurring bug. Skip otherwise to avoid bloating context. \
+Start with `memory_search`; use `memory_read(..., roles?)` for verbatim turns. \
+Omit `branch` unless narrowing to local Claude/Codex sessions (`branch` is NULL for Antigravity and excludes adopted cross-project threads).";
 
 struct CachedProject {
     ctx: ProjectContext,
@@ -63,20 +72,28 @@ pub fn run_mcp_server() -> Result<(), String> {
         let id = id.unwrap();
 
         let response = match method {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {
-                        "tools": {}
-                    },
-                    "serverInfo": {
-                        "name": "rem",
-                        "version": env!("CARGO_PKG_VERSION")
+            "initialize" => {
+                let requested = params.get("protocolVersion").and_then(Value::as_str);
+                let version = PROTOCOL_VERSIONS
+                    .iter()
+                    .find(|v| Some(**v) == requested)
+                    .unwrap_or(&PROTOCOL_VERSIONS[0]);
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": version,
+                        "capabilities": {
+                            "tools": {}
+                        },
+                        "serverInfo": {
+                            "name": "rem",
+                            "version": env!("CARGO_PKG_VERSION")
+                        },
+                        "instructions": SERVER_INSTRUCTIONS
                     }
-                }
-            }),
+                })
+            }
             "ping" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -135,85 +152,104 @@ fn write_json<W: Write>(out: &mut W, val: &Value) -> Result<(), String> {
 }
 
 fn tool_definitions() -> Value {
+    let role_enum = json!([
+        "user",
+        "assistant",
+        "tool_call",
+        "tool_result",
+        "handoff",
+        "decision",
+        "note"
+    ]);
     json!([
         {
             "name": "memory_list_sessions",
-            "description": "List recent agent sessions for this project (shared across all git worktrees). Use first to orient on recent work, branches, and handoffs.",
+            "description": "List recent sessions across all worktrees and agents (Claude Code, Codex, Antigravity).",
+            "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "project_dir": { "type": "string", "description": "Optional project directory (defaults to current working directory)." },
-                    "branch": { "type": "string", "description": "Filter by git branch name (populated for claude-code, codex, and memory_append; null for antigravity). Excludes sessions adopted from other folders." },
-                    "agent": { "type": "string", "description": "Filter by agent name (claude-code, codex, antigravity, or a memory_append agent name)." },
-                    "thread_id": { "type": "string", "description": "Filter by shared T3 thread_id across handed-off provider sessions." },
-                    "since_hours": { "type": "number", "description": "Only return sessions updated within the last N hours." },
-                    "limit": { "type": "integer", "description": "Max sessions to return (default 20, max 200)." },
-                    "sync": { "type": "boolean", "description": "Run incremental transcript sync before reading. When omitted, syncs if >1.5s since last sync; set true to force an immediate sync or false to skip." }
+                    "branch": { "type": "string", "description": "Local git branch filter (NULL for antigravity; excludes adopted threads)." },
+                    "agent": { "type": "string" },
+                    "thread_id": { "type": "string" },
+                    "since_hours": { "type": "number", "minimum": 0 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 },
+                    "project_dir": { "type": "string" },
+                    "sync": { "type": "boolean" }
                 }
             }
         },
         {
             "name": "memory_search",
-            "description": "Full-text BM25 search (SQLite FTS5) over all raw agent turns, tool calls, errors, and handoffs for this project. Returns short snippets with session_id and seq; follow up with memory_read to inspect surrounding turns.",
+            "description": "FTS5 BM25 search over past turns, tool logs, decisions, and handoffs (decisions/handoffs rank first). Returns snippets with session_id and seq; follow up with memory_read.",
+            "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
                 "required": ["query"],
                 "properties": {
-                    "query": { "type": "string", "description": "FTS5 query (keywords, \"exact phrases\", AND/OR/NOT, or raw symbols/error strings)." },
+                    "query": { "type": "string", "description": "Keywords, \"phrases\", AND/OR/NOT, or symbol/file/error strings." },
+                    "branch": { "type": "string", "description": "Local git branch filter (NULL for antigravity; excludes adopted threads)." },
+                    "role": { "type": "string", "enum": role_enum },
+                    "file": { "type": "string", "description": "Substring filter on files_touched." },
+                    "since_hours": { "type": "number", "minimum": 0 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 15 },
                     "project_dir": { "type": "string" },
-                    "branch": { "type": "string", "description": "Filter by git branch (populated for claude-code, codex, and memory_append; null for antigravity). Excludes sessions adopted from other folders." },
-                    "role": { "type": "string", "description": "Filter by role: user, assistant, tool_call, tool_result, handoff, decision, note." },
-                    "file": { "type": "string", "description": "Filter to events touching a file path substring." },
-                    "since_hours": { "type": "number" },
-                    "limit": { "type": "integer", "description": "Max hits to return (default 15, max 100)." },
-                    "sync": { "type": "boolean", "description": "Run incremental transcript sync before searching. When omitted, syncs if >1.5s since last sync; set true to force an immediate sync or false to skip." }
+                    "sync": { "type": "boolean" }
                 }
             }
         },
         {
             "name": "memory_read",
-            "description": "Read verbatim turns from a specific session (by session_id and start_seq..=end_seq) OR across all handed-off provider sessions in a shared thread (by thread_id, ordered chronologically by ts).",
+            "description": "Read verbatim turns by session_id (start_seq..=end_seq) or chronologically by thread_id (start_seq/end_seq are offsets). Pass roles, e.g. [\"user\",\"assistant\",\"decision\",\"handoff\"], to skip verbose tool output.",
+            "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "session_id": { "type": "string", "description": "Read one provider session by sequence range." },
-                    "thread_id": { "type": "string", "description": "Read all provider sessions sharing this T3 thread_id in chronological order." },
-                    "start_seq": { "type": "integer", "description": "First sequence number for session_id, or row offset for thread_id (default 0)." },
-                    "end_seq": { "type": "integer", "description": "Last sequence number inclusive for session_id, or end index for thread_id (default start_seq + 20)." },
-                    "max_chars_per_event": { "type": "integer", "description": "Truncate individual events above this byte count (default 4000)." },
+                    "session_id": { "type": "string" },
+                    "thread_id": { "type": "string" },
+                    "start_seq": { "type": "integer", "minimum": 0, "default": 0 },
+                    "end_seq": { "type": "integer", "minimum": 0, "description": "Inclusive end seq/offset (default start_seq + 20)." },
+                    "roles": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": role_enum },
+                        "description": "Only return events with these roles."
+                    },
+                    "max_chars_per_event": { "type": "integer", "minimum": 0, "default": 4000 },
                     "project_dir": { "type": "string" },
-                    "sync": { "type": "boolean", "description": "Run incremental transcript sync before reading (debounced 1.5s when omitted; true forces sync, false skips)." }
+                    "sync": { "type": "boolean" }
                 }
             }
         },
         {
             "name": "memory_query",
-            "description": "Execute a read-only SQLite SELECT/WITH query (2s timeout) against this project's memory database. Tables: sessions(session_id, thread_id, agent, branch, git_sha, started_at, updated_at, title), events(id, session_id, seq, ts, role, tool_name, content, files_touched), events_fts(content, files_touched), adopted_threads(thread_id, origin_root).",
+            "description": format!("Read-only SQLite SELECT/WITH query (2s timeout). {SCHEMA_SUMMARY}"),
+            "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
                 "required": ["sql"],
                 "properties": {
-                    "sql": { "type": "string", "description": "Read-only SQL SELECT or WITH statement." },
-                    "max_rows": { "type": "integer", "description": "Max rows to return (default 100, max 500)." },
+                    "sql": { "type": "string" },
+                    "max_rows": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
                     "project_dir": { "type": "string" },
-                    "sync": { "type": "boolean", "description": "Run incremental transcript sync before reading (debounced 1.5s when omitted; true forces sync, false skips)." }
+                    "sync": { "type": "boolean" }
                 }
             }
         },
         {
             "name": "memory_append",
-            "description": "Append an explicit handoff, decision, or note event to this project's shared append-only memory log. Never overwrites existing history.",
+            "description": "Append an explicit handoff, decision, or note to project memory (never overwrites).",
+            "annotations": { "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
                 "required": ["content"],
                 "properties": {
-                    "content": { "type": "string", "description": "Text to append (e.g. handoff summary, architectural decision, dead-end tried)." },
-                    "role": { "type": "string", "description": "Event role: handoff (default), decision, or note." },
-                    "session_id": { "type": "string", "description": "Optional session ID (defaults to auto-generated per-branch/day session)." },
-                    "thread_id": { "type": "string", "description": "Optional T3 thread_id to associate this session with." },
-                    "agent": { "type": "string", "description": "Agent name (default 'agent')." },
-                    "title": { "type": "string", "description": "Optional short title for the session." },
-                    "files_touched": { "type": "array", "items": { "type": "string" }, "description": "Relevant file paths." },
+                    "content": { "type": "string" },
+                    "role": { "type": "string", "enum": ["handoff", "decision", "note"], "default": "handoff" },
+                    "session_id": { "type": "string" },
+                    "thread_id": { "type": "string" },
+                    "agent": { "type": "string", "default": "agent" },
+                    "title": { "type": "string" },
+                    "files_touched": { "type": "array", "items": { "type": "string" } },
                     "project_dir": { "type": "string" }
                 }
             }
@@ -316,11 +352,21 @@ fn dispatch_tool(cache: &mut ProjectCache, name: &str, args: &Value) -> Result<S
             let hits = entry
                 .store
                 .search(query, branch, role, file, since_ms, limit)?;
-            let out = json!({
+            // Antigravity and adopted sessions have no local branch, so `branch` silently hides them.
+            let branch_hid_matches = hits.is_empty()
+                && branch.is_some()
+                && !entry
+                    .store
+                    .search(query, None, role, file, since_ms, 1)?
+                    .is_empty();
+            let mut out = json!({
                 "db_path": entry.ctx.db_path,
                 "query": query,
                 "hits": hits
             });
+            if branch_hid_matches {
+                out["hint"] = json!("0 hits with `branch`, but matches exist without it (Antigravity and adopted sessions have no branch). Retry omitting `branch`.");
+            }
             serde_json::to_string(&out).map_err(|e| e.to_string())
         }
         "memory_read" => {
@@ -339,13 +385,24 @@ fn dispatch_tool(cache: &mut ProjectCache, name: &str, args: &Value) -> Result<S
                 .get("max_chars_per_event")
                 .and_then(Value::as_u64)
                 .unwrap_or(4000) as usize;
+            let roles: Vec<&str> = args
+                .get("roles")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
             let events = if let Some(tid) = thread_id {
                 let limit = (end_seq - start_seq + 1).max(1);
-                entry.store.read_thread(tid, start_seq, limit, max_chars)?
-            } else {
                 entry
                     .store
-                    .read_session(session_id.unwrap(), start_seq, end_seq, max_chars)?
+                    .read_thread(tid, start_seq, limit, max_chars, &roles)?
+            } else {
+                entry.store.read_session(
+                    session_id.unwrap(),
+                    start_seq,
+                    end_seq,
+                    max_chars,
+                    &roles,
+                )?
             };
             let out = json!({
                 "session_id": session_id,
@@ -363,7 +420,10 @@ fn dispatch_tool(cache: &mut ProjectCache, name: &str, args: &Value) -> Result<S
                 .ok_or("missing required argument: sql")?;
             let entry = get_or_open(cache, args, sync_mode)?;
             let max_rows = args.get("max_rows").and_then(Value::as_u64).unwrap_or(100) as usize;
-            let rows = entry.store.query_read_only(sql, max_rows)?;
+            let rows = entry
+                .store
+                .query_read_only(sql, max_rows)
+                .map_err(|e| format!("{e}. {SCHEMA_SUMMARY}"))?;
             let out = json!({
                 "row_count": rows.len(),
                 "rows": rows
@@ -436,5 +496,98 @@ fn dispatch_tool(cache: &mut ProjectCache, name: &str, args: &Value) -> Result<S
             serde_json::to_string(&out).map_err(|e| e.to_string())
         }
         other => Err(format!("unknown tool: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_branch_hint_read_roles_and_sql_error_schema() {
+        let dir = env::temp_dir().join(format!("rem-mcp-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("rem.db")).unwrap();
+        store
+            .upsert_session("ag-1", Some("t-1"), "antigravity", None, None, 1000, None, false)
+            .unwrap();
+        store
+            .append_event(
+                "ag-1",
+                Some(0),
+                1001,
+                "tool_result",
+                None,
+                "raw tool output",
+                None,
+            )
+            .unwrap();
+        store
+            .append_event(
+                "ag-1",
+                Some(1),
+                1002,
+                "decision",
+                None,
+                "OOM fix uses streaming.",
+                None,
+            )
+            .unwrap();
+        let mut cache = ProjectCache::new();
+        cache.insert(
+            dir.clone(),
+            CachedProject {
+                ctx: ProjectContext::resolve(Some(&dir)).unwrap(),
+                store,
+                last_sync: Some(Instant::now()),
+            },
+        );
+        let dir_s = dir.to_string_lossy().to_string();
+        let mut call = |name: &str, extra: Value| {
+            let mut args = json!({"project_dir": dir_s, "sync": false});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            dispatch_tool(&mut cache, name, &args)
+        };
+
+        // A branch filter hides Antigravity (branch=NULL) sessions; the hint says so.
+        let search: Value = serde_json::from_str(
+            &call("memory_search", json!({"query": "OOM", "branch": "main"})).unwrap(),
+        )
+        .unwrap();
+        assert!(search["hits"].as_array().unwrap().is_empty());
+        assert!(search["hint"]
+            .as_str()
+            .unwrap()
+            .contains("omitting `branch`"));
+
+        let read: Value = serde_json::from_str(
+            &call(
+                "memory_read",
+                json!({"session_id": "ag-1", "roles": ["decision"]}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read["events"].as_array().unwrap().len(), 1);
+
+        // Thread paging applies `roles` before LIMIT/OFFSET, so 0..=0 finds the decision even after tool_result.
+        let thread_read: Value = serde_json::from_str(
+            &call(
+                "memory_read",
+                json!({"thread_id": "t-1", "start_seq": 0, "end_seq": 0, "roles": ["decision"]}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(thread_read["events"].as_array().unwrap().len(), 1);
+        assert_eq!(thread_read["events"][0]["role"], "decision");
+
+        let sql_err =
+            call("memory_query", json!({"sql": "SELECT nope FROM sessions"})).unwrap_err();
+        assert!(sql_err.contains("sessions("));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

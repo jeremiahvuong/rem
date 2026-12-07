@@ -22,8 +22,8 @@ Specifically made in mind for [T3 Code](https://t3.codes/), however works with v
 ### Agent Tools:
 
 - `memory_list_sessions` — orient on recent sessions, branches, and `thread_id`s
-- `memory_search` — FTS5 BM25 search returning ranked snippets (`session_id`, `thread_id`, `seq`)
-- `memory_read` — read verbatim turns by `session_id` (`start_seq..=end_seq`) or chronologically across a handed-off `thread_id`
+- `memory_search` — FTS5 BM25 search returning ranked snippets (decisions/handoffs first; falls back to OR when nothing matches every term)
+- `memory_read` — read verbatim turns by `session_id` (`start_seq..=end_seq`) or chronologically across a handed-off `thread_id`, optionally filtered by `roles`
 - `memory_query` — read-only SQLite `SELECT`/`WITH` escape hatch (2s timeout)
 - `memory_append` — append an explicit `handoff`, `decision`, or `note`
 
@@ -53,4 +53,4 @@ rem init
 rem explorer   # optional local web UI for sessions, commands, search & read-only SQL
 ```
 
-`rem init` creates `<git-common-dir>/rem.db`, syncs existing transcripts, installs `.agents/skills/rem/SKILL.md` (Antigravity + Codex) with a `.claude/skills/rem` symlink (Claude Code), and adds the `rem` section to `AGENTS.md` (pass `--no-skill` or `--no-agents` to skip either).
+`rem init` creates `<git-common-dir>/rem.db` and syncs existing transcripts without adding any files to your working tree.

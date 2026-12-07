@@ -62,13 +62,17 @@ pub struct SessionSummary {
 #[derive(Debug, Serialize)]
 pub struct SearchHit {
     pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     pub seq: i64,
     pub ts: i64,
     pub agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub files_touched: Option<String>,
     pub snippet: String,
     pub score: f64,
@@ -83,8 +87,10 @@ pub struct EventRecord {
     pub seq: i64,
     pub ts: i64,
     pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
     pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub files_touched: Option<String>,
 }
 
@@ -440,23 +446,24 @@ impl Store {
         since_ms: Option<i64>,
         limit: i64,
     ) -> Result<Vec<SearchHit>, String> {
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
         let limit = limit.clamp(1, 100);
         let file_like = file.map(|f| format!("%{f}%"));
+        let run =
+            |q: &str| self.run_fts_query(q, branch, role, file_like.as_deref(), since_ms, limit);
 
-        match self.run_fts_query(query, branch, role, file_like.as_deref(), since_ms, limit) {
-            Ok(hits) => Ok(hits),
-            Err(_) => {
-                let escaped = escape_fts_query(query);
-                self.run_fts_query(
-                    &escaped,
-                    branch,
-                    role,
-                    file_like.as_deref(),
-                    since_ms,
-                    limit,
-                )
+        let hits = run(query)
+            .or_else(|_| run(&escape_fts_query(query, true)))
+            .or_else(|_| run(&escape_fts_query(query, false)))?;
+        // Implicit AND found nothing: retry as OR so natural-language queries still rank partial matches.
+        if hits.is_empty() {
+            if let Some(relaxed) = relaxed_or_query(query) {
+                return run(&relaxed);
             }
         }
+        Ok(hits)
     }
 
     fn run_fts_query(
@@ -473,7 +480,11 @@ impl Store {
             .prepare_cached(
                 "SELECT e.session_id, s.thread_id, e.seq, e.ts, s.agent, s.branch, e.role, e.tool_name, e.files_touched,
                         snippet(events_fts, 0, '[', ']', '...', 28) AS snip,
-                        bm25(events_fts) AS score,
+                        bm25(events_fts, 1.0, 1.5) * CASE
+                            WHEN e.role IN ('decision', 'handoff', 'note') THEN 3.0
+                            WHEN e.role IN ('user', 'assistant') THEN 1.3
+                            ELSE 0.65
+                        END AS score,
                         a.origin_root
                  FROM events_fts
                  JOIN events e ON e.id = events_fts.rowid
@@ -483,6 +494,13 @@ impl Store {
                  WHERE events_fts MATCH ?1
                    AND (?2 IS NULL OR (s.branch = ?2 AND a.origin_root IS NULL))
                    AND (?3 IS NULL OR e.role = ?3)
+                   -- Hide rem's own tool calls/results (echoes of earlier searches) unless a role is requested.
+                   AND (?3 IS NOT NULL OR NOT (
+                       (e.role = 'tool_call' AND e.tool_name LIKE '%memory_%')
+                       OR (e.role = 'tool_result' AND (
+                           e.content LIKE '{\"canonical_root\":%' OR e.content LIKE '{\"db_path\":%'
+                           OR e.content LIKE '{\"end_seq\":%' OR e.content LIKE '{\"row_count\":%'))
+                   ))
                    AND (?4 IS NULL OR COALESCE(e.files_touched, '') LIKE ?4)
                    AND (?5 IS NULL OR e.ts >= ?5)
                  ORDER BY score ASC, e.ts DESC
@@ -525,20 +543,23 @@ impl Store {
         start_seq: i64,
         end_seq: i64,
         max_chars_per_event: usize,
+        roles: &[&str],
     ) -> Result<Vec<EventRecord>, String> {
+        let roles_csv = (!roles.is_empty()).then(|| format!(",{},", roles.join(",")));
         let mut stmt = self
             .conn
             .prepare_cached(
                 "SELECT id, session_id, seq, ts, role, tool_name, content, files_touched
                  FROM events
                  WHERE session_id = ?1 AND seq BETWEEN ?2 AND ?3
+                   AND (?4 IS NULL OR instr(?4, ',' || role || ',') > 0)
                  ORDER BY seq ASC
                  LIMIT 200",
             )
             .map_err(|e| format!("read_session prepare failed: {e}"))?;
 
         let rows = stmt
-            .query_map(params![session_id, start_seq, end_seq], |r| {
+            .query_map(params![session_id, start_seq, end_seq, roles_csv], |r| {
                 let mut content: String = r.get(6)?;
                 if max_chars_per_event > 0 && content.len() > max_chars_per_event {
                     content = truncate_utf8(&content, max_chars_per_event);
@@ -569,9 +590,11 @@ impl Store {
         offset: i64,
         limit: i64,
         max_chars_per_event: usize,
+        roles: &[&str],
     ) -> Result<Vec<EventRecord>, String> {
         let limit = limit.clamp(1, 200);
         let offset = offset.max(0);
+        let roles_csv = (!roles.is_empty()).then(|| format!(",{},", roles.join(",")));
         let mut stmt = self
             .conn
             .prepare_cached(
@@ -579,13 +602,14 @@ impl Store {
                  FROM events e
                  JOIN sessions s ON s.session_id = e.session_id
                  WHERE s.thread_id = ?1
+                   AND (?4 IS NULL OR instr(?4, ',' || e.role || ',') > 0)
                  ORDER BY e.ts ASC, e.session_id ASC, e.seq ASC
                  LIMIT ?2 OFFSET ?3",
             )
             .map_err(|e| format!("read_thread prepare failed: {e}"))?;
 
         let rows = stmt
-            .query_map(params![thread_id, limit, offset], |r| {
+            .query_map(params![thread_id, limit, offset, roles_csv], |r| {
                 let mut content: String = r.get(6)?;
                 if max_chars_per_event > 0 && content.len() > max_chars_per_event {
                     content = truncate_utf8(&content, max_chars_per_event);
@@ -709,17 +733,35 @@ fn exec_read_only_query(conn: &Connection, sql: &str, max_rows: usize) -> Result
     res
 }
 
-pub fn escape_fts_query(raw: &str) -> String {
+fn escape_fts_query(raw: &str, keep_ops: bool) -> String {
     let tokens: Vec<String> = raw
         .split_whitespace()
-        .filter(|t| !t.is_empty())
-        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+        .map(|t| match t {
+            "AND" | "OR" | "NOT" if keep_ops => t.to_string(),
+            _ => format!("\"{}\"", t.replace('"', "\"\"")),
+        })
         .collect();
     if tokens.is_empty() {
         "\"\"".to_string()
     } else {
         tokens.join(" ")
     }
+}
+
+/// OR-join the query's words for a fallback search; `None` if the caller wrote explicit
+/// AND/OR/NOT or there is only one word.
+fn relaxed_or_query(raw: &str) -> Option<String> {
+    let words: Vec<&str> = raw.split_whitespace().collect();
+    if words.len() < 2 || words.iter().any(|w| matches!(*w, "AND" | "OR" | "NOT")) {
+        return None;
+    }
+    let quoted: Vec<String> = words
+        .iter()
+        .map(|w| w.trim_matches('"'))
+        .filter(|w| !w.is_empty())
+        .map(|w| format!("\"{}\"", w.replace('"', "\"\"")))
+        .collect();
+    (quoted.len() >= 2).then(|| quoted.join(" OR "))
 }
 
 pub fn sanitize_content_cow(input: &str) -> Cow<'_, str> {
@@ -992,7 +1034,7 @@ mod tests {
         assert_eq!(hits[0].session_id, "sess-1");
         assert_eq!(hits[0].thread_id.as_deref(), Some("thread-1"));
 
-        let events = store.read_session("sess-1", 0, 10, 4096).unwrap();
+        let events = store.read_session("sess-1", 0, 10, 4096, &[]).unwrap();
         assert_eq!(events.len(), 2);
 
         let rows = read_only_query(&path, "SELECT COUNT(*) AS n FROM events", 10).unwrap();
@@ -1153,6 +1195,141 @@ mod tests {
             .unwrap();
         assert_eq!(main_hits.len(), 2);
         assert!(main_hits.iter().all(|h| h.origin.is_none()));
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn role_weighted_search_boosts_decisions_and_suppresses_rem_self_echoes() {
+        let path = env::temp_dir().join(format!("rem-rank-{}.db", now_ms()));
+        let store = Store::open(&path).unwrap();
+        store
+            .upsert_session(
+                "s1",
+                None,
+                "claude-code",
+                Some("main"),
+                None,
+                1000,
+                None,
+                false,
+            )
+            .unwrap();
+        store
+            .append_event(
+                "s1",
+                Some(0),
+                1001,
+                "tool_call",
+                Some("mcp__rem__memory_append"),
+                "mcp__rem__memory_append: {\"content\":\"cross-project adoption decision\"}",
+                None,
+            )
+            .unwrap();
+        store
+            .append_event(
+                "s1",
+                Some(1),
+                1002,
+                "tool_result",
+                None,
+                "{\"db_path\":\"/tmp/rem.db\",\"hits\":[{\"snippet\":\"cross-project adoption decision\"}]}",
+                None,
+            )
+            .unwrap();
+        store
+            .append_event(
+                "s1",
+                Some(2),
+                1003,
+                "decision",
+                None,
+                "User decision: cross-project adoption is automatic only.",
+                None,
+            )
+            .unwrap();
+
+        // Default search (role = None) suppresses rem self-echoes and puts decision first.
+        let hits = store
+            .search("cross-project adoption", None, None, None, None, 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].role, "decision");
+
+        // Escaping a hyphenated token keeps explicit boolean operators intact.
+        let none = store
+            .search(
+                "cross-project AND nonexistentword",
+                None,
+                None,
+                None,
+                None,
+                10,
+            )
+            .unwrap();
+        assert!(none.is_empty());
+
+        // Explicit role="tool_call" still finds raw append-only tool_call events.
+        let raw_calls = store
+            .search(
+                "cross-project adoption",
+                None,
+                Some("tool_call"),
+                None,
+                None,
+                10,
+            )
+            .unwrap();
+        assert_eq!(raw_calls.len(), 1);
+        assert_eq!(
+            raw_calls[0].tool_name.as_deref(),
+            Some("mcp__rem__memory_append")
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn relaxed_or_fallback() {
+        let path = env::temp_dir().join(format!("rem-relaxed-{}.db", now_ms()));
+        let store = Store::open(&path).unwrap();
+        store
+            .upsert_session("s1", None, "claude", Some("main"), None, 1000, None, false)
+            .unwrap();
+        store
+            .append_event(
+                "s1",
+                Some(0),
+                1001,
+                "decision",
+                None,
+                "No idle cutoff for adopted threads.",
+                None,
+            )
+            .unwrap();
+
+        // Bare/misplaced boolean operators fall back to literal matching instead of throwing an FTS5 error.
+        assert!(store.search("NOT NULL", None, None, None, None, 10).is_ok());
+        assert!(store.search("foo AND", None, None, None, None, 10).is_ok());
+        assert!(store.search("   ", None, None, None, None, 10).unwrap().is_empty());
+
+        // Non-verbatim word ("disable") fails strict AND and falls back to OR.
+        let hits = store
+            .search(
+                "disable idle cutoff adopted threads",
+                None,
+                None,
+                None,
+                None,
+                5,
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].role, "decision");
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

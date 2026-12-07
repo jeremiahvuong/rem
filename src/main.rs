@@ -10,13 +10,9 @@ use db::Store;
 use project::ProjectContext;
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process;
 use sync::sync_project_transcripts;
-
-const AGENTS_MD_MARKER: &str = "## Project Memory (rem)";
-const AGENTS_MD_SNIPPET: &str = include_str!("../templates/AGENTS.md");
-const SKILL_MD_TEMPLATE: &str = include_str!("../templates/SKILL.md");
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -54,7 +50,7 @@ fn print_help() {
 
 USAGE:
   rem [mcp]                                  Run MCP stdio server (default)
-  rem init [dir] [--no-agents] [--no-skill]  Initialize project rem.db, sync transcripts, install skill & AGENTS.md
+  rem init [dir]                             Initialize project rem.db and sync transcripts
   rem sync [dir]                             Incrementally ingest local agent transcripts for this project
   rem search <query> [dir]                   Search project memory via FTS5 BM25
   rem status [dir]                           Show resolved DB path, size, and row counts
@@ -68,19 +64,7 @@ ENV:
 }
 
 fn cmd_init(args: &[String]) -> Result<(), String> {
-    let mut dir: Option<PathBuf> = None;
-    let mut write_agents_md = true;
-    let mut write_skill = true;
-
-    for arg in args {
-        if arg == "--no-agents" || arg == "--no-agents-md" {
-            write_agents_md = false;
-        } else if arg == "--no-skill" {
-            write_skill = false;
-        } else if !arg.starts_with('-') && dir.is_none() {
-            dir = Some(PathBuf::from(arg));
-        }
-    }
+    let dir = args.iter().find(|a| !a.starts_with('-')).map(PathBuf::from);
 
     let mut ctx = ProjectContext::resolve(dir.as_deref())?;
     let mut store = Store::open(&ctx.db_path)?;
@@ -96,71 +80,6 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
         sync_stats.files_ingested, sync_stats.events_added, db_stats.sessions, db_stats.events
     );
 
-    if write_skill {
-        let (canonical_skill, claude_link) = ensure_project_skill(&ctx.canonical_root)?;
-        println!("  skill        : {}", canonical_skill.display());
-        println!("  claude_skill : {}", claude_link.display());
-    }
-
-    if write_agents_md {
-        let agents_path = ctx.canonical_root.join("AGENTS.md");
-        ensure_agents_md(&agents_path)?;
-        println!("  agents_md    : {}", agents_path.display());
-    }
-
-    Ok(())
-}
-
-/// Write canonical `.agents/skills/rem/SKILL.md` (Antigravity + Codex) and symlink
-/// `.claude/skills/rem -> ../../.agents/skills/rem` (Claude Code), falling back to a copy.
-fn ensure_project_skill(project_root: &Path) -> Result<(PathBuf, PathBuf), String> {
-    let agents_skill_dir = project_root.join(".agents/skills/rem");
-    fs::create_dir_all(&agents_skill_dir)
-        .map_err(|e| format!("failed to create {}: {e}", agents_skill_dir.display()))?;
-    let canonical_skill = agents_skill_dir.join("SKILL.md");
-    fs::write(&canonical_skill, SKILL_MD_TEMPLATE)
-        .map_err(|e| format!("failed to write {}: {e}", canonical_skill.display()))?;
-
-    let claude_skills_dir = project_root.join(".claude/skills");
-    fs::create_dir_all(&claude_skills_dir)
-        .map_err(|e| format!("failed to create {}: {e}", claude_skills_dir.display()))?;
-    let claude_rem_path = claude_skills_dir.join("rem");
-
-    if !claude_rem_path.exists() && fs::symlink_metadata(&claude_rem_path).is_err() {
-        #[cfg(unix)]
-        let linked =
-            std::os::unix::fs::symlink("../../.agents/skills/rem", &claude_rem_path).is_ok();
-        #[cfg(not(unix))]
-        let linked = false;
-
-        if !linked {
-            fs::create_dir_all(&claude_rem_path)
-                .map_err(|e| format!("failed to create {}: {e}", claude_rem_path.display()))?;
-            fs::write(claude_rem_path.join("SKILL.md"), SKILL_MD_TEMPLATE)
-                .map_err(|e| format!("failed to write Claude SKILL.md: {e}"))?;
-        }
-    }
-
-    Ok((canonical_skill, claude_rem_path))
-}
-
-fn ensure_agents_md(path: &Path) -> Result<(), String> {
-    if path.exists() {
-        let existing = fs::read_to_string(path).map_err(|e| e.to_string())?;
-        if existing.contains(AGENTS_MD_MARKER) {
-            return Ok(());
-        }
-        let sep = if existing.ends_with('\n') {
-            "\n"
-        } else {
-            "\n\n"
-        };
-        let updated = format!("{existing}{sep}{AGENTS_MD_SNIPPET}");
-        fs::write(path, updated).map_err(|e| e.to_string())?;
-    } else {
-        let content = format!("# Agent Instructions\n\n{AGENTS_MD_SNIPPET}");
-        fs::write(path, content).map_err(|e| e.to_string())?;
-    }
     Ok(())
 }
 

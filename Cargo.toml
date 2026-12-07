@@ -1,6 +1,6 @@
 [package]
 name = "rem"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2021"
 description = "Thin, low-latency SQLite WAL + FTS5 pooled project memory MCP server for coding agents"
 

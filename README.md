@@ -40,21 +40,13 @@ Starts a zero-dependency local web UI (`127.0.0.1`) to browse project memory dir
 
 ## Install & Setup
 
-> **Installing with an agent?** Point it at [INSTALL.md](INSTALL.md); it covers T3 Code, Claude Code, and Codex.
-
-Install `rem` to `~/.cargo/bin/rem`:
+> **Installing with an agent?** Point it at [INSTALL.md](https://raw.githubusercontent.com/jeremiahvuong/rem/main/INSTALL.md); it covers T3 Code (including the agents it launches), Claude Code, and Codex.
 
 ```bash
 cargo install --git https://github.com/jeremiahvuong/rem --locked
 ```
 
-Update to the latest version, then restart your agents so running `rem mcp` servers pick up the new binary:
-
-```bash
-cargo install --git https://github.com/jeremiahvuong/rem --locked --force
-```
-
-Register once as a global MCP server in T3 Code (`command`: `~/.cargo/bin/rem` as an absolute path, `args`: `["mcp"]`), then opt in per project:
+Register once as a global MCP server in T3 Code (`command`: the absolute path to the binary, e.g. `/Users/<you>/.cargo/bin/rem`, `args`: `["mcp"]`). For standalone Claude Code or Codex, see [INSTALL.md](INSTALL.md). Then opt in per project:
 
 ```bash
 cd /path/to/project
@@ -63,3 +55,5 @@ rem explorer   # optional local web UI for sessions, commands, search & read-onl
 ```
 
 `rem init` creates `<git-common-dir>/rem.db` and syncs existing transcripts without adding any files to your working tree.
+
+To update, re-run the `cargo install` command (cargo rebuilds when `main` has new commits), then restart your agents so running `rem mcp` servers pick up the new binary.

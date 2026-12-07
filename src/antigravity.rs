@@ -64,12 +64,13 @@ pub(crate) fn sync_antigravity_with_cache(
             continue;
         };
         for (id, title, uris) in convs {
-            let uris: Vec<String> = serde_json::from_str(&uris).unwrap_or_default();
-            let in_project = uris
-                .iter()
-                .filter_map(|u| u.strip_prefix("file://"))
-                .any(|p| path_matches_project_cached(&p.replace("%20", " "), known_roots, path_match_cache));
-            if !in_project && !adopted.contains(&id) {
+            let include = adopted.contains(&id)
+                || serde_json::from_str::<Vec<String>>(&uris)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|u| u.strip_prefix("file://"))
+                    .any(|p| path_matches_project_cached(&p.replace("%20", " "), known_roots, path_match_cache));
+            if !include {
                 continue;
             }
             stats.files_scanned += 1;

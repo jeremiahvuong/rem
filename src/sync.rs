@@ -33,7 +33,7 @@ pub fn sync_project_transcripts(
     let mut path_match_cache: HashMap<String, bool> = HashMap::new();
     let mut stats = SyncStats::default();
 
-    loop {
+    for _ in 0..4 {
         let adopted = crate::t3::adopted_sessions(store, &home);
         let before = stats.events_added;
         sync_claude_code(store, &known_roots, &adopted, &home, &mut cursors, &mut stats)?;
@@ -60,9 +60,8 @@ pub fn sync_project_transcripts(
         if stats.events_added == before {
             break;
         }
-        crate::t3::fill_thread_ids(store, &home);
-        // Ingest newly adopted threads in this same sync.
-        if !crate::t3::adopt_threads(store, &home, &known_roots) {
+        // Fill thread ids and ingest any newly adopted threads in this same sync.
+        if !crate::t3::fill_and_adopt(store, &home, &known_roots) {
             break;
         }
     }
@@ -140,21 +139,22 @@ fn sync_claude_code(
     }
 
     let mut files = Vec::new();
-    for dir in dirs_to_check {
-        collect_jsonl_recursive(&dir, &mut files);
+    for dir in &dirs_to_check {
+        collect_jsonl_recursive(dir, &mut files);
     }
     // Adopted threads ran in other folders: take only their `<id>.jsonl` and `<id>/subagents/`.
     for root in &adopted.roots {
         let dir = projects_root.join(encode_claude_project_dir(root));
-        let mut all = Vec::new();
-        collect_jsonl_recursive(&dir, &mut all);
-        files.extend(all.into_iter().filter(|p| {
-            p.strip_prefix(&dir)
-                .ok()
-                .and_then(|rel| rel.iter().next())
-                .and_then(|first| Path::new(first).file_stem()?.to_str())
-                .is_some_and(|id| adopted.ids.contains(id))
-        }));
+        if dirs_to_check.contains(&dir) {
+            continue;
+        }
+        for id in &adopted.ids {
+            let log = dir.join(format!("{id}.jsonl"));
+            if log.is_file() {
+                files.push(log);
+            }
+            collect_jsonl_recursive(&dir.join(id), &mut files);
+        }
     }
 
     for path in files {
@@ -631,16 +631,9 @@ fn ingest_codex_file(
         .and_then(|s| s.to_str())
         .and_then(|s| s.get(s.len().saturating_sub(36)..))
         .filter(|id| adopted.contains(*id));
-    // An adopted file may already carry a skip cursor at its old end; read it from the start
-    // until its session exists here.
-    let unseen = adopted_id.is_some_and(|id| {
-        store
-            .conn()
-            .query_row("SELECT 1 FROM sessions WHERE session_id = ?1", [id], |_| Ok(()))
-            .is_err()
-    });
+    // A previously skipped rollout has seq == 0 at its old end; reset it once adopted.
     let (start_offset, prev_mtime, prev_seq) = match cursors.get(&key) {
-        Some(&c) if !unseen => c,
+        Some(&c) if adopted_id.is_none() || c.2 > 0 => c,
         _ => (0, 0, 0),
     };
     if start_offset == len && prev_mtime == mtime_ms {
@@ -1256,9 +1249,9 @@ mod tests {
         fs::write(
             &log,
             format!(
-                "{}\n{}\n",
-                format!(r#"{{"type":"session_meta","payload":{{"id":"{id}","cwd":"{other_str}"}}}}"#),
-                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Write the post"}]}}"#,
+                r#"{{"type":"session_meta","payload":{{"id":"{id}","cwd":"{other_str}"}}}}
+{{"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"Write the post"}}]}}}}
+"#
             ),
         )
         .unwrap();

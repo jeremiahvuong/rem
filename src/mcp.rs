@@ -143,7 +143,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "project_dir": { "type": "string", "description": "Optional project directory (defaults to current working directory)." },
-                    "branch": { "type": "string", "description": "Filter by git branch name (populated for claude-code, codex, and memory_append; null for antigravity)." },
+                    "branch": { "type": "string", "description": "Filter by git branch name (populated for claude-code, codex, and memory_append; null for antigravity). Excludes sessions adopted from other folders." },
                     "agent": { "type": "string", "description": "Filter by agent name (claude-code, codex, antigravity, or a memory_append agent name)." },
                     "thread_id": { "type": "string", "description": "Filter by shared T3 thread_id across handed-off provider sessions." },
                     "since_hours": { "type": "number", "description": "Only return sessions updated within the last N hours." },
@@ -161,7 +161,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "query": { "type": "string", "description": "FTS5 query (keywords, \"exact phrases\", AND/OR/NOT, or raw symbols/error strings)." },
                     "project_dir": { "type": "string" },
-                    "branch": { "type": "string", "description": "Filter by git branch (populated for claude-code, codex, and memory_append; null for antigravity)." },
+                    "branch": { "type": "string", "description": "Filter by git branch (populated for claude-code, codex, and memory_append; null for antigravity). Excludes sessions adopted from other folders." },
                     "role": { "type": "string", "description": "Filter by role: user, assistant, tool_call, tool_result, handoff, decision, note." },
                     "file": { "type": "string", "description": "Filter to events touching a file path substring." },
                     "since_hours": { "type": "number" },
@@ -188,7 +188,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "memory_query",
-            "description": "Execute a read-only SQLite SELECT/WITH query (2s timeout) against this project's memory database. Tables: sessions(session_id, agent, branch, git_sha, started_at, updated_at, title), events(id, session_id, seq, ts, role, tool_name, content, files_touched), events_fts(content, files_touched).",
+            "description": "Execute a read-only SQLite SELECT/WITH query (2s timeout) against this project's memory database. Tables: sessions(session_id, thread_id, agent, branch, git_sha, started_at, updated_at, title), events(id, session_id, seq, ts, role, tool_name, content, files_touched), events_fts(content, files_touched), adopted_threads(thread_id, origin_root).",
             "inputSchema": {
                 "type": "object",
                 "required": ["sql"],

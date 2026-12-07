@@ -7,12 +7,12 @@
 <style>
   :root {
     --bg: #ffffff; --bg2: #f7f7f8; --border: #e4e4e7; --fg: #18181b; --muted: #71717a;
-    --accent: #2563eb; --accent-bg: #eff6ff; --pill-bg: #f4f4f5; --code-bg: #f4f4f5;
+    --accent: #2563eb; --accent-bg: #eff6ff; --origin: #b45309; --origin-bg: #fef3c7; --pill-bg: #f4f4f5; --code-bg: #f4f4f5;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #111113; --bg2: #18181b; --border: #27272a; --fg: #f4f4f5; --muted: #a1a1aa;
-      --accent: #60a5fa; --accent-bg: #1e293b; --pill-bg: #27272a; --code-bg: #1c1c20;
+      --accent: #60a5fa; --accent-bg: #1e293b; --origin: #fbbf24; --origin-bg: #2e2412; --pill-bg: #27272a; --code-bg: #1c1c20;
     }
   }
   * { box-sizing: border-box; }
@@ -36,6 +36,7 @@
   .tags { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; font-size: 11px; color: var(--muted); }
   .pill { display: inline-block; padding: 1px 6px; border-radius: 999px; background: var(--pill-bg); font-size: 11px; }
   .pill.thread { color: var(--accent); background: var(--accent-bg); cursor: pointer; }
+  .pill.origin { color: var(--origin); background: var(--origin-bg); }
   .event { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 10px; overflow: hidden; }
   .event-head { display: flex; justify-content: space-between; gap: 8px; padding: 6px 10px; background: var(--bg2); border-bottom: 1px solid var(--border); font-size: 11px; color: var(--muted); }
   .event-body { margin: 0; padding: 10px 12px; white-space: pre-wrap; word-break: break-word; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--code-bg); max-height: 360px; overflow: auto; }
@@ -90,6 +91,7 @@ let selectedKey = null;
 
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
 const fmtTs = (ms) => ms ? new Date(ms).toLocaleString() : "";
+const originPill = (o) => o ? `<span class="pill origin" title="${esc(o)}">${esc(o.split("/").filter(Boolean).pop())}</span>` : "";
 
 async function api(url, opts) {
   const r = await fetch(url, opts);
@@ -112,6 +114,7 @@ async function loadSessions() {
       <div class="sess-title">${esc(s.title || s.session_id)}</div>
       <div class="tags">
         <span class="pill">${esc(s.agent)}</span>
+        ${originPill(s.origin)}
         ${s.branch ? `<span class="pill">${esc(s.branch)}</span>` : ""}
         <span>${s.event_count} ev</span>
         ${s.thread_id ? `<span class="pill thread" data-tid="${esc(s.thread_id)}" title="Read full handed-off thread">thread</span>` : ""}
@@ -177,6 +180,7 @@ async function runSearch() {
       <div class="hit" data-sid="${esc(h.session_id)}" data-seq="${h.seq}">
         <div class="tags">
           <span class="pill">${esc(h.agent)}</span>
+          ${originPill(h.origin)}
           <span class="pill">${esc(h.role)}${h.tool_name ? `:${esc(h.tool_name)}` : ""}</span>
           <span>#${h.seq}</span>
           <span>${fmtTs(h.ts)}</span>

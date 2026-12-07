@@ -13,6 +13,7 @@ Specifically made in mind for [T3 Code](https://t3.codes/), however works with v
 - **Opt-in per project across git worktrees:** only `rem init` creates `<git-common-dir>/rem.db` (shared by all worktrees, invisible to `git status`; falls back to `~/.local/share/rem/<slug>-<hash>.db` for non-git dirs).
 - **Lazy incremental sync:** on read, ingests new turns from **Claude Code** (including subagents), **Codex**, and **Antigravity** (T3 provider + CLI), skipping unchanged files via `mtime + cursor`.
 - **Clean & redact:** strips T3 harness wrappers and duplicate handoff replays (extracting `thread_id`), redacts common secrets, and caps oversized blobs.
+- **T3 thread ids:** sessions without a handoff block (a thread's first session, `freshContext` restarts) get their `thread_id` from T3 Code's local state db, read-only; if it is missing or its schema changes, rem skips this step.
 
 ## MCP
 

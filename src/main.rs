@@ -4,6 +4,7 @@ mod explorer;
 mod mcp;
 mod project;
 mod sync;
+mod t3;
 
 use db::Store;
 use project::ProjectContext;

@@ -17,6 +17,27 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Open another app's SQLite db without creating or changing any file next to it.
+/// With no `-wal` file every page is in the main file, so `immutable` reads it with no locks or
+/// sidecars (a plain read-only open would create `-wal`/`-shm` in the other app's folder). While
+/// the app has the db open, its `-wal`/`-shm` exist and a normal read-only open shares them.
+pub(crate) fn open_foreign(path: &Path) -> Option<Connection> {
+    let wal_exists = Path::new(&format!("{}-wal", path.display())).exists();
+    let p = path
+        .to_string_lossy()
+        .replace('%', "%25")
+        .replace('?', "%3f")
+        .replace('#', "%23");
+    let mode = if wal_exists { "mode=ro" } else { "immutable=1" };
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let c = Connection::open_with_flags(format!("file:{p}?{mode}"), flags).ok()?;
+    c.busy_timeout(Duration::from_millis(500)).ok()?;
+    c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())).ok()?;
+    Some(c)
+}
+
 pub struct Store {
     conn: Connection,
     db_path: PathBuf,
@@ -242,6 +263,45 @@ impl Store {
             }
         }
         map
+    }
+
+    pub fn session_ids_without_thread(&self) -> Vec<String> {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare_cached("SELECT session_id FROM sessions WHERE thread_id IS NULL")
+        else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
+    }
+
+    /// Fill in `thread_id` for sessions that have none; never overwrites an existing one.
+    pub fn fill_thread_ids(&mut self, pairs: &[(String, String)]) -> Result<usize, String> {
+        if pairs.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("begin tx failed: {e}"))?;
+        let mut n = 0;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "UPDATE sessions SET thread_id = ?2 WHERE session_id = ?1 AND thread_id IS NULL",
+                )
+                .map_err(|e| format!("fill_thread_ids prepare failed: {e}"))?;
+            for (sid, tid) in pairs {
+                n += stmt
+                    .execute(params![sid, tid])
+                    .map_err(|e| format!("fill_thread_ids failed: {e}"))?;
+            }
+        }
+        tx.commit().map_err(|e| format!("commit failed: {e}"))?;
+        Ok(n)
     }
 
     pub fn query_read_only(&mut self, sql: &str, max_rows: usize) -> Result<Vec<Value>, String> {

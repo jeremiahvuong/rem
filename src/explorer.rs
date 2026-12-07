@@ -145,7 +145,7 @@ fn handle_connection(
         ("GET", "/api/search") => {
             let q = params.get("q").map(String::as_str).unwrap_or("");
             let role = params.get("role").map(String::as_str).filter(|s| !s.is_empty());
-            match store.search(q, None, role, None, None, 50) {
+            match store.search(q, None, role, None, None, None, 50) {
                 Ok(hits) => write_json(&mut stream, "200 OK", &json!(hits)),
                 Err(e) => write_json(&mut stream, "400 Bad Request", &json!({ "error": e })),
             }
@@ -154,14 +154,14 @@ fn handle_connection(
             let start = params.get("start").and_then(|s| s.parse().ok()).unwrap_or(0);
             let end = params.get("end").and_then(|s| s.parse().ok()).unwrap_or(start + 200);
             let res = if let Some(tid) = params.get("thread_id") {
-                store.read_thread(tid, start, (end - start + 1).max(1), 16_384, &[])
+                store.read_thread(tid, start, Some(end), 16_384, &[])
             } else if let Some(sid) = params.get("session_id") {
-                store.read_session(sid, start, end, 16_384, &[])
+                store.read_session(sid, start, Some(end), 16_384, &[])
             } else {
                 Err("missing session_id or thread_id".to_string())
             };
             match res {
-                Ok(events) => write_json(&mut stream, "200 OK", &json!({ "events": events })),
+                Ok(page) => write_json(&mut stream, "200 OK", &json!({ "events": page.events })),
                 Err(e) => write_json(&mut stream, "400 Bad Request", &json!({ "error": e })),
             }
         }

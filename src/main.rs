@@ -117,7 +117,7 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     require_initialized(&ctx)?;
     let mut store = Store::open(&ctx.db_path)?;
     let _ = sync_project_transcripts(&mut store, &mut ctx);
-    let hits = store.search(query, None, None, None, None, 15)?;
+    let hits = store.search(query, None, None, None, None, None, 15)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())?

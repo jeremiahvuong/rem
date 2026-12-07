@@ -593,7 +593,7 @@ mod tests {
         sync_antigravity(&mut store, &roots, &home, &mut stats).unwrap();
         assert_eq!(stats.events_added, 1);
 
-        let evs = store.read_session("conv-in", 0, 10, 4096).unwrap();
+        let evs = store.read_session("conv-in", 0, 10, 4096, &[]).unwrap();
         let texts: Vec<_> = evs.iter().map(|e| (e.role.as_str(), e.content.as_str())).collect();
         assert_eq!(texts, [("user", "Fix the parser"), ("assistant", "Done: parser fixed")]);
         let sessions = store.list_sessions(None, Some("antigravity"), None, None, 10).unwrap();

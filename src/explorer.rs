@@ -154,9 +154,9 @@ fn handle_connection(
             let start = params.get("start").and_then(|s| s.parse().ok()).unwrap_or(0);
             let end = params.get("end").and_then(|s| s.parse().ok()).unwrap_or(start + 200);
             let res = if let Some(tid) = params.get("thread_id") {
-                store.read_thread(tid, start, (end - start + 1).max(1), 16_384)
+                store.read_thread(tid, start, (end - start + 1).max(1), 16_384, &[])
             } else if let Some(sid) = params.get("session_id") {
-                store.read_session(sid, start, end, 16_384)
+                store.read_session(sid, start, end, 16_384, &[])
             } else {
                 Err("missing session_id or thread_id".to_string())
             };

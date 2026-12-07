@@ -55,6 +55,8 @@ pub struct SessionSummary {
     pub updated_at: i64,
     pub title: Option<String>,
     pub event_count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -70,6 +72,8 @@ pub struct SearchHit {
     pub files_touched: Option<String>,
     pub snippet: String,
     pub score: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -389,9 +393,12 @@ impl Store {
             .conn
             .prepare_cached(
                 "SELECT s.session_id, s.thread_id, s.agent, s.branch, s.git_sha, s.started_at, s.updated_at, s.title,
-                        (SELECT COUNT(*) FROM events e WHERE e.session_id = s.session_id) AS event_count
+                        (SELECT COUNT(*) FROM events e WHERE e.session_id = s.session_id) AS event_count,
+                        a.origin_root
                  FROM sessions s
-                 WHERE (?1 IS NULL OR s.branch = ?1)
+                 LEFT JOIN sessions p ON p.session_id = substr(s.session_id, 1, instr(s.session_id || ':', ':') - 1)
+                 LEFT JOIN adopted_threads a ON a.thread_id = p.thread_id
+                 WHERE (?1 IS NULL OR (s.branch = ?1 AND a.origin_root IS NULL))
                    AND (?2 IS NULL OR s.agent = ?2)
                    AND (?3 IS NULL OR s.thread_id = ?3)
                    AND (?4 IS NULL OR s.updated_at >= ?4)
@@ -412,6 +419,7 @@ impl Store {
                     updated_at: r.get(6)?,
                     title: r.get(7)?,
                     event_count: r.get(8)?,
+                    origin: r.get(9)?,
                 })
             })
             .map_err(|e| format!("list_sessions query failed: {e}"))?;
@@ -465,12 +473,15 @@ impl Store {
             .prepare_cached(
                 "SELECT e.session_id, s.thread_id, e.seq, e.ts, s.agent, s.branch, e.role, e.tool_name, e.files_touched,
                         snippet(events_fts, 0, '[', ']', '...', 28) AS snip,
-                        bm25(events_fts) AS score
+                        bm25(events_fts) AS score,
+                        a.origin_root
                  FROM events_fts
                  JOIN events e ON e.id = events_fts.rowid
                  JOIN sessions s ON s.session_id = e.session_id
+                 LEFT JOIN sessions p ON p.session_id = substr(s.session_id, 1, instr(s.session_id || ':', ':') - 1)
+                 LEFT JOIN adopted_threads a ON a.thread_id = p.thread_id
                  WHERE events_fts MATCH ?1
-                   AND (?2 IS NULL OR s.branch = ?2)
+                   AND (?2 IS NULL OR (s.branch = ?2 AND a.origin_root IS NULL))
                    AND (?3 IS NULL OR e.role = ?3)
                    AND (?4 IS NULL OR COALESCE(e.files_touched, '') LIKE ?4)
                    AND (?5 IS NULL OR e.ts >= ?5)
@@ -495,6 +506,7 @@ impl Store {
                         files_touched: r.get(8)?,
                         snippet: r.get(9)?,
                         score: r.get(10)?,
+                        origin: r.get(11)?,
                     })
                 },
             )
@@ -1085,6 +1097,63 @@ mod tests {
             10,
         );
         assert!(res.is_err());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn adopted_sessions_and_subagents_label_origin_and_skip_branch_filter() {
+        let path = env::temp_dir().join(format!("rem-origin-{}.db", now_ms()));
+        let store = Store::open(&path).unwrap();
+
+        for (sid, tid, ts) in [
+            ("local-1", Some("t-local"), 1000),
+            ("local-1:subagent:a1", None, 1001),
+            ("blog-1", Some("t-blog"), 1002),
+            ("blog-1:subagent:b1", None, 1003),
+        ] {
+            store
+                .upsert_session(sid, tid, "claude-code", Some("main"), None, ts, None, false)
+                .unwrap();
+            store
+                .append_event(sid, Some(0), ts, "assistant", None, "sharedterm", None)
+                .unwrap();
+        }
+        store
+            .conn()
+            .execute(
+                "INSERT INTO adopted_threads (thread_id, origin_root) VALUES ('t-blog', '/work/blog')",
+                [],
+            )
+            .unwrap();
+
+        // Adopted sessions and their subagents carry the origin folder.
+        let all = store.list_sessions(None, None, None, None, 10).unwrap();
+        let origins: HashMap<_, _> = all
+            .iter()
+            .map(|s| (s.session_id.as_str(), s.origin.as_deref()))
+            .collect();
+        assert_eq!(origins["local-1"], None);
+        assert_eq!(origins["local-1:subagent:a1"], None);
+        assert_eq!(origins["blog-1"], Some("/work/blog"));
+        assert_eq!(origins["blog-1:subagent:b1"], Some("/work/blog"));
+
+        // `branch="main"` applies to local sessions only (both list and search).
+        let local_list: Vec<_> = store
+            .list_sessions(Some("main"), None, None, None, 10)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.session_id)
+            .collect();
+        assert_eq!(local_list, vec!["local-1:subagent:a1", "local-1"]);
+
+        let main_hits = store
+            .search("sharedterm", Some("main"), None, None, None, 10)
+            .unwrap();
+        assert_eq!(main_hits.len(), 2);
+        assert!(main_hits.iter().all(|h| h.origin.is_none()));
+
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));

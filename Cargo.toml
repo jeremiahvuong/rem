@@ -3,6 +3,7 @@ name = "rem"
 version = "1.1.0"
 edition = "2021"
 description = "Thin, low-latency SQLite WAL + FTS5 pooled project memory MCP server for coding agents"
+repository = "https://github.com/jeremiahvuong/rem"
 
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled", "hooks"] }

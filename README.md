@@ -38,14 +38,23 @@ Starts a zero-dependency local web UI (`127.0.0.1`) to browse project memory dir
 - Instant FTS5 search with role filters (`user`, `assistant`, `commands`, `results`, `handoff`).
 - Built-in read-only SQL box (2s timeout) and on-demand **Sync**.
 
-## Build & Setup
+## Install & Setup
+
+> **Installing with an agent?** Point it at [INSTALL.md](INSTALL.md); it covers T3 Code, Claude Code, and Codex.
+
+Install `rem` to `~/.cargo/bin/rem`:
 
 ```bash
-cargo build --release
-ln -sf "$(pwd)/target/release/rem" /usr/local/bin/rem
+cargo install --git https://github.com/jeremiahvuong/rem --locked
 ```
 
-Register once as a global MCP server in T3 Code (`command`: `/Users/jv/workplace/rem/target/release/rem`, `args`: `["mcp"]`), then opt in per project:
+Update to the latest version, then restart your agents so running `rem mcp` servers pick up the new binary:
+
+```bash
+cargo install --git https://github.com/jeremiahvuong/rem --locked --force
+```
+
+Register once as a global MCP server in T3 Code (`command`: `~/.cargo/bin/rem` as an absolute path, `args`: `["mcp"]`), then opt in per project:
 
 ```bash
 cd /path/to/project

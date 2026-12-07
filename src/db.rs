@@ -495,11 +495,18 @@ impl Store {
                    AND (?2 IS NULL OR (s.branch = ?2 AND a.origin_root IS NULL))
                    AND (?3 IS NULL OR e.role = ?3)
                    -- Hide rem's own tool calls/results (echoes of earlier searches) unless a role is requested.
+                   -- Codex calls MCP tools from inside an `exec` script, so calls are matched on name or content.
+                   -- Results are matched on rem's first (sorted) JSON key near the start, ignoring the quoting,
+                   -- escaping and indentation that Codex and Antigravity wrap them in.
                    AND (?3 IS NOT NULL OR NOT (
-                       (e.role = 'tool_call' AND e.tool_name LIKE '%memory_%')
+                       (e.role = 'tool_call'
+                           AND (COALESCE(e.tool_name, '') || ' ' || substr(e.content, 1, 200)) GLOB '*mcp_*rem_*memory_*')
                        OR (e.role = 'tool_result' AND (
-                           e.content LIKE '{\"canonical_root\":%' OR e.content LIKE '{\"db_path\":%'
-                           OR e.content LIKE '{\"end_seq\":%' OR e.content LIKE '{\"row_count\":%'))
+                           SELECT n GLOB '*{canonical_root:*' OR n GLOB '*{db_path:*'
+                               OR n GLOB '*{end_seq:*' OR n GLOB '*{row_count:*'
+                           FROM (SELECT replace(replace(replace(replace(substr(e.content, 1, 160),
+                               '\\', ''), '\"', ''), ' ', ''), char(10), '') AS n)
+                       ))
                    ))
                    AND (?4 IS NULL OR COALESCE(e.files_touched, '') LIKE ?4)
                    AND (?5 IS NULL OR e.ts >= ?5)
@@ -1251,12 +1258,60 @@ mod tests {
             )
             .unwrap();
 
+        // Antigravity pretty-prints rem results; another server's memory tool is not rem.
+        store
+            .append_event(
+                "s1",
+                Some(3),
+                1004,
+                "tool_result",
+                None,
+                "{\n  \"canonical_root\": \"/tmp\",\n  \"note\": \"cross-project adoption\"\n}",
+                None,
+            )
+            .unwrap();
+        store
+            .append_event(
+                "s1",
+                Some(4),
+                1005,
+                "tool_call",
+                Some("mcp__memory__create_entities"),
+                "cross-project adoption entity",
+                None,
+            )
+            .unwrap();
+        // Codex wraps the call in an `exec` script and the result in its script output.
+        store
+            .append_event(
+                "s1",
+                Some(5),
+                1006,
+                "tool_call",
+                Some("exec"),
+                "exec: await tools.mcp__rem__memory_search({query:\"cross-project adoption\"})",
+                None,
+            )
+            .unwrap();
+        store
+            .append_event(
+                "s1",
+                Some(6),
+                1007,
+                "tool_result",
+                None,
+                "Script completed\nOutput:\n[{\"type\":\"text\",\"text\":\"{\\\"db_path\\\":\\\"/tmp\\\",\\\"query\\\":\\\"cross-project adoption\\\"}\"}]",
+                None,
+            )
+            .unwrap();
+
         // Default search (role = None) suppresses rem self-echoes and puts decision first.
         let hits = store
             .search("cross-project adoption", None, None, None, None, 10)
             .unwrap();
-        assert_eq!(hits.len(), 1);
+        assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].role, "decision");
+        assert_eq!(hits[1].tool_name.as_deref(), Some("mcp__memory__create_entities"));
 
         // Escaping a hyphenated token keeps explicit boolean operators intact.
         let none = store
@@ -1282,11 +1337,7 @@ mod tests {
                 10,
             )
             .unwrap();
-        assert_eq!(raw_calls.len(), 1);
-        assert_eq!(
-            raw_calls[0].tool_name.as_deref(),
-            Some("mcp__rem__memory_append")
-        );
+        assert_eq!(raw_calls.len(), 3);
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

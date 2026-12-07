@@ -8,17 +8,16 @@
 //!   every step:       5.1.1 created-at (unix seconds)
 //! `conversation_summaries.db` maps each conversation to its title and workspace folders.
 
-use crate::db::{now_ms, Store};
+use crate::db::{now_ms, open_foreign, Store};
 use crate::sync::{
     clean_user_prompt, extract_file_paths_from_json, file_mtime_and_len, first_line_title,
     path_matches_project_cached, save_cursor, CursorMap, SyncStats,
 };
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 const STEP_USER: i64 = 14;
 const STEP_MODEL: i64 = 15;
@@ -87,27 +86,6 @@ fn list_conversations(summaries: &Connection) -> rusqlite::Result<Vec<(String, S
         summaries.prepare("SELECT conversation_id, title, workspace_uris FROM conversation_summaries")?;
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     rows.collect()
-}
-
-/// Open another app's SQLite db without creating or changing any file next to it.
-/// With no `-wal` file every page is in the main file, so `immutable` reads it with no locks or
-/// sidecars (a plain read-only open would create `-wal`/`-shm` in Antigravity's folder). While
-/// Antigravity has the db open, its `-wal`/`-shm` exist and a normal read-only open shares them.
-fn open_foreign(path: &Path) -> Option<Connection> {
-    let wal_exists = Path::new(&format!("{}-wal", path.display())).exists();
-    let p = path
-        .to_string_lossy()
-        .replace('%', "%25")
-        .replace('?', "%3f")
-        .replace('#', "%23");
-    let mode = if wal_exists { "mode=ro" } else { "immutable=1" };
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-        | OpenFlags::SQLITE_OPEN_URI
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let c = Connection::open_with_flags(format!("file:{p}?{mode}"), flags).ok()?;
-    c.busy_timeout(Duration::from_millis(500)).ok()?;
-    c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())).ok()?;
-    Some(c)
 }
 
 fn ingest_conversation(

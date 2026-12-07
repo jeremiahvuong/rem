@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAX_EVENT_CHARS: usize = 32_768;
+const DEFAULT_READ_EVENTS: i64 = 21;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const SCHEMA_VERSION: i64 = 3;
 
@@ -78,6 +79,8 @@ pub struct SearchHit {
     pub score: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -92,6 +95,12 @@ pub struct EventRecord {
     pub content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files_touched: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct ReadPage {
+    pub events: Vec<EventRecord>,
+    pub next_start: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -485,7 +494,8 @@ impl Store {
                             WHEN e.role IN ('user', 'assistant') THEN 1.3
                             ELSE 0.65
                         END AS score,
-                        a.origin_root
+                        a.origin_root,
+                        COALESCE(s.title, p.title)
                  FROM events_fts
                  JOIN events e ON e.id = events_fts.rowid
                  JOIN sessions s ON s.session_id = e.session_id
@@ -532,6 +542,7 @@ impl Store {
                         snippet: r.get(9)?,
                         score: r.get(10)?,
                         origin: r.get(11)?,
+                        title: r.get(12)?,
                     })
                 },
             )
@@ -544,64 +555,51 @@ impl Store {
         Ok(out)
     }
 
+    /// Events of one session from `start_seq`, filtered by `roles` before the limit is applied.
+    /// With `end_seq`, stops at that seq (inclusive, max 200); otherwise returns up to 21 events.
+    /// `next_start` is the next matching seq, if any.
     pub fn read_session(
         &self,
         session_id: &str,
         start_seq: i64,
-        end_seq: i64,
+        end_seq: Option<i64>,
         max_chars_per_event: usize,
         roles: &[&str],
-    ) -> Result<Vec<EventRecord>, String> {
-        let roles_csv = (!roles.is_empty()).then(|| format!(",{},", roles.join(",")));
+    ) -> Result<ReadPage, String> {
+        let limit = if end_seq.is_some() { 200 } else { DEFAULT_READ_EVENTS };
         let mut stmt = self
             .conn
             .prepare_cached(
                 "SELECT id, session_id, seq, ts, role, tool_name, content, files_touched
                  FROM events
-                 WHERE session_id = ?1 AND seq BETWEEN ?2 AND ?3
+                 WHERE session_id = ?1 AND seq >= ?2 AND (?3 IS NULL OR seq <= ?3)
                    AND (?4 IS NULL OR instr(?4, ',' || role || ',') > 0)
                  ORDER BY seq ASC
-                 LIMIT 200",
+                 LIMIT ?5",
             )
             .map_err(|e| format!("read_session prepare failed: {e}"))?;
-
-        let rows = stmt
-            .query_map(params![session_id, start_seq, end_seq, roles_csv], |r| {
-                let mut content: String = r.get(6)?;
-                if max_chars_per_event > 0 && content.len() > max_chars_per_event {
-                    content = truncate_utf8(&content, max_chars_per_event);
-                }
-                Ok(EventRecord {
-                    id: r.get(0)?,
-                    session_id: r.get(1)?,
-                    seq: r.get(2)?,
-                    ts: r.get(3)?,
-                    role: r.get(4)?,
-                    tool_name: r.get(5)?,
-                    content,
-                    files_touched: r.get(7)?,
-                })
-            })
-            .map_err(|e| format!("read_session query failed: {e}"))?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|e| format!("read_session row error: {e}"))?);
-        }
-        Ok(out)
+        let params = params![session_id, start_seq, end_seq, roles_csv(roles), limit + 1];
+        let mut events = collect_events(&mut stmt, params, max_chars_per_event)?;
+        let next_start = (events.len() as i64 > limit).then(|| events.pop().unwrap().seq);
+        Ok(ReadPage { events, next_start })
     }
 
+    /// Events of a thread in time order across its sessions, filtered by `roles` before
+    /// `offset`/`limit` are applied. `next_start` is the offset of the next page, if any.
     pub fn read_thread(
         &self,
         thread_id: &str,
         offset: i64,
-        limit: i64,
+        end_offset: Option<i64>,
         max_chars_per_event: usize,
         roles: &[&str],
-    ) -> Result<Vec<EventRecord>, String> {
-        let limit = limit.clamp(1, 200);
+    ) -> Result<ReadPage, String> {
         let offset = offset.max(0);
-        let roles_csv = (!roles.is_empty()).then(|| format!(",{},", roles.join(",")));
+        let limit = end_offset
+            .map_or(DEFAULT_READ_EVENTS, |end| {
+                end.saturating_sub(offset).saturating_add(1)
+            })
+            .clamp(1, 200);
         let mut stmt = self
             .conn
             .prepare_cached(
@@ -614,31 +612,13 @@ impl Store {
                  LIMIT ?2 OFFSET ?3",
             )
             .map_err(|e| format!("read_thread prepare failed: {e}"))?;
-
-        let rows = stmt
-            .query_map(params![thread_id, limit, offset, roles_csv], |r| {
-                let mut content: String = r.get(6)?;
-                if max_chars_per_event > 0 && content.len() > max_chars_per_event {
-                    content = truncate_utf8(&content, max_chars_per_event);
-                }
-                Ok(EventRecord {
-                    id: r.get(0)?,
-                    session_id: r.get(1)?,
-                    seq: r.get(2)?,
-                    ts: r.get(3)?,
-                    role: r.get(4)?,
-                    tool_name: r.get(5)?,
-                    content,
-                    files_touched: r.get(7)?,
-                })
-            })
-            .map_err(|e| format!("read_thread query failed: {e}"))?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|e| format!("read_thread row error: {e}"))?);
-        }
-        Ok(out)
+        let params = params![thread_id, limit + 1, offset, roles_csv(roles)];
+        let mut events = collect_events(&mut stmt, params, max_chars_per_event)?;
+        let next_start = (events.len() as i64 > limit).then(|| {
+            events.pop();
+            offset + limit
+        });
+        Ok(ReadPage { events, next_start })
     }
 
     pub fn stats(&self) -> Result<DbStats, String> {
@@ -660,6 +640,38 @@ impl Store {
             cursors,
         })
     }
+}
+
+fn roles_csv(roles: &[&str]) -> Option<String> {
+    (!roles.is_empty()).then(|| format!(",{},", roles.join(",")))
+}
+
+/// Maps `id, session_id, seq, ts, role, tool_name, content, files_touched` rows to events.
+fn collect_events(
+    stmt: &mut rusqlite::CachedStatement<'_>,
+    params: impl rusqlite::Params,
+    max_chars_per_event: usize,
+) -> Result<Vec<EventRecord>, String> {
+    let rows = stmt
+        .query_map(params, |r| {
+            let mut content: String = r.get(6)?;
+            if max_chars_per_event > 0 && content.len() > max_chars_per_event {
+                content = truncate_utf8(&content, max_chars_per_event);
+            }
+            Ok(EventRecord {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                seq: r.get(2)?,
+                ts: r.get(3)?,
+                role: r.get(4)?,
+                tool_name: r.get(5)?,
+                content,
+                files_touched: r.get(7)?,
+            })
+        })
+        .map_err(|e| format!("read query failed: {e}"))?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| format!("read row error: {e}"))
 }
 
 fn open_read_only_conn(db_path: &Path) -> Result<Connection, String> {
@@ -1041,7 +1053,10 @@ mod tests {
         assert_eq!(hits[0].session_id, "sess-1");
         assert_eq!(hits[0].thread_id.as_deref(), Some("thread-1"));
 
-        let events = store.read_session("sess-1", 0, 10, 4096, &[]).unwrap();
+        let events = store
+            .read_session("sess-1", 0, Some(10), 4096, &[])
+            .unwrap()
+            .events;
         assert_eq!(events.len(), 2);
 
         let rows = read_only_query(&path, "SELECT COUNT(*) AS n FROM events", 10).unwrap();

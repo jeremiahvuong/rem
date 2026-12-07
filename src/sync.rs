@@ -1174,7 +1174,7 @@ mod tests {
         ingest_claude_file(&mut store, &log_path, &mut cursors, &mut stats2).unwrap();
         assert_eq!(stats2.events_added, 1);
 
-        let evs = store.read_session("s1", 0, 10, 4096, &[]).unwrap();
+        let evs = store.read_session("s1", 0, Some(10), 4096, &[]).unwrap().events;
         assert_eq!(evs.len(), 2);
         assert_eq!(evs[1].content, "Partial finished");
 
@@ -1269,11 +1269,11 @@ mod tests {
 
         // Outside the project: skipped, leaving a cursor at the end of the file.
         ingest(&mut store, &HashSet::new(), &mut cursors);
-        assert!(store.read_session(id, 0, 5, 4096, &[]).unwrap().is_empty());
+        assert!(store.read_session(id, 0, Some(5), 4096, &[]).unwrap().events.is_empty());
 
         // Once adopted, the whole file is ingested despite that cursor.
         ingest(&mut store, &HashSet::from([id.to_string()]), &mut cursors);
-        assert_eq!(store.read_session(id, 0, 5, 4096, &[]).unwrap().len(), 1);
+        assert_eq!(store.read_session(id, 0, Some(5), 4096, &[]).unwrap().events.len(), 1);
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1303,8 +1303,8 @@ mod tests {
         ingest_claude_file(&mut store, &sub_log, &mut cursors, &mut stats).unwrap();
 
         assert_eq!(stats.events_added, 2);
-        let parent_evs = store.read_session("p1", 0, 5, 4096, &[]).unwrap();
-        let sub_evs = store.read_session("p1:subagent:abc", 0, 5, 4096, &[]).unwrap();
+        let parent_evs = store.read_session("p1", 0, Some(5), 4096, &[]).unwrap().events;
+        let sub_evs = store.read_session("p1:subagent:abc", 0, Some(5), 4096, &[]).unwrap().events;
         assert_eq!(parent_evs.len(), 1);
         assert_eq!(sub_evs.len(), 1);
 
@@ -1466,7 +1466,7 @@ mod tests {
         ingest_claude_file(&mut store, &log, &mut cursors, &mut stats).unwrap();
         assert_eq!(stats.events_added, 3);
 
-        let evs = store.read_session("img", 0, 10, 4096, &[]).unwrap();
+        let evs = store.read_session("img", 0, Some(10), 4096, &[]).unwrap().events;
         let contents: Vec<&str> = evs.iter().map(|e| e.content.as_str()).collect();
         assert_eq!(
             contents,
@@ -1513,7 +1513,7 @@ mod tests {
 
         // Previously the image-only message and image-only tool output were dropped (1 event).
         assert_eq!(stats.events_added, 3);
-        let evs = store.read_session("codex-img", 0, 10, 4096, &[]).unwrap();
+        let evs = store.read_session("codex-img", 0, Some(10), 4096, &[]).unwrap().events;
         let contents: Vec<&str> = evs.iter().map(|e| e.content.as_str()).collect();
         assert_eq!(
             contents,

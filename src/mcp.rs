@@ -1,4 +1,4 @@
-use crate::db::{now_ms, Store};
+use crate::db::{now_ms, truncate_utf8, Store};
 use crate::project::ProjectContext;
 use crate::sync::sync_project_transcripts;
 use serde_json::{json, Value};
@@ -14,9 +14,11 @@ const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const SCHEMA_SUMMARY: &str = "Tables: sessions(session_id, thread_id, agent, branch, git_sha, started_at, updated_at, title), events(id, session_id, seq, ts, role, tool_name, content, files_touched), events_fts(content, files_touched), adopted_threads(thread_id, origin_root).";
 
 const SERVER_INSTRUCTIONS: &str = "\
-Shared append-only project memory across Claude Code, Codex, Antigravity, and git worktrees. \
-Only query when you think (or the request suggests) prior sessions or another thread hold context not in current code — e.g. past decisions/tradeoffs, what happened earlier, a handed-off/cross-project thread, or a recurring bug. Skip otherwise to avoid bloating context. \
-Start with `memory_search`; use `memory_read(..., roles?)` for verbatim turns. \
+Full-text recall over this project's past sessions: Claude Code, Codex, Antigravity, git worktrees, and T3 threads it launched in other folders. \
+Use it when context from another session isn't in the current code: many past sessions, content buried mid-conversation, another agent's work, or a cross-project thread. Skip otherwise to avoid bloating context. \
+Start with `memory_search`; hits carry session_id, thread_id, seq, and title. \
+Then `memory_read(thread_id, roles: [\"user\", \"assistant\"])` reads a thread from the start, or `memory_read(session_id, start_seq: <hit seq>)` reads from a hit; pass `next_start` back as `start_seq` for more. \
+`memory_query` runs read-only SQL for structured lookups, e.g. every user turn in a thread or sessions that touched a file. \
 Omit `branch` unless narrowing to local Claude/Codex sessions (`branch` is NULL for Antigravity and excludes adopted cross-project threads).";
 
 struct CachedProject {
@@ -181,7 +183,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "memory_search",
-            "description": "FTS5 BM25 search over past turns, tool logs, decisions, and handoffs (decisions/handoffs rank first). Returns snippets with session_id and seq; follow up with memory_read.",
+            "description": "FTS5 BM25 search over past turns, tool logs, decisions, and handoffs (decisions/handoffs rank first). Returns snippets with session_id, thread_id, seq, and session title; follow up with memory_read.",
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
@@ -200,7 +202,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "memory_read",
-            "description": "Read verbatim turns by session_id (start_seq..=end_seq) or chronologically by thread_id (start_seq/end_seq are offsets). Pass roles, e.g. [\"user\",\"assistant\",\"decision\",\"handoff\"], to skip verbose tool output.",
+            "description": "Read verbatim turns of a session (start_seq/end_seq are seqs) or of a whole thread in time order (start_seq/end_seq are offsets into the role-filtered list). Without end_seq, returns up to 21 matching events plus next_start when more remain; pass it back as start_seq. Pass roles, e.g. [\"user\",\"assistant\",\"decision\",\"handoff\"], to skip verbose tool output.",
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
@@ -208,13 +210,13 @@ fn tool_definitions() -> Value {
                     "session_id": { "type": "string" },
                     "thread_id": { "type": "string" },
                     "start_seq": { "type": "integer", "minimum": 0, "default": 0 },
-                    "end_seq": { "type": "integer", "minimum": 0, "description": "Inclusive end seq/offset (default start_seq + 20)." },
+                    "end_seq": { "type": "integer", "minimum": 0, "description": "Inclusive end seq/offset (max 200 events). Omit to page with next_start." },
                     "roles": {
                         "type": "array",
                         "items": { "type": "string", "enum": role_enum },
                         "description": "Only return events with these roles."
                     },
-                    "max_chars_per_event": { "type": "integer", "minimum": 0, "default": 4000 },
+                    "max_chars_per_event": { "type": "integer", "minimum": 0, "description": "Per-event cap for every role; 0 = full text. Default: full text, except tool_call/tool_result capped at 4000." },
                     "project_dir": { "type": "string" },
                     "sync": { "type": "boolean" }
                 }
@@ -376,25 +378,24 @@ fn dispatch_tool(cache: &mut ProjectCache, name: &str, args: &Value) -> Result<S
                 return Err("missing required argument: session_id or thread_id".to_string());
             }
             let entry = get_or_open(cache, args, sync_mode)?;
-            let start_seq = args.get("start_seq").and_then(Value::as_i64).unwrap_or(0);
-            let end_seq = args
-                .get("end_seq")
+            let start_seq = args
+                .get("start_seq")
                 .and_then(Value::as_i64)
-                .unwrap_or(start_seq + 20);
-            let max_chars = args
-                .get("max_chars_per_event")
-                .and_then(Value::as_u64)
-                .unwrap_or(4000) as usize;
+                .unwrap_or(0)
+                .max(0);
+            let end_seq = args.get("end_seq").and_then(Value::as_i64);
             let roles: Vec<&str> = args
                 .get("roles")
                 .and_then(Value::as_array)
                 .map(|arr| arr.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
-            let events = if let Some(tid) = thread_id {
-                let limit = (end_seq - start_seq + 1).max(1);
+            // An explicit cap applies to every event; the default caps only tool dumps.
+            let explicit_cap = args.get("max_chars_per_event").and_then(Value::as_u64);
+            let max_chars = explicit_cap.unwrap_or(0) as usize;
+            let page = if let Some(tid) = thread_id {
                 entry
                     .store
-                    .read_thread(tid, start_seq, limit, max_chars, &roles)?
+                    .read_thread(tid, start_seq, end_seq, max_chars, &roles)?
             } else {
                 entry.store.read_session(
                     session_id.unwrap(),
@@ -404,13 +405,31 @@ fn dispatch_tool(cache: &mut ProjectCache, name: &str, args: &Value) -> Result<S
                     &roles,
                 )?
             };
-            let out = json!({
-                "session_id": session_id,
-                "thread_id": thread_id,
+            let mut events = page.events;
+            if explicit_cap.is_none() {
+                for e in events.iter_mut().filter(|e| e.role.starts_with("tool_")) {
+                    if e.content.len() > 4000 {
+                        e.content = truncate_utf8(&e.content, 4000);
+                    }
+                }
+            }
+            // `db_path` is the first (sorted) key, which search uses to hide echoes of this result.
+            let mut out = json!({
+                "db_path": entry.ctx.db_path,
                 "start_seq": start_seq,
-                "end_seq": end_seq,
                 "events": events
             });
+            if let Some(tid) = thread_id {
+                out["thread_id"] = json!(tid);
+            } else if let Some(sid) = session_id {
+                out["session_id"] = json!(sid);
+            }
+            if let Some(end) = end_seq {
+                out["end_seq"] = json!(end);
+            }
+            if let Some(next) = page.next_start {
+                out["next_start"] = json!(next);
+            }
             serde_json::to_string(&out).map_err(|e| e.to_string())
         }
         "memory_query" => {
@@ -587,6 +606,164 @@ mod tests {
         let sql_err =
             call("memory_query", json!({"sql": "SELECT nope FROM sessions"})).unwrap_err();
         assert!(sql_err.contains("sessions("));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_pages_after_role_filter_returns_full_prose_and_titles_hits() {
+        let dir = env::temp_dir().join(format!("rem-mcp-read-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("rem.db")).unwrap();
+        store
+            .upsert_session(
+                "s1",
+                Some("t-1"),
+                "antigravity",
+                None,
+                None,
+                1000,
+                Some("Bio roadmap"),
+                false,
+            )
+            .unwrap();
+        store
+            .upsert_session(
+                "s1:subagent:a",
+                None,
+                "claude-code",
+                None,
+                None,
+                1000,
+                None,
+                false,
+            )
+            .unwrap();
+        // 33 tool results, then a long roadmap answer at seq 33.
+        for seq in 0..33 {
+            store
+                .append_event(
+                    "s1",
+                    Some(seq),
+                    1000 + seq,
+                    "tool_result",
+                    None,
+                    &"x".repeat(5000),
+                    None,
+                )
+                .unwrap();
+        }
+        let roadmap = format!("roadmap {}", "y".repeat(6000));
+        store
+            .append_event("s1", Some(33), 2000, "assistant", None, &roadmap, None)
+            .unwrap();
+        store
+            .append_event(
+                "s1:subagent:a",
+                Some(0),
+                2001,
+                "assistant",
+                None,
+                "subagent roadmap notes",
+                None,
+            )
+            .unwrap();
+        let mut cache = ProjectCache::new();
+        cache.insert(
+            dir.clone(),
+            CachedProject {
+                ctx: ProjectContext::resolve(Some(&dir)).unwrap(),
+                store,
+                last_sync: Some(Instant::now()),
+            },
+        );
+        let dir_s = dir.to_string_lossy().to_string();
+        let mut call = |name: &str, extra: Value| -> Value {
+            let mut args = json!({"project_dir": dir_s, "sync": false});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_str(&dispatch_tool(&mut cache, name, &args).unwrap()).unwrap()
+        };
+
+        // Roles filter before the page limit, so prose past raw seq 20 is reached, uncapped.
+        let prose = call(
+            "memory_read",
+            json!({"session_id": "s1", "roles": ["user", "assistant"]}),
+        );
+        assert_eq!(prose["events"].as_array().unwrap().len(), 1);
+        assert_eq!(prose["events"][0]["seq"], 33);
+        assert_eq!(
+            prose["events"][0]["content"].as_str().unwrap().len(),
+            roadmap.len()
+        );
+        assert!(prose.get("next_start").is_none() && prose.get("end_seq").is_none());
+
+        // Unfiltered reads page at 21 with next_start, keep the 4000 cap, and lead with db_path.
+        let raw = call("memory_read", json!({"session_id": "s1"}));
+        assert_eq!(raw["events"].as_array().unwrap().len(), 21);
+        assert_eq!(raw["next_start"], 21);
+        assert!(raw["events"][0]["content"].as_str().unwrap().len() < 4100);
+        let raw_text = serde_json::to_string(&raw).unwrap();
+        assert!(raw_text.starts_with("{\"db_path\":"));
+        let last = call("memory_read", json!({"session_id": "s1", "start_seq": 21}));
+        assert_eq!(last["events"].as_array().unwrap().len(), 13);
+        assert!(last.get("next_start").is_none());
+
+        // Reading from a hit without roles still returns prose in full.
+        let from_hit = call("memory_read", json!({"session_id": "s1", "start_seq": 33}));
+        assert_eq!(from_hit["events"][0]["content"].as_str().unwrap().len(), roadmap.len());
+
+        // A single-event read returns full text; an explicit cap still wins.
+        let one = call(
+            "memory_read",
+            json!({"session_id": "s1", "start_seq": 33, "end_seq": 33}),
+        );
+        assert_eq!(
+            one["events"][0]["content"].as_str().unwrap().len(),
+            roadmap.len()
+        );
+        let capped = call(
+            "memory_read",
+            json!({"session_id": "s1", "start_seq": 33, "end_seq": 33, "max_chars_per_event": 100}),
+        );
+        assert!(capped["events"][0]["content"].as_str().unwrap().len() < 200);
+
+        // Thread pages report the next offset, including at an exact page boundary.
+        let page = call(
+            "memory_read",
+            json!({"thread_id": "t-1", "start_seq": 0, "end_seq": 32}),
+        );
+        assert_eq!(page["events"].as_array().unwrap().len(), 33);
+        assert_eq!(page["next_start"], 33);
+        let tail = call(
+            "memory_read",
+            json!({"thread_id": "t-1", "start_seq": 33, "end_seq": 33}),
+        );
+        assert_eq!(tail["events"].as_array().unwrap().len(), 1);
+        assert!(tail.get("next_start").is_none());
+
+        // Hits carry the session title; subagents inherit their parent's.
+        let hits = call("memory_search", json!({"query": "roadmap"}));
+        let titles: Vec<_> = hits["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| (h["session_id"].as_str().unwrap(), h["title"].as_str()))
+            .collect();
+        assert!(titles.contains(&("s1", Some("Bio roadmap"))));
+        assert!(titles.contains(&("s1:subagent:a", Some("Bio roadmap"))));
+
+        // A memory_read result ingested as a tool_result is hidden from default search.
+        let store = &cache.get_mut(&dir).unwrap().store;
+        store
+            .upsert_session("echo", None, "claude-code", None, None, 3000, None, false)
+            .unwrap();
+        store
+            .append_event("echo", Some(0), 3000, "tool_result", None, &raw_text, None)
+            .unwrap();
+        let echo_hits = store.search("db_path", None, None, None, None, 10).unwrap();
+        assert!(echo_hits.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,17 +1,24 @@
 use crate::db::{now_ms, truncate_utf8, Store};
 use crate::project::ProjectContext;
+use crate::remote;
 use crate::sync::sync_project_transcripts;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const SYNC_DEBOUNCE: Duration = Duration::from_millis(1500);
+const BG_TICK: Duration = Duration::from_secs(45);
+const BG_PULL_INTERVAL: Duration = Duration::from_secs(180);
+const BG_NET_TIMEOUT: Duration = Duration::from_secs(15);
+const BG_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Newest first; an unsupported request gets the newest.
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
-const SCHEMA_SUMMARY: &str = "Tables: sessions(session_id, thread_id, agent, branch, git_sha, started_at, updated_at, title), events(id, session_id, seq, ts, role, tool_name, content, files_touched), events_fts(content, files_touched), adopted_threads(thread_id, origin_root).";
+const SCHEMA_SUMMARY: &str = "Tables: sessions(session_id, thread_id, agent, branch, git_sha, started_at, updated_at, title, machine_id), events(id, session_id, seq, ts, role, tool_name, content, files_touched), events_fts(content, files_touched), adopted_threads(thread_id, origin_root).";
 
 const SERVER_INSTRUCTIONS: &str = "\
 Full-text recall over this project's past sessions: Claude Code, Codex, Antigravity, git worktrees, and T3 threads it launched in other folders. \
@@ -36,11 +43,146 @@ enum SyncMode {
     Force,
 }
 
+enum WorkerMsg {
+    Wake(PathBuf),
+    PushNow(PathBuf),
+    Shutdown,
+}
+
+struct TrackedRemote {
+    last_pull: Option<Instant>,
+    backoff_until: Option<Instant>,
+    failures: u32,
+}
+
+struct RemoteWorker {
+    tx: mpsc::Sender<WorkerMsg>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl RemoteWorker {
+    fn start() -> Self {
+        let (tx, rx) = mpsc::channel::<WorkerMsg>();
+        let handle = thread::spawn(move || run_remote_worker(rx));
+        Self {
+            tx,
+            handle: Some(handle),
+        }
+    }
+
+    fn wake(&self, dir: PathBuf) {
+        let _ = self.tx.send(WorkerMsg::Wake(dir));
+    }
+
+    fn push_now(&self, dir: PathBuf) {
+        let _ = self.tx.send(WorkerMsg::PushNow(dir));
+    }
+
+    fn shutdown(&mut self) {
+        let _ = self.tx.send(WorkerMsg::Shutdown);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for RemoteWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn run_remote_worker(rx: mpsc::Receiver<WorkerMsg>) {
+    let mut tracked: HashMap<PathBuf, TrackedRemote> = HashMap::new();
+
+    let run_one = |dir: &PathBuf, tr: &mut TrackedRemote, want_pull: bool, want_push: bool, timeout: Duration| {
+        if remote::target().is_none() {
+            return;
+        }
+        let now = Instant::now();
+        if tr.backoff_until.is_some_and(|until| now < until) {
+            return;
+        }
+        let Ok(mut ctx) = ProjectContext::resolve(Some(dir)) else {
+            return;
+        };
+        if !ctx.db_path.exists() {
+            return;
+        }
+        let Ok(mut store) = Store::open(&ctx.db_path) else {
+            return;
+        };
+        let _ = sync_project_transcripts(&mut store, &mut ctx);
+        match remote::sync_remote(&store, &ctx, want_pull, want_push, timeout) {
+            Ok(_) => {
+                tr.failures = 0;
+                tr.backoff_until = None;
+                if want_pull {
+                    tr.last_pull = Some(Instant::now());
+                }
+            }
+            Err(_) => {
+                tr.failures = tr.failures.saturating_add(1);
+                let secs = (30u64 << tr.failures.saturating_sub(1).min(4)).min(300);
+                tr.backoff_until = Some(Instant::now() + Duration::from_secs(secs));
+            }
+        }
+    };
+
+    loop {
+        match rx.recv_timeout(BG_TICK) {
+            Ok(WorkerMsg::Wake(dir)) => {
+                let is_new = !tracked.contains_key(&dir);
+                let tr = tracked.entry(dir.clone()).or_insert(TrackedRemote {
+                    last_pull: None,
+                    backoff_until: None,
+                    failures: 0,
+                });
+                let pull_due = is_new
+                    || tr
+                        .last_pull
+                        .map(|t| t.elapsed() >= BG_PULL_INTERVAL)
+                        .unwrap_or(true);
+                if pull_due {
+                    run_one(&dir, tr, true, true, BG_NET_TIMEOUT);
+                }
+            }
+            Ok(WorkerMsg::PushNow(dir)) => {
+                let tr = tracked.entry(dir.clone()).or_insert(TrackedRemote {
+                    last_pull: None,
+                    backoff_until: None,
+                    failures: 0,
+                });
+                tr.backoff_until = None;
+                run_one(&dir, tr, false, true, BG_NET_TIMEOUT);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                for (dir, tr) in &mut tracked {
+                    let pull_due = tr
+                        .last_pull
+                        .map(|t| t.elapsed() >= BG_PULL_INTERVAL)
+                        .unwrap_or(true);
+                    run_one(dir, tr, pull_due, true, BG_NET_TIMEOUT);
+                }
+            }
+            Ok(WorkerMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                // Final fast local ingest + commit + bounded push so trailing session turns aren't lost.
+                for (dir, tr) in &mut tracked {
+                    tr.backoff_until = None;
+                    run_one(dir, tr, false, true, BG_SHUTDOWN_TIMEOUT);
+                }
+                break;
+            }
+        }
+    }
+}
+
 pub fn run_mcp_server() -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     let mut cache: ProjectCache = HashMap::new();
+    let mut worker = RemoteWorker::start();
 
     for line_res in stdin.lock().lines() {
         let line = match line_res {
@@ -75,6 +217,15 @@ pub fn run_mcp_server() -> Result<(), String> {
 
         let response = match method {
             "initialize" => {
+                // Kick off a non-blocking remote pull for the active project while the agent starts up.
+                if remote::target().is_some() {
+                    let default_dir = cache_key(&Value::Null);
+                    if let Ok(ctx) = ProjectContext::resolve(Some(&default_dir)) {
+                        if ctx.db_path.exists() {
+                            worker.wake(default_dir);
+                        }
+                    }
+                }
                 let requested = params.get("protocolVersion").and_then(Value::as_str);
                 let version = PROTOCOL_VERSIONS
                     .iter()
@@ -113,7 +264,16 @@ pub fn run_mcp_server() -> Result<(), String> {
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 let caller = (name == "memory_search").then(caller_session).flatten();
-                match dispatch_tool(&mut cache, name, &args, caller.as_deref()) {
+                let res = dispatch_tool(&mut cache, name, &args, caller.as_deref());
+                if res.is_ok() {
+                    let key = cache_key(&args);
+                    if name == "memory_append" {
+                        worker.push_now(key);
+                    } else {
+                        worker.wake(key);
+                    }
+                }
+                match res {
                     Ok(payload) => json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -144,6 +304,7 @@ pub fn run_mcp_server() -> Result<(), String> {
         write_json(&mut out, &response)?;
     }
 
+    worker.shutdown();
     Ok(())
 }
 
@@ -500,15 +661,33 @@ fn dispatch_tool(
             let title = args.get("title").and_then(Value::as_str);
             let ts = now_ms();
             let day_bucket = ts / 86_400_000;
+            let replica = remote::replica_id(&entry.store);
+            let short = &replica[..8.min(replica.len())];
             let default_sid = format!(
-                "manual-{}-{}",
+                "manual-{}-{}@{}",
                 entry.ctx.branch.as_deref().unwrap_or("local"),
-                day_bucket
+                day_bucket,
+                short
             );
-            let session_id = args
+            let requested_sid = args
                 .get("session_id")
                 .and_then(Value::as_str)
                 .unwrap_or(&default_sid);
+
+            // Never append into a peer's session: both replicas would claim the same seqs.
+            let mut effective_tid = args
+                .get("thread_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let session_id = match entry.store.session_machine_and_thread(requested_sid) {
+                Some((Some(_peer), parent_tid)) => {
+                    if effective_tid.is_none() {
+                        effective_tid = parent_tid;
+                    }
+                    format!("{requested_sid}:append:{short}")
+                }
+                _ => requested_sid.to_string(),
+            };
 
             let files_joined = args
                 .get("files_touched")
@@ -522,8 +701,8 @@ fn dispatch_tool(
                 .filter(|s| !s.is_empty());
 
             entry.store.upsert_session(
-                session_id,
-                args.get("thread_id").and_then(Value::as_str),
+                &session_id,
+                effective_tid.as_deref(),
                 agent,
                 entry.ctx.branch.as_deref(),
                 entry.ctx.git_sha.as_deref(),
@@ -532,7 +711,7 @@ fn dispatch_tool(
                 title.is_some(),
             )?;
             let seq = entry.store.append_event(
-                session_id,
+                &session_id,
                 None,
                 ts,
                 role,
@@ -837,6 +1016,75 @@ mod tests {
             .unwrap();
         let echo_hits = store.search("db_path", None, None, None, None, None, 10).unwrap();
         assert!(echo_hits.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_append_avoids_remote_session_seq_collision() {
+        let dir = env::temp_dir().join(format!("rem-mcp-append-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("rem.db")).unwrap();
+        store
+            .merge_remote_session(
+                "remote-sess",
+                Some("shared-thread"),
+                "claude-code",
+                Some("main"),
+                None,
+                1000,
+                1000,
+                Some("Remote work"),
+                false,
+                Some("other-machine-xyz"),
+            )
+            .unwrap();
+        store
+            .append_imported_event("remote-sess", 0, 1001, "assistant", None, "from peer", None)
+            .unwrap();
+
+        let mut cache = ProjectCache::new();
+        cache.insert(
+            dir.clone(),
+            CachedProject {
+                ctx: ProjectContext::resolve(Some(&dir)).unwrap(),
+                store,
+                last_sync: Some(Instant::now()),
+            },
+        );
+        let dir_s = dir.to_string_lossy().to_string();
+
+        // Targeting a remote-owned session redirects to `<sid>:append:<short_id>` and inherits thread_id.
+        let res: Value = serde_json::from_str(
+            &dispatch_tool(
+                &mut cache,
+                "memory_append",
+                &json!({
+                    "project_dir": dir_s,
+                    "session_id": "remote-sess",
+                    "role": "decision",
+                    "content": "local follow-up decision"
+                }),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let written_sid = res["session_id"].as_str().unwrap();
+        assert!(written_sid.starts_with("remote-sess:append:"), "got {written_sid}");
+
+        // Thread read chronologically stitches both the peer's turn and our appended decision.
+        let page: Value = serde_json::from_str(
+            &dispatch_tool(
+                &mut cache,
+                "memory_read",
+                &json!({"project_dir": dir_s, "sync": false, "thread_id": "shared-thread"}),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(page["events"].as_array().unwrap().len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -96,7 +96,7 @@ fn run_remote_worker(rx: mpsc::Receiver<WorkerMsg>) {
     let mut tracked: HashMap<PathBuf, TrackedRemote> = HashMap::new();
 
     let run_one = |dir: &PathBuf, tr: &mut TrackedRemote, want_pull: bool, want_push: bool, timeout: Duration| {
-        if remote::configured_target().is_none() {
+        if remote::target().is_none() {
             return;
         }
         let now = Instant::now();
@@ -113,7 +113,7 @@ fn run_remote_worker(rx: mpsc::Receiver<WorkerMsg>) {
             return;
         };
         let _ = sync_project_transcripts(&mut store, &mut ctx);
-        match remote::sync_remote(&mut store, &ctx, want_pull, want_push, timeout) {
+        match remote::sync_remote(&store, &ctx, want_pull, want_push, timeout) {
             Ok(_) => {
                 tr.failures = 0;
                 tr.backoff_until = None;
@@ -218,7 +218,7 @@ pub fn run_mcp_server() -> Result<(), String> {
         let response = match method {
             "initialize" => {
                 // Kick off a non-blocking remote pull for the active project while the agent starts up.
-                if remote::configured_target().is_some() {
+                if remote::target().is_some() {
                     let default_dir = cache_key(&Value::Null);
                     if let Ok(ctx) = ProjectContext::resolve(Some(&default_dir)) {
                         if ctx.db_path.exists() {
@@ -661,30 +661,30 @@ fn dispatch_tool(
             let title = args.get("title").and_then(Value::as_str);
             let ts = now_ms();
             let day_bucket = ts / 86_400_000;
-            let short_mid = remote::short_machine_id();
-            let self_mid = remote::machine_id();
+            let replica = remote::replica_id(&entry.store);
+            let short = &replica[..8.min(replica.len())];
             let default_sid = format!(
-                "manual-{}-{}-{}",
+                "manual-{}-{}@{}",
                 entry.ctx.branch.as_deref().unwrap_or("local"),
                 day_bucket,
-                short_mid
+                short
             );
             let requested_sid = args
                 .get("session_id")
                 .and_then(Value::as_str)
                 .unwrap_or(&default_sid);
 
-            // Never append directly into a session owned by a remote machine (prevents seq collisions).
+            // Never append into a peer's session: both replicas would claim the same seqs.
             let mut effective_tid = args
                 .get("thread_id")
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let session_id = match entry.store.session_machine_and_thread(requested_sid) {
-                Some((Some(owner), parent_tid)) if owner != self_mid => {
+                Some((Some(_peer), parent_tid)) => {
                     if effective_tid.is_none() {
                         effective_tid = parent_tid;
                     }
-                    format!("{requested_sid}:append:{short_mid}")
+                    format!("{requested_sid}:append:{short}")
                 }
                 _ => requested_sid.to_string(),
             };
@@ -1040,7 +1040,7 @@ mod tests {
             )
             .unwrap();
         store
-            .append_imported_event("remote-sess", 0, 1001, "assistant", None, "from peer", None, true)
+            .append_imported_event("remote-sess", 0, 1001, "assistant", None, "from peer", None)
             .unwrap();
 
         let mut cache = ProjectCache::new();

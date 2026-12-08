@@ -56,8 +56,8 @@ fn print_help() {
 USAGE:
   rem [mcp]                                  Run MCP stdio server (default)
   rem init [dir]                             Initialize project rem.db and sync transcripts
-  rem sync [dir] [--local|--pull|--push]     Incrementally ingest local transcripts and sync remote
-  rem remote [<git-url|dir>|--off]           Configure global cross-machine sync target
+  rem sync [dir]                             Ingest local transcripts, then sync the remote (if set)
+  rem remote [<git-url>|--off]               Show or set the private git repo for cross-machine sync
   rem search <query> [dir]                   Search project memory via FTS5 BM25
   rem status [dir]                           Show resolved DB path, size, row counts, and remote status
   rem explorer [dir] [--port N] [--no-open]  Open lightweight local web UI for sessions, commands & SQL
@@ -65,7 +65,7 @@ USAGE:
 ENV:
   REM_PROJECT_DIR             Override default project directory
   REM_DB_PATH                 Override SQLite database path
-  REM_REMOTE                  Override global remote sync target (git URL or synced dir)",
+  REM_REMOTE                  Override the cross-machine sync repo URL (empty disables)",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -76,8 +76,7 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
     let mut ctx = ProjectContext::resolve(dir.as_deref())?;
     let mut store = Store::open(&ctx.db_path)?;
     let sync_stats = sync_project_transcripts(&mut store, &mut ctx)?;
-    let remote_res = remote::configured_target()
-        .map(|_| remote::sync_remote(&mut store, &ctx, true, true, CLI_REMOTE_TIMEOUT));
+    let remote_res = remote::target().map(|_| remote::sync_remote(&store, &ctx, true, true, CLI_REMOTE_TIMEOUT));
     let db_stats = store.stats()?;
 
     println!("Initialized rem memory pool:");
@@ -112,27 +111,7 @@ fn require_initialized(ctx: &ProjectContext) -> Result<(), String> {
 }
 
 fn cmd_sync(args: &[String]) -> Result<(), String> {
-    let mut dir: Option<PathBuf> = None;
-    let mut do_pull = true;
-    let mut do_push = true;
-    for arg in args {
-        match arg.as_str() {
-            "--local" => {
-                do_pull = false;
-                do_push = false;
-            }
-            "--pull" => {
-                do_pull = true;
-                do_push = false;
-            }
-            "--push" => {
-                do_pull = false;
-                do_push = true;
-            }
-            s if !s.starts_with('-') && dir.is_none() => dir = Some(PathBuf::from(s)),
-            other => return Err(format!("unknown sync flag: {other}")),
-        }
-    }
+    let dir = args.first().map(PathBuf::from);
     let mut ctx = ProjectContext::resolve(dir.as_deref())?;
     require_initialized(&ctx)?;
     let mut store = Store::open(&ctx.db_path)?;
@@ -144,8 +123,8 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
         stats.files_ingested,
         stats.events_added
     );
-    if (do_pull || do_push) && remote::configured_target().is_some() {
-        let rs = remote::sync_remote(&mut store, &ctx, do_pull, do_push, CLI_REMOTE_TIMEOUT)?;
+    if remote::target().is_some() {
+        let rs = remote::sync_remote(&store, &ctx, true, true, CLI_REMOTE_TIMEOUT)?;
         println!(
             "Remote synced: imported {} events ({} peers), exported {} events{}",
             rs.imported_events,
@@ -159,43 +138,18 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
 
 fn cmd_remote(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
-        None => {
-            let label = remote::machine_label().unwrap_or_else(|| "-".to_string());
-            println!("machine_id   : {}", remote::machine_id());
-            println!("machine      : {label}");
-            match remote::configured_target() {
-                Some(remote::RemoteTarget::Git(u)) => {
-                    println!("remote       : {u} (git)");
-                }
-                Some(remote::RemoteTarget::Dir(p)) => {
-                    println!("remote       : {} (dir)", p.display());
-                }
-                None => println!("remote       : (not configured)"),
-            }
-            Ok(())
+        None => println!("remote: {}", remote::target().as_deref().unwrap_or("(not configured)")),
+        Some("--off") => {
+            remote::set_target(None)?;
+            println!("Disabled cross-machine sync.");
         }
-        Some("--off" | "off" | "none") => {
-            remote::set_configured_target(None)?;
-            println!("Disabled global remote sync.");
-            Ok(())
+        Some(url) if !url.starts_with('-') => {
+            remote::set_target(Some(url))?;
+            println!("Cross-machine sync repo: {url}");
         }
-        Some(target) if !target.starts_with('-') => {
-            let saved = remote::set_configured_target(Some(target))?;
-            match saved {
-                Some(remote::RemoteTarget::Git(u)) => {
-                    println!("Configured global git remote: {u}");
-                }
-                Some(remote::RemoteTarget::Dir(p)) => {
-                    println!("Configured global sync dir: {}", p.display());
-                }
-                None => println!("Disabled global remote sync."),
-            }
-            Ok(())
-        }
-        Some(other) => Err(format!(
-            "unknown remote argument: {other}\nUsage: rem remote [<git-url|dir>|--off]"
-        )),
+        Some(other) => return Err(format!("unknown remote argument: {other}\nUsage: rem remote [<git-url>|--off]")),
     }
+    Ok(())
 }
 
 fn cmd_search(args: &[String]) -> Result<(), String> {
@@ -240,34 +194,11 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
     println!("cursors      : {}", stats.cursors);
     if let Some(target) = rstatus.target {
         println!("remote       : {target}");
-        println!(
-            "project_key  : {}",
-            rstatus.project_key.as_deref().unwrap_or("-")
-        );
-        println!(
-            "machine_id   : {}{}",
-            rstatus.machine_id,
-            rstatus
-                .machine_label
-                .as_deref()
-                .map(|l| format!(" ({l})"))
-                .unwrap_or_default()
-        );
-        println!(
-            "remote_sync  : exported {}, {} peer(s)",
-            rstatus.export_seq,
-            rstatus.peers.len()
-        );
+        println!("project_key  : {}", rstatus.project_key.as_deref().unwrap_or("- (no git remote; not synced)"));
+        println!("replica_id   : {} (exported {} events)", rstatus.replica_id, rstatus.export_seq);
         for p in &rstatus.peers {
-            println!(
-                "  peer       : {}{} (events: {})",
-                p.machine_id,
-                p.label
-                    .as_deref()
-                    .map(|l| format!(" ({l})"))
-                    .unwrap_or_default(),
-                p.last_event_id
-            );
+            let label = p.label.as_deref().map(|l| format!(" ({l})")).unwrap_or_default();
+            println!("  peer       : {}{label}, {} events", p.replica_id, p.last_event_id);
         }
         if let Some(err) = rstatus.last_error {
             println!("last_error   : {err}");

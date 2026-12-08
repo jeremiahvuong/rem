@@ -46,7 +46,7 @@ pub fn cmd_explorer(args: &[String]) -> Result<(), String> {
 
     let mut store = Store::open(&ctx.db_path)?;
     let _ = sync_project_transcripts(&mut store, &mut ctx);
-    let _ = remote::sync_remote(&mut store, &ctx, true, true, Duration::from_secs(10));
+    let _ = remote::sync_remote(&store, &ctx, true, true, Duration::from_secs(10));
 
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| format!("failed to bind 127.0.0.1:{port}: {e}"))?;
@@ -170,8 +170,7 @@ fn handle_connection(
         }
         ("POST", "/api/sync") => match sync_project_transcripts(store, ctx) {
             Ok(stats) => {
-                let remote_stats = remote::configured_target()
-                    .and_then(|_| remote::sync_remote(store, ctx, true, true, Duration::from_secs(15)).ok());
+                let remote_stats = remote::sync_remote(store, ctx, true, true, Duration::from_secs(15)).ok();
                 write_json(
                     &mut stream,
                     "200 OK",

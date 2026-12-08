@@ -233,13 +233,11 @@ impl Store {
 
                 CREATE TABLE IF NOT EXISTS remote_state (
                     id               INTEGER PRIMARY KEY CHECK (id = 1),
+                    replica_id       TEXT,
                     project_key      TEXT,
                     last_exported_id INTEGER NOT NULL DEFAULT 0,
                     export_seq       INTEGER NOT NULL DEFAULT 0,
                     meta_hash        TEXT,
-                    local_ref_oid    TEXT,
-                    lock_pid         INTEGER NOT NULL DEFAULT 0,
-                    lock_until_ms    INTEGER NOT NULL DEFAULT 0,
                     last_sync_ms     INTEGER NOT NULL DEFAULT 0,
                     last_error       TEXT
                 );
@@ -406,6 +404,7 @@ impl Store {
                  )
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(session_id) DO UPDATE SET
+                    agent = CASE WHEN sessions.agent = 'remote' THEN excluded.agent ELSE sessions.agent END,
                     thread_id = COALESCE(sessions.thread_id, excluded.thread_id),
                     branch = CASE WHEN excluded.updated_at >= sessions.updated_at
                                   THEN COALESCE(excluded.branch, sessions.branch)
@@ -453,7 +452,9 @@ impl Store {
             .ok()
     }
 
-    /// Idempotent insert for an event imported from a peer (`is_remote = 1`, or `0` when recovering self).
+    /// Idempotent insert of a peer's event (`is_remote = 1`). If the row already exists locally
+    /// (re-ingested after a DB wipe, or the same transcript on two machines), the peer already has
+    /// it, so the local copy is marked remote and never exported again. Returns whether it was new.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn append_imported_event(
         &self,
@@ -464,29 +465,28 @@ impl Store {
         tool_name: Option<&str>,
         raw_content: &str,
         files_touched: Option<&str>,
-        is_remote: bool,
     ) -> Result<bool, String> {
         let content = sanitize_content_cow(raw_content);
-        let mut stmt = self
+        let inserted = self
             .conn
             .prepare_cached(
                 "INSERT OR IGNORE INTO events (session_id, seq, ts, role, tool_name, content, files_touched, is_remote)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
             )
-            .map_err(|e| format!("append_imported_event prepare failed: {e}"))?;
-        let changed = stmt
-            .execute(params![
-                session_id,
-                seq,
-                ts,
-                role,
-                tool_name,
-                content.as_ref(),
-                files_touched,
-                if is_remote { 1i64 } else { 0i64 }
-            ])
-            .map_err(|e| format!("append_imported_event failed: {e}"))?;
-        Ok(changed > 0)
+            .and_then(|mut s| {
+                s.execute(params![session_id, seq, ts, role, tool_name, content.as_ref(), files_touched])
+            })
+            .map_err(|e| format!("append_imported_event failed: {e}"))?
+            > 0;
+        if !inserted {
+            self.conn
+                .prepare_cached(
+                    "UPDATE events SET is_remote = 1 WHERE session_id = ?1 AND seq = ?2 AND is_remote = 0",
+                )
+                .and_then(|mut s| s.execute(params![session_id, seq]))
+                .map_err(|e| format!("mark imported duplicate failed: {e}"))?;
+        }
+        Ok(inserted)
     }
 
     pub fn append_event(

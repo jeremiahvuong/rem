@@ -112,35 +112,12 @@ impl ProjectContext {
         }
     }
 
-    /// Stable cross-machine identifier for this project (valid as a git ref path segment).
-    /// Zero-subprocess when a git remote URL is configured; falls back to root commit SHA or folder slug.
-    pub fn project_key(&self) -> String {
-        if let Some(common_dir) = &self.common_dir {
-            if let Some(url) = read_remote_url(common_dir) {
-                let norm = normalize_git_url(&url);
-                if !norm.is_empty() {
-                    let tail = norm.rsplit('/').next().unwrap_or("repo");
-                    let slug = sanitize_slug(tail, "repo");
-                    return format!("{slug}-{:016x}", fnv1a_64(norm.as_bytes()));
-                }
-            }
-            if let Some(sha) = git_root_commit(&self.canonical_root) {
-                let name = self
-                    .canonical_root
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("repo");
-                let slug = sanitize_slug(name, "repo");
-                let short = &sha[..sha.len().min(16)];
-                return format!("{slug}-{short}");
-            }
-        }
-        let name = self
-            .canonical_root
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("project");
-        format!("dir-{}", sanitize_slug(name, "project"))
+    /// Stable cross-machine id for this project (a git ref path segment), from the normalized
+    /// remote URL so SSH and HTTPS clones agree. `None` without a remote: nothing to match across machines.
+    pub fn project_key(&self) -> Option<String> {
+        let norm = normalize_git_url(&read_remote_url(self.common_dir.as_deref()?)?);
+        let tail = norm.rsplit('/').next().filter(|t| !t.is_empty())?;
+        Some(format!("{}-{:016x}", sanitize_slug(tail, "repo"), fnv1a_64(norm.as_bytes())))
     }
 }
 
@@ -517,14 +494,6 @@ fn normalize_git_url(raw: &str) -> String {
     norm
 }
 
-fn git_root_commit(dir: &Path) -> Option<String> {
-    let out = git_cmd(dir, &["rev-list", "--max-parents=0", "HEAD"])?;
-    out.lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .map(|l| l.trim().to_ascii_lowercase())
-}
-
 fn sanitize_slug(raw: &str, fallback: &str) -> String {
     let s: String = raw
         .chars()
@@ -734,5 +703,10 @@ mod tests {
         for u in urls {
             assert_eq!(normalize_git_url(u), "github.com/jeremiahvuong/rem", "url={u}");
         }
+        // Without a git remote there is nothing to match across machines, so it never syncs.
+        let dir = env::temp_dir().join(format!("rem-nokey-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(ProjectContext::resolve(Some(&dir)).unwrap().project_key(), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

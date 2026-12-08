@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const MAX_EVENT_CHARS: usize = 32_768;
 const DEFAULT_READ_EVENTS: i64 = 21;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -58,6 +58,8 @@ pub struct SessionSummary {
     pub event_count: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -158,14 +160,16 @@ impl Store {
         self.conn
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS sessions (
-                    session_id TEXT PRIMARY KEY,
-                    thread_id  TEXT,
-                    agent      TEXT NOT NULL,
-                    branch     TEXT,
-                    git_sha    TEXT,
-                    started_at INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL,
-                    title      TEXT
+                    session_id   TEXT PRIMARY KEY,
+                    thread_id    TEXT,
+                    agent        TEXT NOT NULL,
+                    branch       TEXT,
+                    git_sha      TEXT,
+                    started_at   INTEGER NOT NULL,
+                    updated_at   INTEGER NOT NULL,
+                    title        TEXT,
+                    machine_id   TEXT,
+                    title_custom INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS events (
@@ -177,6 +181,7 @@ impl Store {
                     tool_name     TEXT,
                     content       TEXT NOT NULL,
                     files_touched TEXT,
+                    is_remote     INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(session_id, seq)
                 );
 
@@ -224,14 +229,43 @@ impl Store {
                 CREATE TABLE IF NOT EXISTS adopted_threads (
                     thread_id   TEXT PRIMARY KEY,
                     origin_root TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS remote_state (
+                    id               INTEGER PRIMARY KEY CHECK (id = 1),
+                    project_key      TEXT,
+                    last_exported_id INTEGER NOT NULL DEFAULT 0,
+                    export_seq       INTEGER NOT NULL DEFAULT 0,
+                    meta_hash        TEXT,
+                    local_ref_oid    TEXT,
+                    lock_pid         INTEGER NOT NULL DEFAULT 0,
+                    lock_until_ms    INTEGER NOT NULL DEFAULT 0,
+                    last_sync_ms     INTEGER NOT NULL DEFAULT 0,
+                    last_error       TEXT
+                );
+
+                INSERT OR IGNORE INTO remote_state (id) VALUES (1);
+
+                CREATE TABLE IF NOT EXISTS remote_peers (
+                    machine_id    TEXT PRIMARY KEY,
+                    label         TEXT,
+                    last_event_id INTEGER NOT NULL DEFAULT 0,
+                    meta_hash     TEXT,
+                    ref_oid       TEXT,
+                    synced_at     INTEGER NOT NULL DEFAULT 0
                 );",
             )
             .map_err(|e| format!("failed to initialize schema: {e}"))?;
 
-        // Safe migration for DBs created before thread_id existed.
-        let _ = self
-            .conn
-            .execute("ALTER TABLE sessions ADD COLUMN thread_id TEXT", []);
+        // Safe migrations for DBs created on earlier schema versions.
+        for sql in [
+            "ALTER TABLE sessions ADD COLUMN thread_id TEXT",
+            "ALTER TABLE sessions ADD COLUMN machine_id TEXT",
+            "ALTER TABLE sessions ADD COLUMN title_custom INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE events ADD COLUMN is_remote INTEGER NOT NULL DEFAULT 0",
+        ] {
+            let _ = self.conn.execute(sql, []);
+        }
         self.conn
             .execute(
                 "CREATE INDEX IF NOT EXISTS idx_sessions_thread ON sessions(thread_id)",
@@ -314,18 +348,21 @@ impl Store {
         overwrite_title: bool,
     ) -> Result<(), String> {
         let redacted_title = title.map(redact_secrets_cow);
+        let custom_flag: i64 = if overwrite_title && redacted_title.is_some() { 1 } else { 0 };
         let mut stmt = self
             .conn
             .prepare_cached(
-                "INSERT INTO sessions (session_id, thread_id, agent, branch, git_sha, started_at, updated_at, title)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)
+                "INSERT INTO sessions (session_id, thread_id, agent, branch, git_sha, started_at, updated_at, title, title_custom)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?9)
                  ON CONFLICT(session_id) DO UPDATE SET
                     thread_id = COALESCE(excluded.thread_id, sessions.thread_id),
                     branch = COALESCE(excluded.branch, sessions.branch),
                     git_sha = COALESCE(excluded.git_sha, sessions.git_sha),
+                    started_at = MIN(sessions.started_at, excluded.started_at),
                     updated_at = MAX(sessions.updated_at, excluded.updated_at),
                     title = CASE WHEN ?8 THEN COALESCE(excluded.title, sessions.title)
-                                 ELSE COALESCE(sessions.title, excluded.title) END",
+                                 ELSE COALESCE(sessions.title, excluded.title) END,
+                    title_custom = MAX(sessions.title_custom, excluded.title_custom)",
             )
             .map_err(|e| format!("upsert_session prepare failed: {e}"))?;
         stmt.execute(params![
@@ -336,10 +373,120 @@ impl Store {
             git_sha,
             ts,
             redacted_title.as_deref(),
-            overwrite_title
+            overwrite_title,
+            custom_flag
         ])
         .map_err(|e| format!("upsert_session failed: {e}"))?;
         Ok(())
+    }
+
+    /// Commutative, order-independent upsert for a session imported from a peer machine.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn merge_remote_session(
+        &self,
+        session_id: &str,
+        thread_id: Option<&str>,
+        agent: &str,
+        branch: Option<&str>,
+        git_sha: Option<&str>,
+        started_at: i64,
+        updated_at: i64,
+        title: Option<&str>,
+        title_custom: bool,
+        machine_id: Option<&str>,
+    ) -> Result<(), String> {
+        let redacted_title = title.map(redact_secrets_cow);
+        let custom_flag: i64 = if title_custom && redacted_title.is_some() { 1 } else { 0 };
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "INSERT INTO sessions (
+                     session_id, thread_id, agent, branch, git_sha,
+                     started_at, updated_at, title, machine_id, title_custom
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                    thread_id = COALESCE(sessions.thread_id, excluded.thread_id),
+                    branch = CASE WHEN excluded.updated_at >= sessions.updated_at
+                                  THEN COALESCE(excluded.branch, sessions.branch)
+                                  ELSE COALESCE(sessions.branch, excluded.branch) END,
+                    git_sha = CASE WHEN excluded.updated_at >= sessions.updated_at
+                                   THEN COALESCE(excluded.git_sha, sessions.git_sha)
+                                   ELSE COALESCE(sessions.git_sha, excluded.git_sha) END,
+                    started_at = MIN(sessions.started_at, excluded.started_at),
+                    updated_at = MAX(sessions.updated_at, excluded.updated_at),
+                    title = CASE
+                        WHEN excluded.title IS NULL THEN sessions.title
+                        WHEN sessions.title IS NULL THEN excluded.title
+                        WHEN excluded.title_custom > sessions.title_custom THEN excluded.title
+                        WHEN sessions.title_custom > excluded.title_custom THEN sessions.title
+                        WHEN excluded.updated_at >= sessions.updated_at THEN excluded.title
+                        ELSE sessions.title
+                    END,
+                    title_custom = MAX(sessions.title_custom, excluded.title_custom)",
+            )
+            .map_err(|e| format!("merge_remote_session prepare failed: {e}"))?;
+        stmt.execute(params![
+            session_id,
+            thread_id,
+            agent,
+            branch,
+            git_sha,
+            started_at,
+            updated_at,
+            redacted_title.as_deref(),
+            machine_id,
+            custom_flag
+        ])
+        .map_err(|e| format!("merge_remote_session failed: {e}"))?;
+        Ok(())
+    }
+
+    pub(crate) fn session_machine_and_thread(
+        &self,
+        session_id: &str,
+    ) -> Option<(Option<String>, Option<String>)> {
+        self.conn
+            .prepare_cached("SELECT machine_id, thread_id FROM sessions WHERE session_id = ?1")
+            .ok()?
+            .query_row([session_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .ok()
+    }
+
+    /// Idempotent insert for an event imported from a peer (`is_remote = 1`, or `0` when recovering self).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_imported_event(
+        &self,
+        session_id: &str,
+        seq: i64,
+        ts: i64,
+        role: &str,
+        tool_name: Option<&str>,
+        raw_content: &str,
+        files_touched: Option<&str>,
+        is_remote: bool,
+    ) -> Result<bool, String> {
+        let content = sanitize_content_cow(raw_content);
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO events (session_id, seq, ts, role, tool_name, content, files_touched, is_remote)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .map_err(|e| format!("append_imported_event prepare failed: {e}"))?;
+        let changed = stmt
+            .execute(params![
+                session_id,
+                seq,
+                ts,
+                role,
+                tool_name,
+                content.as_ref(),
+                files_touched,
+                if is_remote { 1i64 } else { 0i64 }
+            ])
+            .map_err(|e| format!("append_imported_event failed: {e}"))?;
+        Ok(changed > 0)
     }
 
     pub fn append_event(
@@ -409,10 +556,12 @@ impl Store {
             .prepare_cached(
                 "SELECT s.session_id, s.thread_id, s.agent, s.branch, s.git_sha, s.started_at, s.updated_at, s.title,
                         (SELECT COUNT(*) FROM events e WHERE e.session_id = s.session_id) AS event_count,
-                        a.origin_root
+                        a.origin_root,
+                        COALESCE(rp.label, s.machine_id)
                  FROM sessions s
                  LEFT JOIN sessions p ON p.session_id = substr(s.session_id, 1, instr(s.session_id || ':', ':') - 1)
                  LEFT JOIN adopted_threads a ON a.thread_id = p.thread_id
+                 LEFT JOIN remote_peers rp ON rp.machine_id = s.machine_id
                  WHERE (?1 IS NULL OR (s.branch = ?1 AND a.origin_root IS NULL))
                    AND (?2 IS NULL OR s.agent = ?2)
                    AND (?3 IS NULL OR s.thread_id = ?3)
@@ -435,6 +584,7 @@ impl Store {
                     title: r.get(7)?,
                     event_count: r.get(8)?,
                     origin: r.get(9)?,
+                    machine: r.get(10)?,
                 })
             })
             .map_err(|e| format!("list_sessions query failed: {e}"))?;

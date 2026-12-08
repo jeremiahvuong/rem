@@ -1,5 +1,6 @@
 use crate::db::Store;
 use crate::project::ProjectContext;
+use crate::remote;
 use crate::sync::sync_project_transcripts;
 use serde_json::json;
 use std::collections::HashMap;
@@ -7,6 +8,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 const EXPLORER_HTML: &str = include_str!("../templates/explorer.html");
 
@@ -44,6 +46,7 @@ pub fn cmd_explorer(args: &[String]) -> Result<(), String> {
 
     let mut store = Store::open(&ctx.db_path)?;
     let _ = sync_project_transcripts(&mut store, &mut ctx);
+    let _ = remote::sync_remote(&mut store, &ctx, true, true, Duration::from_secs(10));
 
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| format!("failed to bind 127.0.0.1:{port}: {e}"))?;
@@ -166,7 +169,20 @@ fn handle_connection(
             }
         }
         ("POST", "/api/sync") => match sync_project_transcripts(store, ctx) {
-            Ok(stats) => write_json(&mut stream, "200 OK", &json!(stats)),
+            Ok(stats) => {
+                let remote_stats = remote::configured_target()
+                    .and_then(|_| remote::sync_remote(store, ctx, true, true, Duration::from_secs(15)).ok());
+                write_json(
+                    &mut stream,
+                    "200 OK",
+                    &json!({
+                        "files_scanned": stats.files_scanned,
+                        "files_ingested": stats.files_ingested,
+                        "events_added": stats.events_added,
+                        "remote": remote_stats
+                    }),
+                )
+            }
             Err(e) => write_json(&mut stream, "500 Internal Server Error", &json!({ "error": e })),
         },
         ("POST", "/api/sql") => match store.query_read_only(&body, 200) {

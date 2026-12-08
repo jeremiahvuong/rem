@@ -111,6 +111,37 @@ impl ProjectContext {
             }
         }
     }
+
+    /// Stable cross-machine identifier for this project (valid as a git ref path segment).
+    /// Zero-subprocess when a git remote URL is configured; falls back to root commit SHA or folder slug.
+    pub fn project_key(&self) -> String {
+        if let Some(common_dir) = &self.common_dir {
+            if let Some(url) = read_remote_url(common_dir) {
+                let norm = normalize_git_url(&url);
+                if !norm.is_empty() {
+                    let tail = norm.rsplit('/').next().unwrap_or("repo");
+                    let slug = sanitize_slug(tail, "repo");
+                    return format!("{slug}-{:016x}", fnv1a_64(norm.as_bytes()));
+                }
+            }
+            if let Some(sha) = git_root_commit(&self.canonical_root) {
+                let name = self
+                    .canonical_root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("repo");
+                let slug = sanitize_slug(name, "repo");
+                let short = &sha[..sha.len().min(16)];
+                return format!("{slug}-{short}");
+            }
+        }
+        let name = self
+            .canonical_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("project");
+        format!("dir-{}", sanitize_slug(name, "project"))
+    }
 }
 
 /// Fast zero-subprocess git discovery by walking upward for `.git` (dir, file, or symlink).
@@ -414,7 +445,106 @@ fn fallback_db_path(dir: &Path) -> Result<PathBuf, String> {
     Ok(base.join(format!("{slug}-{hash:016x}.db")))
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
+fn read_remote_url(common_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(common_dir.join("config")).ok()?;
+    let mut cur_remote: Option<String> = None;
+    let mut first_url: Option<String> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let section = trimmed[1..trimmed.len() - 1].trim();
+            cur_remote = section
+                .strip_prefix("remote ")
+                .or_else(|| section.strip_prefix("REMOTE "))
+                .map(|r| r.trim().trim_matches('"').to_string());
+            continue;
+        }
+        if let Some(remote_name) = &cur_remote {
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("url") {
+                    let val = v.trim().trim_matches('"').to_string();
+                    if !val.is_empty() {
+                        if remote_name == "origin" {
+                            return Some(val);
+                        }
+                        if first_url.is_none() {
+                            first_url = Some(val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    first_url
+}
+
+fn normalize_git_url(raw: &str) -> String {
+    let mut s = raw.trim();
+    for scheme in ["ssh://", "https://", "http://", "git://", "file://"] {
+        if let Some(rest) = s.strip_prefix(scheme) {
+            s = rest;
+            break;
+        }
+    }
+    // Strip userinfo (`git@`, `user:pass@`) before the first path separator.
+    let first_sep = s.find('/').unwrap_or(s.len());
+    if let Some(at) = s[..first_sep].rfind('@') {
+        s = &s[at + 1..];
+    }
+    // Convert SCP syntax `host:org/repo` (no slash before colon) or strip `:port` before `/`.
+    let owned = if let Some(colon) = s.find(':') {
+        let slash = s.find('/').unwrap_or(s.len());
+        if colon < slash {
+            let after = &s[colon + 1..slash];
+            if !after.is_empty() && after.bytes().all(|b| b.is_ascii_digit()) {
+                format!("{}{}", &s[..colon], &s[slash..])
+            } else {
+                format!("{}/{}", &s[..colon], &s[colon + 1..])
+            }
+        } else {
+            s.to_string()
+        }
+    } else {
+        s.to_string()
+    };
+    let mut norm = owned.trim_end_matches('/').to_ascii_lowercase();
+    if let Some(stripped) = norm.strip_suffix(".git") {
+        norm = stripped.trim_end_matches('/').to_string();
+    }
+    norm
+}
+
+fn git_root_commit(dir: &Path) -> Option<String> {
+    let out = git_cmd(dir, &["rev-list", "--max-parents=0", "HEAD"])?;
+    out.lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim().to_ascii_lowercase())
+}
+
+fn sanitize_slug(raw: &str, fallback: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = s.trim_matches('-');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in bytes {
         h ^= b as u64;
@@ -590,5 +720,19 @@ mod tests {
             ctx.worktree_roots
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn normalizes_git_urls_identically_across_protocols() {
+        let urls = [
+            "git@github.com:JeremiahVuong/rem.git",
+            "https://github.com/jeremiahvuong/rem.git",
+            "https://github.com/jeremiahvuong/rem/",
+            "ssh://git@github.com:22/jeremiahvuong/rem.git",
+            "https://token@github.com/jeremiahvuong/rem",
+        ];
+        for u in urls {
+            assert_eq!(normalize_git_url(u), "github.com/jeremiahvuong/rem", "url={u}");
+        }
     }
 }

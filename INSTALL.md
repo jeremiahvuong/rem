@@ -30,7 +30,15 @@ Register `rem` once, globally, as a stdio server: command `<rem>`, args `["mcp"]
 
 This creates `<git-common-dir>/rem.db` and syncs existing transcripts; it adds no files to the working tree. Run it once per repo; its worktrees share the database.
 
-## 4. Finish
+## 4. Optional: Cross-machine sync
+
+If the user works on the same repos across multiple machines (e.g. local + remote T3 environments/VPS), configure one global private Git repo or synced directory once per machine:
+
+```bash
+<rem> remote git@github.com:<user>/rem-memory.git   # or a synced folder path
+```
+
+## 5. Finish
 
 Tell the user to restart their agents so new sessions load the `rem` MCP tools.
 

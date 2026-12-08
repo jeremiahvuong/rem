@@ -13,6 +13,7 @@ Specifically made in mind for [T3 Code](https://t3.codes/), however works with v
 - **Opt-in per project across git worktrees:** only `rem init` creates `<git-common-dir>/rem.db` (shared by all worktrees, invisible to `git status`; falls back to `~/.local/share/rem/<slug>-<hash>.db` for non-git dirs).
 - **Lazy incremental sync:** on read, ingests new turns from **Claude Code** (including subagents), **Codex**, and **Antigravity** (T3 provider + CLI), skipping unchanged files via `mtime + cursor`.
 - **Cross-project threads:** a T3 thread this project starts in another folder (e.g. a blog post launched from a research repo) is adopted and kept in sync here; threads in that folder that this project didn't start are never ingested.
+- **Cross-machine sync (optional):** configure one global private Git repo or synced folder once per machine (`rem remote <git-url|dir>`); `rem` pushes/pulls redacted, immutable per-machine chunks in the background with 0 ms added to MCP queries and never touches your project's `origin` remote.
 - **Clean & redact:** strips T3 harness wrappers and duplicate handoff replays (extracting `thread_id`, with read-only fallback to T3 Code's state db), redacts common secrets, and caps oversized blobs.
 
 ## MCP
@@ -55,5 +56,13 @@ rem explorer   # optional local web UI for sessions, commands, search & read-onl
 ```
 
 `rem init` creates `<git-common-dir>/rem.db` and syncs existing transcripts without adding any files to your working tree.
+
+To sync project memory across multiple machines (e.g. Mac + remote T3 environments / VPS), create one private Git repo (or pick a synced folder like Syncthing/iCloud) and configure it once per machine:
+
+```bash
+rem remote git@github.com:<you>/rem-memory.git   # or: rem remote ~/Sync/rem
+```
+
+Every `rem init`'d project then syncs automatically in the background across machines sharing the same repo.
 
 To update, re-run the `cargo install` command (cargo rebuilds when `main` has new commits), then restart your agents so running `rem mcp` servers pick up the new binary.

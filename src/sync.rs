@@ -754,7 +754,10 @@ fn ingest_codex_file(
                     let role = p.get("role").and_then(Value::as_str).unwrap_or("");
                     if role == "user" || role == "assistant" {
                         let (raw, markers) = split_codex_content(p.get("content"));
-                        let text = if role == "user" {
+                        // T3 replays a handoff's earlier turns to Codex as `[Historical ...]` items.
+                        let text = if raw.starts_with("[Historical ") {
+                            String::new()
+                        } else if role == "user" {
                             let (t, tid) = clean_user_prompt(&raw);
                             thread_id = tid;
                             t
@@ -1072,15 +1075,18 @@ pub(crate) fn clean_user_prompt(text: &str) -> (String, Option<String>) {
         };
 
     let mut thread_id = None;
-    if inner.starts_with("Context handoff (") {
+    let handoff = inner.starts_with("Context handoff (");
+    if handoff {
         thread_id = inner
             .split_once("Thread: ")
             .and_then(|(_, rest)| rest.split(|c: char| c == '.' || c.is_whitespace()).next())
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        if let Some((_, msg)) = inner.rsplit_once("\nUser message:\n") {
-            inner = msg.trim();
-        }
+    }
+    // Handoffs and side chats put the typed prompt after `User message:`; a bare handoff header
+    // (Codex gets the replay as separate items) has none and is dropped.
+    if handoff || inner.starts_with("You are in a side chat") {
+        inner = inner.rsplit_once("\nUser message:\n").map_or("", |(_, msg)| msg.trim());
     }
 
     if inner.starts_with("# AGENTS.md instructions") || inner.starts_with("<environment_context>") {
@@ -1345,6 +1351,14 @@ mod tests {
             tid2.as_deref(),
             Some("46471924-ea15-444b-9ffe-9a8be44dc53b")
         );
+
+        // Same-provider side chat: no handoff, only the side-chat preamble.
+        let side = "You are in a side chat beside the main thread.\nMain thread activity: ...\n\nUser message:\ncan we train on a mac";
+        assert_eq!(clean_user_prompt(side), ("can we train on a mac".to_string(), None));
+
+        // Codex gets the handoff header alone (replay follows as separate items): keep only the id.
+        let header = "Context handoff (full_thread_summary):\nProvider context handoff. Thread: t-1. Covered app runs: 1-2.";
+        assert_eq!(clean_user_prompt(header), (String::new(), Some("t-1".to_string())));
     }
 
     #[test]

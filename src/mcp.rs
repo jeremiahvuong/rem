@@ -112,7 +112,9 @@ pub fn run_mcp_server() -> Result<(), String> {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let caller = (name == "memory_search").then(caller_session).flatten();
+                let caller = (name == "memory_search")
+                    .then(|| caller_session(&params))
+                    .flatten();
                 match dispatch_tool(&mut cache, name, &args, caller.as_deref()) {
                     Ok(payload) => json!({
                         "jsonrpc": "2.0",
@@ -310,14 +312,22 @@ fn get_or_open<'a>(
     Ok(entry)
 }
 
-/// The calling agent's own session, which search hides because it is already in the caller's context.
-/// Under Claude Code on Unix, reads the live session id from `~/.claude/sessions/<parent pid>.json`
-/// first, falling back to `CLAUDE_CODE_SESSION_ID`.
-fn caller_session() -> Option<String> {
-    let claude_env = env::var("CLAUDE_CODE_SESSION_ID")
-        .ok()
-        .filter(|s| !s.is_empty())?;
-    claude_live_session().or(Some(claude_env))
+/// Resolve per call: a long-lived server can span a /clear or provider handoff.
+fn caller_session(params: &Value) -> Option<String> {
+    // Codex's native thread ID is the session ID in its rollout.
+    if let Some(id) = params["_meta"]["threadId"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(id.to_owned());
+    }
+    let env_id = |key| env::var(key).ok().filter(|s| !s.trim().is_empty());
+    if let Some(id) = env_id("CLAUDE_CODE_SESSION_ID") {
+        return claude_live_session().or(Some(id));
+    }
+    let thread = env_id("T3CODE_THREAD_ID")?;
+    let home = PathBuf::from(env::var_os("HOME")?);
+    crate::t3::active_session(&crate::t3::state_db_path(&home), &thread)
 }
 
 #[cfg(unix)]
@@ -557,6 +567,14 @@ fn dispatch_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_metadata_identifies_each_caller_on_a_shared_server() {
+        for id in ["first", "second"] {
+            let params = json!({"_meta": {"threadId": id}, "arguments": {"thread_id": "other"}});
+            assert_eq!(caller_session(&params).as_deref(), Some(id));
+        }
+    }
 
     #[test]
     fn search_branch_hint_read_roles_and_sql_error_schema() {

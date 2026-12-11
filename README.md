@@ -27,6 +27,8 @@ Specifically made in mind for [T3 Code](https://t3.codes/), however works with v
 - `memory_query` — read-only SQLite `SELECT`/`WITH` escape hatch (2s timeout)
 - `memory_append` — append an explicit `handoff`, `decision`, or `note`
 
+`memory_search` skips the caller's session when it can identify it from request metadata, Claude Code, or T3's active provider. The response names it in `excluded_session`. Earlier sessions in the same thread remain searchable. Default search also skips rem's own tool calls and results. Set `role` to `tool_call` or `tool_result` to inspect them, or use `memory_read` to read any session directly.
+
 ## Explorer
 
 ```bash

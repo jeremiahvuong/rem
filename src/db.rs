@@ -516,8 +516,16 @@ impl Store {
                    -- Results are matched on rem's first (sorted) JSON key near the start, ignoring the quoting,
                    -- escaping and indentation that Codex and Antigravity wrap them in.
                    AND (?3 IS NOT NULL OR NOT (
-                       (e.role = 'tool_call'
-                           AND (COALESCE(e.tool_name, '') || ' ' || substr(e.content, 1, 200)) GLOB '*mcp_*rem_*memory_*')
+                       (e.role = 'tool_call' AND CASE WHEN e.tool_name = 'call_mcp_tool' THEN (
+                           -- Antigravity puts the server and tool after potentially long arguments.
+                           -- A capped event may end mid-JSON. Keep it searchable if we can't tell.
+                           SELECT CASE WHEN json_valid(args) THEN
+                               json_extract(args, '$.ServerName') IS 'rem'
+                               AND COALESCE(json_extract(args, '$.ToolName'), '') GLOB 'memory_*'
+                           ELSE 0 END
+                           FROM (SELECT substr(e.content, length('call_mcp_tool:') + 1) AS args)
+                       ) ELSE (COALESCE(e.tool_name, '') || ' ' || substr(e.content, 1, 200))
+                           GLOB '*mcp_*rem_*memory_*' END)
                        OR (e.role = 'tool_result' AND (
                            SELECT n GLOB '*{canonical_root:*' OR n GLOB '*{db_path:*'
                                OR n GLOB '*{end_seq:*' OR n GLOB '*{row_count:*'
@@ -1367,6 +1375,50 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn antigravity_wrappers_hide_only_rem_calls_before_limiting() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store
+            .upsert_session("s", None, "antigravity", None, None, 1, None, false)
+            .unwrap();
+        let wrapper = |server, tool| {
+            let args = serde_json::json!({
+                "Arguments": {"query": "needle", "padding": "x".repeat(300)},
+                "ServerName": server, "ToolName": tool,
+            });
+            format!("call_mcp_tool: {args}")
+        };
+        let calls = [
+            wrapper("other", "memory_search"),
+            wrapper("rem", "other_tool"),
+            "call_mcp_tool: {\"Arguments\":\"needle".into(),
+            "call_mcp_tool: {\"Arguments\":\"needle\",\"ServerName\":\"rem\"}".into(),
+            wrapper("rem", "memory_search"),
+        ];
+        for (seq, content) in calls.iter().enumerate() {
+            store
+                .append_event(
+                    "s",
+                    Some(seq as i64),
+                    seq as i64,
+                    "tool_call",
+                    Some("call_mcp_tool"),
+                    content,
+                    None,
+                )
+                .unwrap();
+        }
+        let search = |role, limit| {
+            store
+                .search("needle", None, role, None, None, None, limit)
+                .unwrap()
+        };
+        let hits = search(None, 4);
+        assert_eq!(hits.len(), 4);
+        assert!(hits.iter().all(|h| h.seq != 4));
+        assert_eq!(search(Some("tool_call"), 10).len(), 5);
     }
 
     #[test]

@@ -92,6 +92,23 @@ pub(crate) fn state_db_path(home: &Path) -> PathBuf {
     base.join("userdata").join("statev2.sqlite")
 }
 
+/// A T3 thread can have several past sessions. Only its active provider identifies the caller.
+pub(crate) fn active_session(path: &Path, thread: &str) -> Option<String> {
+    open_foreign(path)?
+        .query_row(
+            "SELECT json_extract(p.payload_json, '$.nativeThreadRef.nativeId')
+             FROM orchestration_v2_projection_threads t
+             JOIN orchestration_v2_projection_provider_threads p
+               ON p.provider_thread_id = t.active_provider_thread_id AND p.thread_id = t.thread_id
+             WHERE t.thread_id = ?1 AND p.status = 'active'
+               AND json_extract(p.payload_json, '$.nativeThreadRef.strength') = 'strong'",
+            [thread],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .filter(|id| !id.trim().is_empty())
+}
+
 /// Set each session's `thread_id` from T3's own session map. It beats the `Context handoff` block,
 /// which forks and side chats replay from their parent.
 fn try_fill(store: &mut Store, t3: &Connection) -> Option<usize> {
@@ -223,6 +240,43 @@ fn write_pairs(store: &mut Store, sql: &str, pairs: &[(String, String)]) -> Opti
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn active_session_follows_handoffs_and_ignores_uncertain_ids() {
+        let path = env::temp_dir().join(format!("rem-t3-active-{}.db", now_ms()));
+        assert_eq!(active_session(&path, "t"), None);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(r#"
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, active_provider_thread_id TEXT);
+            CREATE TABLE orchestration_v2_projection_provider_threads (
+                provider_thread_id TEXT, thread_id TEXT, status TEXT, payload_json TEXT);
+            INSERT INTO orchestration_v2_projection_threads VALUES ('t', 'a'), ('other', 'b');
+            INSERT INTO orchestration_v2_projection_provider_threads VALUES
+                ('a', 't', 'active', '{"nativeThreadRef":{"nativeId":"first","strength":"strong"}}'),
+                ('b', 't', 'active', '{"nativeThreadRef":{"nativeId":"second","strength":"strong"}}');
+        "#).unwrap();
+        assert_eq!(active_session(&path, "t").as_deref(), Some("first"));
+        assert_eq!(active_session(&path, "other"), None);
+        db.execute_batch("UPDATE orchestration_v2_projection_threads SET active_provider_thread_id='b' WHERE thread_id='t'").unwrap();
+        assert_eq!(active_session(&path, "t").as_deref(), Some("second"));
+        db.execute_batch("UPDATE orchestration_v2_projection_provider_threads SET status='idle'")
+            .unwrap();
+        assert_eq!(active_session(&path, "t"), None);
+        for payload in [
+            "bad json",
+            "{}",
+            r#"{"nativeThreadRef":{"nativeId":"pending","strength":"weak"}}"#,
+        ] {
+            db.execute(
+                "UPDATE orchestration_v2_projection_provider_threads SET status='active', payload_json=?1",
+                [payload],
+            ).unwrap();
+            assert_eq!(active_session(&path, "t"), None);
+        }
+        drop(db);
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn persistent_store_notices_wal_and_external_rem_commits() {

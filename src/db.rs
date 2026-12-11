@@ -43,7 +43,7 @@ pub struct Store {
     conn: Connection,
     db_path: PathBuf,
     ro_conn: Option<Connection>,
-    pub(crate) last_t3_sync: Option<(u64, SystemTime, Option<SystemTime>)>,
+    pub(crate) last_t3_sync: Option<crate::t3::SyncStamp>,
 }
 
 #[derive(Debug, Serialize)]

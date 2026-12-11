@@ -27,6 +27,7 @@ pub fn sync_project_transcripts(
         return Ok(SyncStats::default());
     };
     let home = PathBuf::from(home);
+    let state_db = crate::t3::state_db_path(&home);
     ctx.refresh_worktrees();
     let known_roots = store.record_and_load_roots(&ctx.worktree_roots);
     let mut cursors = store.load_all_cursors();
@@ -34,7 +35,7 @@ pub fn sync_project_transcripts(
     let mut stats = SyncStats::default();
 
     for _ in 0..4 {
-        let adopted = crate::t3::adopted_sessions(store, &home);
+        let adopted = crate::t3::adopted_sessions(store, &state_db);
         sync_claude_code(store, &known_roots, &adopted, &home, &mut cursors, &mut stats)?;
         sync_codex(
             store,
@@ -56,7 +57,7 @@ pub fn sync_project_transcripts(
         )?;
 
         // A side chat in another project can start without appending to the parent transcript.
-        if !crate::t3::fill_and_adopt(store, &home, &known_roots) {
+        if !crate::t3::fill_and_adopt(store, &state_db, &known_roots) {
             break;
         }
     }
@@ -626,8 +627,11 @@ fn ingest_codex_file(
         .and_then(|s| s.to_str())
         .and_then(|s| s.get(s.len().saturating_sub(36)..))
         .filter(|id| adopted.contains(*id));
-    // A previously skipped rollout has seq == 0 at its old end; reset it once adopted.
+    // Older skipped rollouts have seq 0 at EOF. Mark an adopted, parsed but empty rollout
+    // separately so we don't replay its handoff on every sync. Its first event is still seq 0.
+    const EMPTY_ADOPTED: i64 = -1;
     let (start_offset, prev_mtime, prev_seq) = match cursors.get(&key) {
+        Some(&(off, mtime, EMPTY_ADOPTED)) => (off, mtime, 0),
         Some(&c) if adopted_id.is_none() || c.2 > 0 => c,
         _ => (0, 0, 0),
     };
@@ -881,8 +885,9 @@ fn ingest_codex_file(
             )?;
         }
 
-        save_cursor(store, &key, offset, mtime_ms, next_seq)?;
-        cursors.insert(key, (offset, mtime_ms, next_seq));
+        let seq = if adopted_id.is_some() && next_seq == 0 { EMPTY_ADOPTED } else { next_seq };
+        save_cursor(store, &key, offset, mtime_ms, seq)?;
+        cursors.insert(key, (offset, mtime_ms, seq));
         Ok(added_here)
     })();
 
@@ -910,7 +915,7 @@ fn is_codex_replay(text: &str, role: &str) -> bool {
     let Some(rest) = text.strip_prefix("[Historical ").and_then(|s| s.strip_prefix(role)) else {
         return false;
     };
-    rest.split_once('\n').is_some_and(|(header, _)| {
+    rest.lines().next().is_some_and(|header| {
         header.starts_with("; ")
             && header.ends_with(']')
             && header.contains("; thread=")
@@ -1084,22 +1089,31 @@ pub(crate) fn clean_user_prompt(text: &str) -> (String, Option<String>) {
             trimmed
         };
 
+    // Only the coverage line names the source. Replayed prose can quote other thread IDs.
     let mut thread_id = None;
-    let handoff = inner.starts_with("Context handoff (")
-        && (inner.contains("):\nProvider context handoff. Thread: ")
-            || inner.contains("):\nFrom thread ")
-            || inner.contains(" handoff records; detailed coverage references omitted."));
-    if handoff {
-        thread_id = inner
-            .split_once("Thread: ")
-            .and_then(|(_, rest)| rest.split(|c: char| c == '.' || c.is_whitespace()).next())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+    let mut handoff = false;
+    if inner.starts_with("Context handoff (") {
+        let mut lines = inner.lines();
+        let header = lines.next().unwrap_or_default();
+        let coverage = lines.next().unwrap_or_default();
+        if header.ends_with("):") {
+            thread_id = coverage
+                .strip_prefix("Provider context handoff. Thread: ")
+                .or_else(|| coverage.strip_prefix("From thread "))
+                .and_then(|s| s.split(['.', ',', ' ', '\t']).next())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        handoff = thread_id.is_some() || header.contains(" handoff records; detailed coverage references omitted.");
     }
     // Handoffs and side chats put the typed prompt after `User message:`; a bare handoff header
     // (Codex gets the replay as separate items) has none and is dropped.
     if handoff || inner.starts_with("You are in a side chat beside the main thread.") {
-        if let Some((_, msg)) = inner.rsplit_once("\nUser message:\n") {
+        if inner.ends_with("\nUser message:") {
+            inner = "";
+        } else if let Some((_, msg)) = inner.rsplit_once("\nUser message:\n")
+            .or_else(|| inner.rsplit_once("\nUser message:\r\n"))
+        {
             inner = msg.trim();
         } else if handoff {
             inner = "";
@@ -1301,6 +1315,37 @@ mod tests {
     }
 
     #[test]
+    fn adopted_header_only_cursor_does_not_replay_the_parent() {
+        let base = env::temp_dir().join(format!("rem-sync-header-{}", now_ms()));
+        fs::create_dir_all(&base).unwrap();
+        let id = "01a1ae2c-eb40-7780-a3ad-3e5d1cba3b4c";
+        let log = base.join(format!("rollout-{id}.jsonl"));
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":"/elsewhere"}});
+        let header = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":"Context handoff (full_thread_summary):\nProvider context handoff. Thread: parent."}});
+        fs::write(&log, format!("{meta}\n{header}\n")).unwrap();
+        let mut store = Store::open(&base.join("rem.db")).unwrap();
+        let ingest = |store: &mut Store| {
+            let mut cursors = store.load_all_cursors();
+            ingest_codex_file(store, &[], &HashSet::from([id.to_string()]), &log,
+                &mut cursors, &mut HashMap::new(), &mut Vec::new(), &mut SyncStats::default()).unwrap();
+        };
+        ingest(&mut store);
+        store.upsert_session(id, Some("side"), "codex", None, None, 1, None, false).unwrap();
+        let writes = store.conn().total_changes();
+        ingest(&mut store);
+        assert_eq!(store.conn().total_changes(), writes);
+        let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        writeln!(file, "{}", serde_json::json!({"type":"response_item","payload":{
+            "type":"message","role":"user","content":"First turn"}})).unwrap();
+        ingest(&mut store);
+        let page = store.read_thread("side", 0, Some(5), 4096, &[]).unwrap();
+        assert_eq!(page.events[0].seq, 0);
+        assert_eq!(page.events[0].content, "First turn");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn claude_subagent_namespaces_session_id() {
         let base = env::temp_dir().join(format!("rem-sync-subagent-{}", now_ms()));
         fs::create_dir_all(&base).unwrap();
@@ -1351,6 +1396,23 @@ mod tests {
             format!("{}...", "a".repeat(100))
         );
         assert_eq!(first_line_title(""), "");
+    }
+
+    #[test]
+    fn replay_headers_and_empty_prompts() {
+        let header = "[Historical user; user_message; thread=p; run=r; item=1; provider-thread=a; status=completed]";
+        assert!(is_codex_replay(header, "user"));
+        assert!(is_codex_replay(&format!("{header}\r\nold question"), "user"));
+        assert!(!is_codex_replay(header, "assistant"));
+        assert!(!is_codex_replay("[Historical user; notes]\nreal question", "user"));
+
+        let from = "Context handoff (manual_context):\r\nFrom thread t-2, runs 1-2.\r\nThread: quoted.";
+        assert_eq!(clean_user_prompt(from), (String::new(), Some("t-2".into())));
+        let side = "You are in a side chat beside the main thread.\n\nUser message:\n";
+        let blocks = serde_json::json!([{"type":"text","text":side}, {"type":"image"}]);
+        let (events, _) = extract_claude_content("user", Some(&blocks));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].2, "[image]");
     }
 
     #[test]

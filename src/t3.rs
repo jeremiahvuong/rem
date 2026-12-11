@@ -13,21 +13,23 @@ use crate::db::{open_foreign, Store};
 use crate::sync::path_matches_project_cached;
 use rusqlite::{params, Connection};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::env;
 use std::path::{Path, PathBuf};
+use std::{env, fs};
 
-/// Each thread's origin (its first user message's sender, else its fork/side-chat parent) and the
-/// folder the thread runs in.
+/// Use T3's (thread_id, created_at) index to read only the first valid user message per thread.
+/// A user-initiated fork has no sender, so fall back to its parent.
 const FIRST_SENDERS: &str = "
-    SELECT m.thread_id, COALESCE(json_extract(m.payload_json, '$.senderThreadId'),
+    SELECT t.thread_id, COALESCE(json_extract(m.payload_json, '$.senderThreadId'),
                                  json_extract(t.payload_json, '$.lineage.parentThreadId')),
-           COALESCE(NULLIF(json_extract(t.payload_json, '$.worktreePath'), ''), p.workspace_root),
-           MIN(m.created_at)
-    FROM orchestration_v2_projection_messages m
-    JOIN orchestration_v2_projection_threads t ON t.thread_id = m.thread_id
+           COALESCE(NULLIF(json_extract(t.payload_json, '$.worktreePath'), ''), p.workspace_root)
+    FROM orchestration_v2_projection_threads t
+    JOIN orchestration_v2_projection_messages m ON m.rowid = (
+        SELECT rowid FROM orchestration_v2_projection_messages
+        WHERE thread_id = t.thread_id AND role = 'user' AND json_valid(payload_json)
+        ORDER BY created_at LIMIT 1
+    )
     LEFT JOIN projection_projects p ON p.project_id = t.project_id
-    WHERE m.role = 'user' AND json_valid(m.payload_json) AND json_valid(t.payload_json)
-    GROUP BY m.thread_id";
+    WHERE json_valid(t.payload_json)";
 
 /// Sessions of adopted threads: their rem `session_id`s and the folders they ran in.
 #[derive(Default)]
@@ -36,15 +38,26 @@ pub(crate) struct Adopted {
     pub roots: BTreeSet<PathBuf>,
 }
 
-/// Fill missing `sessions.thread_id` values and adopt threads outside `known_roots` whose first
-/// user message came from this project (or an already adopted thread). Returns whether anything
-/// new was adopted.
+/// Reconcile session IDs and return whether we adopted new threads outside `known_roots`.
 pub(crate) fn fill_and_adopt(store: &mut Store, home: &Path, known_roots: &[PathBuf]) -> bool {
-    let Some(t3) = open_foreign(&state_db_path(home)) else {
+    let path = state_db_path(home);
+    // Repeated MCP reads can skip the scan only when both local ingestion and T3 are idle.
+    // Capture timestamps before reading so a concurrent T3 commit prompts another scan.
+    let stamp = fs::metadata(&path).and_then(|m| m.modified()).ok().map(|db| {
+        let wal = fs::metadata(path.with_extension("sqlite-wal")).and_then(|m| m.modified()).ok();
+        (store.conn().total_changes(), db, wal)
+    });
+    if stamp.is_some() && stamp == store.last_t3_sync {
         return false;
-    };
-    let _ = try_fill(store, &t3);
-    try_adopt(store, &t3, known_roots).unwrap_or(0) > 0
+    }
+    store.last_t3_sync = None;
+    let Some(t3) = open_foreign(&path) else { return false };
+    let filled = try_fill(store, &t3);
+    let adopted = try_adopt(store, &t3, known_roots);
+    if filled.is_some() && adopted == Some(0) {
+        store.last_t3_sync = stamp;
+    }
+    adopted.unwrap_or(0) > 0
 }
 
 /// Resolve adopted threads to every provider session T3 has run for them.

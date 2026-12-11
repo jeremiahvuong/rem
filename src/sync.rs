@@ -35,7 +35,6 @@ pub fn sync_project_transcripts(
 
     for _ in 0..4 {
         let adopted = crate::t3::adopted_sessions(store, &home);
-        let before = stats.events_added;
         sync_claude_code(store, &known_roots, &adopted, &home, &mut cursors, &mut stats)?;
         sync_codex(
             store,
@@ -56,11 +55,7 @@ pub fn sync_project_transcripts(
             &mut stats,
         )?;
 
-        // Only new events can mean new sessions or launches; skip T3 lookups on idle syncs.
-        if stats.events_added == before {
-            break;
-        }
-        // Fill thread ids and ingest any newly adopted threads in this same sync.
+        // A side chat in another project can start without appending to the parent transcript.
         if !crate::t3::fill_and_adopt(store, &home, &known_roots) {
             break;
         }
@@ -754,10 +749,10 @@ fn ingest_codex_file(
                     let role = p.get("role").and_then(Value::as_str).unwrap_or("");
                     if role == "user" || role == "assistant" {
                         let (raw, markers) = split_codex_content(p.get("content"));
-                        // T3 replays a handoff's earlier turns to Codex as `[Historical ...]` items.
-                        let text = if raw.starts_with("[Historical ") {
-                            String::new()
-                        } else if role == "user" {
+                        if is_codex_replay(&raw, role) {
+                            continue;
+                        }
+                        let text = if role == "user" {
                             let (t, tid) = clean_user_prompt(&raw);
                             thread_id = tid;
                             t
@@ -819,13 +814,13 @@ fn ingest_codex_file(
                 _ => None,
             };
 
-            if let Some((ev_role, tool_name, text, files)) = parsed {
-                let auto_title = if ev_role == "user" && session_title.is_none() {
-                    let t = first_line_title(&text);
-                    if t.is_empty() { None } else { Some(t) }
-                } else {
-                    None
-                };
+            // A bare handoff carries session metadata even if the next turn arrives in a later sync.
+            if parsed.is_some() || thread_id.is_some() {
+                let auto_title = parsed
+                    .as_ref()
+                    .filter(|(role, ..)| role == "user" && session_title.is_none())
+                    .map(|(_, _, text, _)| first_line_title(text))
+                    .filter(|t| !t.is_empty());
                 if !session_ensured {
                     store.upsert_session(
                         &sid,
@@ -857,6 +852,8 @@ fn ingest_codex_file(
                         session_dirty = true;
                     }
                 }
+            }
+            if let Some((ev_role, tool_name, text, files)) = parsed {
                 store.append_event(
                     &sid,
                     Some(next_seq),
@@ -906,6 +903,19 @@ fn ingest_codex_file(
             Err(e)
         }
     }
+}
+
+/// T3 prefixes replayed turns with a metadata line. Ordinary bracketed prose is user content.
+fn is_codex_replay(text: &str, role: &str) -> bool {
+    let Some(rest) = text.strip_prefix("[Historical ").and_then(|s| s.strip_prefix(role)) else {
+        return false;
+    };
+    rest.split_once('\n').is_some_and(|(header, _)| {
+        header.starts_with("; ")
+            && header.ends_with(']')
+            && header.contains("; thread=")
+            && header.contains("; item=")
+    })
 }
 
 fn extract_codex_text(val: Option<&Value>) -> String {
@@ -1075,7 +1085,10 @@ pub(crate) fn clean_user_prompt(text: &str) -> (String, Option<String>) {
         };
 
     let mut thread_id = None;
-    let handoff = inner.starts_with("Context handoff (");
+    let handoff = inner.starts_with("Context handoff (")
+        && (inner.contains("):\nProvider context handoff. Thread: ")
+            || inner.contains("):\nFrom thread ")
+            || inner.contains(" handoff records; detailed coverage references omitted."));
     if handoff {
         thread_id = inner
             .split_once("Thread: ")
@@ -1085,8 +1098,12 @@ pub(crate) fn clean_user_prompt(text: &str) -> (String, Option<String>) {
     }
     // Handoffs and side chats put the typed prompt after `User message:`; a bare handoff header
     // (Codex gets the replay as separate items) has none and is dropped.
-    if handoff || inner.starts_with("You are in a side chat") {
-        inner = inner.rsplit_once("\nUser message:\n").map_or("", |(_, msg)| msg.trim());
+    if handoff || inner.starts_with("You are in a side chat beside the main thread.") {
+        if let Some((_, msg)) = inner.rsplit_once("\nUser message:\n") {
+            inner = msg.trim();
+        } else if handoff {
+            inner = "";
+        }
     }
 
     if inner.starts_with("# AGENTS.md instructions") || inner.starts_with("<environment_context>") {
@@ -1359,6 +1376,10 @@ mod tests {
         // Codex gets the handoff header alone (replay follows as separate items): keep only the id.
         let header = "Context handoff (full_thread_summary):\nProvider context handoff. Thread: t-1. Covered app runs: 1-2.";
         assert_eq!(clean_user_prompt(header), (String::new(), Some("t-1".to_string())));
+
+        for ordinary in ["You are in a side chat. Summarize the logs.", "Context handoff (draft)"] {
+            assert_eq!(clean_user_prompt(ordinary), (ordinary.to_string(), None));
+        }
     }
 
     #[test]

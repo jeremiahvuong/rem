@@ -43,6 +43,7 @@ pub struct Store {
     conn: Connection,
     db_path: PathBuf,
     ro_conn: Option<Connection>,
+    pub(crate) last_t3_sync: Option<crate::t3::SyncStamp>,
 }
 
 #[derive(Debug, Serialize)]
@@ -133,6 +134,7 @@ impl Store {
             conn,
             db_path: db_path.to_path_buf(),
             ro_conn: None,
+            last_t3_sync: None,
         };
         store.init_schema()?;
         Ok(store)

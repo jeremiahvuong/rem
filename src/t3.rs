@@ -1,29 +1,38 @@
 //! Read-only lookups in T3 Code's local state db (`<T3CODE_HOME or ~/.t3>/userdata/statev2.sqlite`).
 //!
 //! - Maps provider session ids (`nativeThreadRef.nativeId`, which equal rem `session_id`s) to T3
-//!   `thread_id` for sessions without a `Context handoff` block (first session, `freshContext`).
-//! - Adopts threads in other folders that this project launched or first messaged
-//!   (`senderThreadId` on their first user message), so their sessions are ingested here too.
+//!   `thread_id`. This covers sessions with no `Context handoff` block (first session,
+//!   `freshContext`) and overrides forks and side chats, whose replayed handoff names their parent.
+//! - Adopts threads in other folders that this project launched, first messaged
+//!   (`senderThreadId` on their first user message), or forked (side chats included), so their
+//!   sessions are ingested here too.
 //!
 //! Private schema: every failure is silent and leaves rem unchanged.
 
-use crate::db::{open_foreign, Store};
-use crate::sync::path_matches_project_cached;
+use crate::db::{now_ms, open_foreign, Store};
+use crate::sync::{file_mtime_and_len, path_matches_project_cached};
 use rusqlite::{params, Connection};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
 
-/// Each thread's first user message, its sender, and the folder the thread runs in.
+/// Use T3's (thread_id, created_at) index to read only the first valid user message per thread.
+/// A user-initiated fork has no sender, so fall back to its parent.
 const FIRST_SENDERS: &str = "
-    SELECT m.thread_id, json_extract(m.payload_json, '$.senderThreadId'),
-           COALESCE(NULLIF(json_extract(t.payload_json, '$.worktreePath'), ''), p.workspace_root),
-           MIN(m.created_at)
-    FROM orchestration_v2_projection_messages m
-    JOIN orchestration_v2_projection_threads t ON t.thread_id = m.thread_id
+    SELECT t.thread_id,
+           CASE WHEN m.rowid IS NOT NULL THEN
+               COALESCE(NULLIF(json_extract(m.payload_json, '$.senderThreadId'), ''),
+                        json_extract(t.payload_json, '$.lineage.parentThreadId'))
+           END,
+           COALESCE(NULLIF(json_extract(t.payload_json, '$.worktreePath'), ''), p.workspace_root)
+    FROM orchestration_v2_projection_threads t
+    LEFT JOIN orchestration_v2_projection_messages m ON m.rowid = (
+        SELECT rowid FROM orchestration_v2_projection_messages
+        WHERE thread_id = t.thread_id AND role = 'user' AND json_valid(payload_json)
+        ORDER BY created_at LIMIT 1
+    )
     LEFT JOIN projection_projects p ON p.project_id = t.project_id
-    WHERE m.role = 'user' AND json_valid(m.payload_json) AND json_valid(t.payload_json)
-    GROUP BY m.thread_id";
+    WHERE json_valid(t.payload_json)";
 
 /// Sessions of adopted threads: their rem `session_id`s and the folders they ran in.
 #[derive(Default)]
@@ -32,23 +41,49 @@ pub(crate) struct Adopted {
     pub roots: BTreeSet<PathBuf>,
 }
 
-/// Fill missing `sessions.thread_id` values and adopt threads outside `known_roots` whose first
-/// user message came from this project (or an already adopted thread). Returns whether anything
-/// new was adopted.
-pub(crate) fn fill_and_adopt(store: &mut Store, home: &Path, known_roots: &[PathBuf]) -> bool {
-    let Some(t3) = open_foreign(&state_db_path(home)) else {
+#[derive(PartialEq)]
+pub(crate) struct SyncStamp {
+    db: (i64, u64),
+    wal: Option<(i64, u64)>,
+    data_version: i64,
+    writes: u64,
+}
+
+fn sync_stamp(conn: &Connection, path: &Path) -> Option<SyncStamp> {
+    let db = file_mtime_and_len(path)?;
+    let wal = file_mtime_and_len(Path::new(&format!("{}-wal", path.display())));
+    // Same-tick writes can reuse the same WAL pages. Cache only settled snapshots.
+    if now_ms() - db.0.max(wal.map_or(0, |w| w.0)) < 2_000 {
+        return None;
+    }
+    // data_version covers other rem processes, total_changes covers this connection.
+    let data_version = conn.query_row("PRAGMA data_version", [], |r| r.get(0)).ok()?;
+    Some(SyncStamp { db, wal, data_version, writes: conn.total_changes() })
+}
+
+/// Reconcile session IDs and return whether we adopted new threads outside `known_roots`.
+pub(crate) fn fill_and_adopt(store: &mut Store, path: &Path, known_roots: &[PathBuf]) -> bool {
+    let stamp = sync_stamp(store.conn(), path);
+    if stamp.is_some() && stamp == store.last_t3_sync {
         return false;
-    };
-    let _ = try_fill(store, &t3);
-    try_adopt(store, &t3, known_roots).unwrap_or(0) > 0
+    }
+    store.last_t3_sync = None;
+    let Some(t3) = open_foreign(path) else { return false };
+    let filled = try_fill(store, &t3);
+    let adopted = try_adopt(store, &t3, known_roots);
+    if filled.is_some() && adopted == Some(0) {
+        // Keep the pre-scan external versions so a concurrent commit invalidates the next read.
+        store.last_t3_sync = stamp.map(|s| SyncStamp { writes: store.conn().total_changes(), ..s });
+    }
+    adopted.unwrap_or(0) > 0
 }
 
 /// Resolve adopted threads to every provider session T3 has run for them.
-pub(crate) fn adopted_sessions(store: &Store, home: &Path) -> Adopted {
-    try_adopted_sessions(store, &state_db_path(home)).unwrap_or_default()
+pub(crate) fn adopted_sessions(store: &Store, path: &Path) -> Adopted {
+    try_adopted_sessions(store, path).unwrap_or_default()
 }
 
-fn state_db_path(home: &Path) -> PathBuf {
+pub(crate) fn state_db_path(home: &Path) -> PathBuf {
     let base = env::var("T3CODE_HOME")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -57,16 +92,18 @@ fn state_db_path(home: &Path) -> PathBuf {
     base.join("userdata").join("statev2.sqlite")
 }
 
+/// Set each session's `thread_id` from T3's own session map. It beats the `Context handoff` block,
+/// which forks and side chats replay from their parent.
 fn try_fill(store: &mut Store, t3: &Connection) -> Option<usize> {
-    let missing: HashSet<String> = store
+    let current: HashMap<String, Option<String>> = store
         .conn()
-        .prepare_cached("SELECT session_id FROM sessions WHERE thread_id IS NULL")
+        .prepare_cached("SELECT session_id, thread_id FROM sessions")
         .ok()?
-        .query_map([], |r| r.get(0))
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .ok()?
         .flatten()
         .collect();
-    if missing.is_empty() {
+    if current.is_empty() {
         return Some(0);
     }
 
@@ -80,46 +117,51 @@ fn try_fill(store: &mut Store, t3: &Connection) -> Option<usize> {
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         .ok()?
         .flatten()
-        .filter(|(n, t)| !t.is_empty() && missing.contains(n))
+        .filter(|(n, t)| {
+            !t.is_empty() && current.get(n).is_some_and(|cur| cur.as_deref() != Some(t.as_str()))
+        })
         .collect();
-    write_pairs(
-        store,
-        "UPDATE sessions SET thread_id = ?2 WHERE session_id = ?1 AND thread_id IS NULL",
-        &pairs,
-    )
+    write_pairs(store, "UPDATE sessions SET thread_id = ?2 WHERE session_id = ?1", &pairs)
 }
 
 fn try_adopt(store: &mut Store, t3: &Connection, known_roots: &[PathBuf]) -> Option<usize> {
-    let ours: HashSet<String> = store
-        .conn()
-        .prepare_cached(
-            "SELECT thread_id FROM sessions WHERE thread_id IS NOT NULL
-             UNION SELECT thread_id FROM adopted_threads",
-        )
-        .ok()?
-        .query_map([], |r| r.get(0))
-        .ok()?
-        .flatten()
-        .collect();
+    let ids = |sql| {
+        store.conn().prepare_cached(sql).ok()?
+            .query_map([], |r| r.get(0)).ok()?
+            .collect::<rusqlite::Result<HashSet<String>>>().ok()
+    };
+    let mut ours = ids("SELECT DISTINCT thread_id FROM sessions WHERE thread_id IS NOT NULL")?;
+    let adopted = ids("SELECT thread_id FROM adopted_threads")?;
+    ours.extend(adopted.iter().cloned());
     if ours.is_empty() {
         return Some(0);
     }
 
     let mut cache = HashMap::new();
-    let new: Vec<(String, String)> = t3
-        .prepare(FIRST_SENDERS)
-        .ok()?
-        .query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-        })
-        .ok()?
-        .flatten()
-        .filter(|(thread, sender, root)| {
-            !root.is_empty()
-                && ours.contains(sender)
-                && !ours.contains(thread)
-                && !path_matches_project_cached(root, known_roots, &mut cache)
-        })
+    let mut candidates = Vec::new();
+    let mut stmt = t3.prepare(FIRST_SENDERS).ok()?;
+    let mut rows = stmt.query([]).ok()?;
+    while let Some(row) = rows.next().ok()? {
+        let text = |i: usize| row.get_ref(i).ok()?.as_str().ok();
+        let thread = text(0)?;
+        let sender = text(1).filter(|s| ours.contains(*s));
+        if adopted.contains(thread) || (sender.is_none() && !ours.contains(thread)) {
+            continue;
+        }
+        let Some(root) = text(2).filter(|s| !s.is_empty()) else { continue };
+        if path_matches_project_cached(root, known_roots, &mut cache) {
+            continue;
+        }
+        // A fork can name a foreign parent before T3 publishes its native ID. That fallback
+        // cannot authorize importing the parent's other children. Check even message-less parents.
+        ours.remove(thread);
+        if let Some(sender) = sender {
+            candidates.push((thread.to_string(), sender.to_string(), root.to_string()));
+        }
+    }
+    // A parent can appear after its children in the projection.
+    let new: Vec<_> = candidates.into_iter()
+        .filter(|(_, sender, _)| ours.contains(sender))
         .map(|(thread, _, root)| (thread, root))
         .collect();
     write_pairs(
@@ -170,7 +212,7 @@ fn write_pairs(store: &mut Store, sql: &str, pairs: &[(String, String)]) -> Opti
     {
         let mut stmt = tx.prepare_cached(sql).ok()?;
         for (a, b) in pairs {
-            changed += stmt.execute(params![a, b]).unwrap_or(0);
+            changed += stmt.execute(params![a, b]).ok()?;
         }
     }
     tx.commit().ok()?;
@@ -180,8 +222,54 @@ fn write_pairs(store: &mut Store, sql: &str, pairs: &[(String, String)]) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::now_ms;
     use std::fs;
+
+    #[test]
+    fn persistent_store_notices_wal_and_external_rem_commits() {
+        let base = env::temp_dir().join(format!("rem-t3-wal-{}", now_ms()));
+        fs::create_dir_all(&base).unwrap();
+        let state = base.join("statev2.sqlite");
+        let t3 = Connection::open(&state).unwrap();
+        t3.execute_batch(r#"
+            PRAGMA journal_mode=WAL;
+            PRAGMA wal_autocheckpoint=0;
+            CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT);
+            CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, project_id TEXT, payload_json TEXT);
+            CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT);
+            CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, payload_json TEXT);
+            INSERT INTO orchestration_v2_projection_provider_threads VALUES
+                ('parent', '{"nativeThreadRef":{"nativeId":"s1"}}'), ('late', '{}');
+        "#).unwrap();
+        let db = base.join("rem.db");
+        let mut store = Store::open(&db).unwrap();
+        let other = Store::open(&db).unwrap();
+        store.upsert_session("s1", None, "codex", None, None, 1, None, false).unwrap();
+
+        // Simulate a coarse timestamp shared by both commits without sleeping in the test.
+        let wal = state.with_extension("sqlite-wal");
+        let settle = || {
+            for path in [&state, &wal] {
+                fs::File::open(path).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+            }
+        };
+        settle();
+        assert!(!fill_and_adopt(&mut store, &state, &[]));
+        assert!(store.last_t3_sync.is_some());
+        assert!(store.last_t3_sync == sync_stamp(store.conn(), &state));
+
+        other.upsert_session("s1", Some("fallback"), "codex", None, None, 2, None, false).unwrap();
+        other.upsert_session("s2", None, "codex", None, None, 2, None, false).unwrap();
+        assert!(!fill_and_adopt(&mut store, &state, &[]));
+        let count = |store: &Store, id| store.list_sessions(None, None, Some(id), None, 10).unwrap().len();
+        assert_eq!(count(&store, "parent"), 1);
+        t3.execute_batch(r#"UPDATE orchestration_v2_projection_provider_threads
+            SET payload_json = '{"nativeThreadRef":{"nativeId":"s2"}}' WHERE thread_id = 'late';"#).unwrap();
+        settle();
+        assert!(!fill_and_adopt(&mut store, &state, &[]));
+        assert_eq!(count(&store, "late"), 1);
+        drop(t3);
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn fills_missing_thread_ids_and_fails_open() {
@@ -192,8 +280,9 @@ mod tests {
         for sid in ["s1", "s2", "cli-only"] {
             store.upsert_session(sid, None, "claude-code", None, None, 1, None, false).unwrap();
         }
+        // A side chat ingested under its parent because it replays the parent's handoff.
         store
-            .upsert_session("kept", Some("from-handoff"), "codex", None, None, 1, None, false)
+            .upsert_session("side", Some("from-handoff"), "codex", None, None, 1, None, false)
             .unwrap();
 
         // Missing file and foreign schema both fail open.
@@ -206,7 +295,7 @@ mod tests {
         let foreign_conn = open_foreign(&foreign).unwrap();
         assert_eq!(try_fill(&mut store, &foreign_conn), None);
 
-        // Synthetic T3 state: two sessions on one thread, a conflict for `kept`, pending, and invalid JSON.
+        // Synthetic T3 state: two sessions on one thread, T3 overriding `side`, pending, invalid JSON.
         let state = base.join("statev2.sqlite");
         Connection::open(&state)
             .unwrap()
@@ -216,14 +305,14 @@ mod tests {
                  INSERT INTO orchestration_v2_projection_provider_threads VALUES
                     ('p1', 'thread-a', '{\"nativeThreadRef\":{\"nativeId\":\"s1\"}}'),
                     ('p2', 'thread-a', '{\"nativeThreadRef\":{\"nativeId\":\"s2\"}}'),
-                    ('p3', 'thread-t3', '{\"nativeThreadRef\":{\"nativeId\":\"kept\"}}'),
+                    ('p3', 'thread-side', '{\"nativeThreadRef\":{\"nativeId\":\"side\"}}'),
                     ('p4', 'thread-p', '{}'),
                     ('p5', 'thread-bad', 'not-json');",
             )
             .unwrap();
 
         let t3 = open_foreign(&state).unwrap();
-        assert_eq!(try_fill(&mut store, &t3), Some(2));
+        assert_eq!(try_fill(&mut store, &t3), Some(3));
         let tid = |sid: &str| -> Option<String> {
             store
                 .conn()
@@ -232,7 +321,7 @@ mod tests {
         };
         assert_eq!(tid("s1").as_deref(), Some("thread-a"));
         assert_eq!(tid("s2").as_deref(), Some("thread-a"));
-        assert_eq!(tid("kept").as_deref(), Some("from-handoff"));
+        assert_eq!(tid("side").as_deref(), Some("thread-side"));
         assert_eq!(tid("cli-only"), None);
 
         // Idempotent second pass.
@@ -251,9 +340,14 @@ mod tests {
         store
             .upsert_session("s-parent", Some("parent"), "claude-code", None, None, 1, None, false)
             .unwrap();
+        // A new local fork still carries its foreign parent's ID until T3 maps its native ID.
+        store
+            .upsert_session("pending", Some("other"), "codex", None, None, 1, None, false)
+            .unwrap();
 
         // Threads elsewhere: started by us (adopt), chained from `launched` (adopt on pass 2),
-        // typed by the user then messaged by us, started by someone else, and one inside our repo.
+        // typed by the user then messaged by us, started by someone else, one inside our repo, and a
+        // side chat forked from `parent` whose first message has no sender.
         let state = base.join("statev2.sqlite");
         Connection::open(&state)
             .unwrap()
@@ -262,39 +356,44 @@ mod tests {
                  CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, project_id TEXT, payload_json TEXT);
                  CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT);
                  CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, payload_json TEXT);
-                 INSERT INTO projection_projects VALUES ('blog', '/elsewhere/blog'), ('proj', '{proj_str}');
+                 INSERT INTO projection_projects VALUES
+                    ('blog', '/elsewhere/blog'), ('proj', '{proj_str}'), ('scratch', '/elsewhere/scratch');
                  INSERT INTO orchestration_v2_projection_threads VALUES
                     ('launched', 'blog', '{{}}'), ('grandchild', 'blog', '{{\"worktreePath\":\"/elsewhere/blog-wt\"}}'),
-                    ('typed', 'blog', '{{}}'), ('foreign', 'blog', '{{}}'), ('local', 'proj', '{{}}');
+                    ('typed', 'blog', '{{}}'), ('foreign', 'blog', '{{}}'), ('local', 'proj', '{{}}'),
+                    ('other', 'scratch', '{{}}'),
+                    ('side', 'scratch', '{{\"lineage\":{{\"parentThreadId\":\"parent\",\"sideChat\":true}}}}');
                  INSERT INTO orchestration_v2_projection_messages VALUES
                     ('launched', 'user', '1', '{{\"senderThreadId\":\"parent\"}}'),
                     ('grandchild', 'user', '1', '{{\"senderThreadId\":\"launched\"}}'),
                     ('typed', 'user', '1', '{{}}'),
                     ('typed', 'user', '2', '{{\"senderThreadId\":\"parent\"}}'),
                     ('foreign', 'user', '1', '{{\"senderThreadId\":\"other\"}}'),
-                    ('local', 'user', '1', '{{\"senderThreadId\":\"parent\"}}');
+                    ('local', 'user', '1', '{{\"senderThreadId\":\"parent\"}}'),
+                    ('side', 'user', '1', '{{}}');
                  INSERT INTO orchestration_v2_projection_provider_threads VALUES
                     ('launched', '{{\"nativeThreadRef\":{{\"nativeId\":\"claude-1\"}}}}'),
                     ('launched', '{{\"nativeThreadRef\":{{\"nativeId\":\"fresh-2\"}}}}'),
                     ('grandchild', '{{\"nativeThreadRef\":{{\"nativeId\":\"chain-3\"}}}}'),
-                    ('typed', '{{\"nativeThreadRef\":{{\"nativeId\":\"typed-1\"}}}}');"
+                    ('typed', '{{\"nativeThreadRef\":{{\"nativeId\":\"typed-1\"}}}}'),
+                    ('side', '{{\"nativeThreadRef\":{{\"nativeId\":\"side-1\"}}}}');"
             ))
             .unwrap();
 
         let t3 = open_foreign(&state).unwrap();
         let roots = vec![PathBuf::from(&proj_str)];
-        assert_eq!(try_adopt(&mut store, &t3, &roots), Some(1));
+        assert_eq!(try_adopt(&mut store, &t3, &roots), Some(2));
         assert_eq!(try_adopt(&mut store, &t3, &roots), Some(1));
         assert_eq!(try_adopt(&mut store, &t3, &roots), Some(0));
 
         let adopted = try_adopted_sessions(&store, &state).unwrap();
         assert_eq!(
             adopted.ids,
-            HashSet::from(["claude-1".to_string(), "fresh-2".to_string(), "chain-3".to_string()])
+            HashSet::from(["claude-1", "fresh-2", "chain-3", "side-1"].map(String::from))
         );
         assert_eq!(
             adopted.roots,
-            BTreeSet::from([PathBuf::from("/elsewhere/blog"), PathBuf::from("/elsewhere/blog-wt")])
+            BTreeSet::from(["/elsewhere/blog", "/elsewhere/blog-wt", "/elsewhere/scratch"].map(PathBuf::from))
         );
         let _ = fs::remove_dir_all(&base);
     }

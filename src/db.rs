@@ -1021,7 +1021,7 @@ fn has_sibling_value(s: &[u8], mut i: usize) -> bool {
         i = scan(s, end, horizontal);
         if s.get(i) != Some(&b':') {
             return matches!(s.get(scan(s, i, space)), None | Some(b',' | b']' | b'}' | b')'))
-                || matches!(next_unescaped_byte(s, i), Some((b'"', _)));
+                || matches!(next_unescaped_byte(s, i), Some((b'"' | b'\'', _)));
         }
         i = scan(s, i + 1, space);
     }
@@ -1033,9 +1033,22 @@ fn escape_width(encoded_len: usize) -> usize {
     1 << encoded_len.trailing_zeros()
 }
 
-fn armor_metadata_end(s: &[u8], mut pos: usize, depth: Option<usize>, nested: bool) -> usize {
+fn ends_container(s: &[u8], mut i: usize) -> bool {
+    while s.get(i).is_some_and(|b| matches!(b, b'}' | b']') || b.is_ascii_whitespace()) {
+        i += 1;
+    }
+    while let Some((b'"' | b'\'', next)) = next_unescaped_byte(s, i) {
+        if closes_literal(s, next) {
+            return true;
+        }
+        i = next;
+    }
+    i == s.len() || s[i] == b',' && has_sibling_value(s, i + 1)
+}
+
+fn armor_metadata_end(s: &[u8], mut pos: usize, depth: Option<usize>, nested: Option<usize>) -> usize {
     let mut clipped = None;
-    let mut newline = None;
+    let mut newline = None::<(usize, usize)>;
     while pos < s.len() && !s[pos..].starts_with(PEM_BEGIN) {
         let slashes = s[pos..].iter().take_while(|&&b| b == b'\\').count();
         let Some((b, next)) = next_unescaped_byte(s, pos) else {
@@ -1047,15 +1060,19 @@ fn armor_metadata_end(s: &[u8], mut pos: usize, depth: Option<usize>, nested: bo
                 return pos;
             }
             if depth.is_none_or(|d| d != 0 && slashes / d % 2 == 1) {
-                let start = pos + slashes - escape_width(slashes);
+                let width = escape_width(slashes);
+                let start = pos + slashes - width;
                 let line = skip_line_numbers(s, next);
                 let body = s[line..].starts_with(b"MII") || scan(s, line, base64_byte) - line >= 16;
+                let first = newline.is_none_or(|(w, _)| width < w);
                 if matches!(next_unescaped_byte(s, line), Some((b'"' | b'\'', _)))
-                    || (line > next || newline.is_none()) && (body || armor_header(&s[line..]))
+                    || (line > next || first) && (body || armor_header(&s[line..]))
                 {
                     return start;
                 }
-                newline.get_or_insert(start);
+                if first {
+                    newline = Some((width, start));
+                }
                 pos = line;
                 continue;
             }
@@ -1065,12 +1082,13 @@ fn armor_metadata_end(s: &[u8], mut pos: usize, depth: Option<usize>, nested: bo
             let width = escape_width(slashes + 1);
             let end = next - width;
             let after = scan(s, next, horizontal);
+            let line_end = newline.filter(|&(w, _)| depth.is_some() || w <= width).map(|(_, i)| i);
             if let Some((b'"', outer)) = next_unescaped_byte(s, next) {
-                if depth.map_or(nested, |d| d > outer - next && width <= d)
-                    && (b == b'"' && width > outer - next || b == b'\'' && depth.is_some())
-                    && closes_literal(s, outer)
+                if b == b'"' && nested == Some(width) && width > outer - next
+                    || depth.is_some_and(|d| d > outer - next && width <= d)
+                        && (b == b'\'' || width > outer - next) && closes_literal(s, outer)
                 {
-                    return newline.or(clipped).unwrap_or(end);
+                    return line_end.or(clipped).unwrap_or(end);
                 }
             }
             if depth.is_none_or(|d| width <= d) && closes_literal(s, next) {
@@ -1078,24 +1096,20 @@ fn armor_metadata_end(s: &[u8], mut pos: usize, depth: Option<usize>, nested: bo
                     return end;
                 }
                 match s.get(after) {
-                    Some(b',') => {
-                        if has_sibling_value(s, after + 1) {
-                            return newline.unwrap_or(end);
-                        }
-                    }
-                    Some(b'}' | b']') if matches!(next_unescaped_byte(s, after + 1), Some((b'"', _))) => {
-                        return newline.unwrap_or(end);
-                    }
-                    None => return newline.or(clipped).unwrap_or(end),
-                    _ => {
+                    None => return line_end.or(clipped).unwrap_or(end),
+                    Some(b',') if has_sibling_value(s, after + 1) => return line_end.unwrap_or(end),
+                    Some(b'}' | b']') if ends_container(s, after) => return line_end.unwrap_or(end),
+                    Some(b',') => {}
+                    _ if nested.is_none() || b == b'"' && nested == Some(width) => {
                         clipped.get_or_insert(end);
                     }
+                    _ => {}
                 }
             }
         }
         pos = next;
     }
-    newline.or(clipped).unwrap_or(pos)
+    newline.map(|(_, i)| i).or(clipped).unwrap_or(pos)
 }
 
 fn pem_line_start(s: &[u8], i: usize) -> (usize, Option<std::ops::Range<usize>>) {
@@ -1143,8 +1157,9 @@ fn pem_end(s: &[u8], before: &[u8], first_quote: &mut Option<std::ops::Range<usi
     let start = scan(s, header, horizontal);
     let inline = !matches!(next_unescaped_byte(s, start), Some((b'\n' | b'\r', _)));
     let depth = (!inline).then(|| s[start..].iter().take_while(|&&b| b == b'\\').count());
-    let nested = before.strip_suffix(b"\"").is_some_and(|prefix| {
-        prefix.iter().rev().find(|&&b| b != b'\\') == Some(&b'"')
+    let nested = before.strip_suffix(b"\"").and_then(|prefix| {
+        let n = prefix.iter().rev().take_while(|&&b| b == b'\\').count();
+        prefix[..prefix.len() - n].ends_with(b"\"").then_some(n + 1)
     });
     let mut end = header;
     let (mut pos, split) = pem_line_start(s, start);
@@ -1918,7 +1933,23 @@ mod tests {
             let inner = serde_json::to_string(&format!("{pgp}{separator}Comment: end\\")).unwrap();
             let outer: Value = serde_json::from_str(&redact_secrets(&json(&inner))).unwrap();
             assert_eq!(serde_json::from_str::<String>(outer["key"].as_str().unwrap()).unwrap(), PEM_MARKER);
+            // Inline/normal comment with backslash + single newline before body must redact body and keep siblings.
+            let one_nl = format!("arg: \"{pgp}{separator}Comment: Bob\\notes extra\nlQOYBFkeyfixture1234\"");
+            let expected = "arg: \"[PRIVATE KEY REDACTED]\"";
+            assert_eq!(redact_secrets(&json(&one_nl)), json(expected));
+            assert_eq!(redact_secrets(&json(&json(&one_nl))), json(&json(expected)));
+            // Clipped comment at end of nested object preserves closing braces and outer siblings.
+            let nested_obj = serde_json::json!({"a": {"k": format!("{pgp}{separator}Comment: test")}, "b": "hello"}).to_string();
+            assert_eq!(
+                redact_secrets(&nested_obj),
+                r#"{"a":{"k":"[PRIVATE KEY REDACTED]"},"b":"hello"}"#
+            );
+            let nested_end = serde_json::json!({"a": {"k": format!("{pgp}{separator}Comment: test")}}).to_string();
+            assert_eq!(redact_secrets(&nested_end), r#"{"a":{"k":"[PRIVATE KEY REDACTED]"}}"#);
         }
+        // Shell-quoted JSON with an apostrophe in the following field keeps the sibling intact.
+        let sh_apost = format!(r#"curl -d '{{"key":"{pgp}\nComment: x","z":"it'\''s"}}'"#);
+        assert_eq!(redact_secrets(&sh_apost), r#"curl -d '{"key":"[PRIVATE KEY REDACTED]","z":"it'\''s"}'"#);
     }
 
     #[test]

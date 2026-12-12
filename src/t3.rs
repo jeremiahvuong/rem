@@ -9,7 +9,7 @@
 //!
 //! Private schema: every failure is silent and leaves rem unchanged.
 
-use crate::db::{now_ms, open_foreign, Store};
+use crate::db::{is_manual_session_id, now_ms, open_foreign, Store};
 use crate::sync::{file_mtime_and_len, path_matches_project_cached};
 use rusqlite::{params, Connection};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -135,7 +135,9 @@ fn try_fill(store: &mut Store, t3: &Connection) -> Option<usize> {
         .ok()?
         .flatten()
         .filter(|(n, t)| {
-            !t.is_empty() && current.get(n).is_some_and(|cur| cur.as_deref() != Some(t.as_str()))
+            !t.is_empty()
+                && !is_manual_session_id(n)
+                && current.get(n).is_some_and(|cur| cur.as_deref() != Some(t.as_str()))
         })
         .collect();
     write_pairs(store, "UPDATE sessions SET thread_id = ?2 WHERE session_id = ?1", &pairs)

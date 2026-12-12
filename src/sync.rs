@@ -1,4 +1,4 @@
-use crate::db::Store;
+use crate::db::{is_manual_session_id, Store};
 use crate::project::ProjectContext;
 use rusqlite::params;
 use serde::Serialize;
@@ -256,6 +256,9 @@ fn ingest_claude_file(
                 Some(aid) if !aid.is_empty() => format!("{base_sid}:subagent:{aid}"),
                 _ => base_sid.to_string(),
             };
+            if is_manual_session_id(&sid) {
+                continue;
+            }
 
             let branch = val.get("gitBranch").and_then(Value::as_str);
             let ts = val
@@ -365,17 +368,18 @@ fn ingest_claude_file(
             }
 
             for (ev_role, tool_name, text, files) in cleaned {
-                store.append_event(
+                if store.insert_event(
                     &sid,
-                    Some(next_seq),
+                    next_seq,
                     ts,
                     &ev_role,
                     tool_name.as_deref(),
                     &text,
                     files.as_deref(),
-                )?;
+                )? {
+                    added_here += 1;
+                }
                 next_seq += 1;
-                added_here += 1;
             }
         }
 
@@ -685,6 +689,9 @@ fn ingest_codex_file(
                 .unwrap_or("codex-session")
                 .to_string()
         });
+    if is_manual_session_id(&sid) {
+        return Ok(());
+    }
 
     let (seek_to, mut next_seq) = if len < start_offset {
         (first_n as u64, 0)
@@ -858,17 +865,18 @@ fn ingest_codex_file(
                 }
             }
             if let Some((ev_role, tool_name, text, files)) = parsed {
-                store.append_event(
+                if store.insert_event(
                     &sid,
-                    Some(next_seq),
+                    next_seq,
                     ts,
                     &ev_role,
                     tool_name.as_deref(),
                     &text,
                     files.as_deref(),
-                )?;
+                )? {
+                    added_here += 1;
+                }
                 next_seq += 1;
-                added_here += 1;
             }
         }
 
@@ -1678,5 +1686,227 @@ mod tests {
         let joined = append_markers(cleaned, markers);
         assert_eq!(joined, format!("ship it\n{m}"));
         assert_eq!(first_line_title(&joined), "ship it");
+    }
+
+    #[test]
+    fn manual_append_before_and_between_syncs_preserves_provider_turns_and_agent() {
+        let base = env::temp_dir().join(format!("rem-sync-manual-safe-{}", now_ms()));
+        fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("rem.db");
+        let mut store = Store::open(&db_path).unwrap();
+
+        // 1. Claude: manual note before first sync and between turns.
+        let claude_sid = "claude-live-1";
+        let claude_manual = format!("rem~s~{claude_sid}");
+        store
+            .append_manual_event(
+                &claude_manual,
+                Some(claude_sid),
+                Some("t-claude"),
+                None,
+                "agent",
+                Some("main"),
+                None,
+                1000,
+                None,
+                "handoff",
+                "pre-sync manual note",
+                None,
+            )
+            .unwrap();
+
+        let claude_log = base.join("claude.jsonl");
+        let l1 = r#"{"type":"user","sessionId":"claude-live-1","gitBranch":"main","sentAtMs":1001,"message":{"role":"user","content":"turn zero"}}"#;
+        let l2 = r#"{"type":"assistant","sessionId":"claude-live-1","gitBranch":"main","sentAtMs":1002,"message":{"role":"assistant","content":"turn one"}}"#;
+        fs::write(&claude_log, format!("{l1}\n{l2}\n")).unwrap();
+
+        let mut cursors = CursorMap::new();
+        let mut stats = SyncStats::default();
+        ingest_claude_file(&mut store, &claude_log, &mut cursors, &mut stats).unwrap();
+        assert_eq!(stats.events_added, 2);
+
+        // Append a manual note mid-session, then add another transcript turn.
+        let (note_seq, _) = store
+            .append_manual_event(
+                &claude_manual,
+                Some(claude_sid),
+                None,
+                None,
+                "agent",
+                Some("main"),
+                None,
+                1003,
+                None,
+                "decision",
+                "mid-session manual note",
+                None,
+            )
+            .unwrap();
+        assert_eq!(note_seq, 1);
+
+        let l3 = r#"{"type":"user","sessionId":"claude-live-1","gitBranch":"main","sentAtMs":1004,"message":{"role":"user","content":"turn two"}}"#;
+        fs::write(&claude_log, format!("{l1}\n{l2}\n{l3}\n")).unwrap();
+        let mut stats2 = SyncStats::default();
+        ingest_claude_file(&mut store, &claude_log, &mut cursors, &mut stats2).unwrap();
+        assert_eq!(stats2.events_added, 1);
+
+        let evs = store.read_session(claude_sid, 0, Some(10), 4096, &[]).unwrap().events;
+        let contents: Vec<&str> = evs.iter().map(|e| e.content.as_str()).collect();
+        assert_eq!(contents, vec!["turn zero", "turn one", "turn two"]);
+        let claude_sess = store.list_sessions(None, Some("claude-code"), None, None, 10).unwrap();
+        assert_eq!(claude_sess.len(), 1);
+        assert_eq!(claude_sess[0].session_id, claude_sid);
+        assert_eq!(claude_sess[0].agent, "claude-code");
+
+        // 2. Codex: manual note before first sync and between turns.
+        let codex_sid = "codex-live-1";
+        let codex_manual = format!("rem~s~{codex_sid}");
+        store
+            .append_manual_event(
+                &codex_manual,
+                Some(codex_sid),
+                Some("t-codex"),
+                None,
+                "agent",
+                Some("main"),
+                None,
+                2000,
+                None,
+                "handoff",
+                "pre-sync codex note",
+                None,
+            )
+            .unwrap();
+
+        let proj_str = base.to_string_lossy().to_string();
+        let codex_log = base.join("rollout.jsonl");
+        let c0 = format!(r#"{{"type":"session_meta","payload":{{"id":"{codex_sid}","cwd":"{proj_str}"}}}}"#);
+        let c1 = r#"{"type":"response_item","timestamp":"2026-12-05T10:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"codex zero"}]}}"#;
+        fs::write(&codex_log, format!("{c0}\n{c1}\n")).unwrap();
+
+        let roots = vec![fs::canonicalize(&base).unwrap_or(base.clone())];
+        let mut match_cache = HashMap::new();
+        let mut skipped = Vec::new();
+        let mut cstats = SyncStats::default();
+        ingest_codex_file(&mut store, &roots, &HashSet::new(), &codex_log, &mut cursors, &mut match_cache, &mut skipped, &mut cstats).unwrap();
+        assert_eq!(cstats.events_added, 1);
+
+        let (cnote_seq, _) = store
+            .append_manual_event(
+                &codex_manual,
+                Some(codex_sid),
+                None,
+                None,
+                "agent",
+                Some("main"),
+                None,
+                2002,
+                None,
+                "note",
+                "mid-session codex note",
+                None,
+            )
+            .unwrap();
+        assert_eq!(cnote_seq, 1);
+
+        let c2 = r#"{"type":"response_item","timestamp":"2026-12-05T10:00:02Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"codex one"}]}}"#;
+        fs::write(&codex_log, format!("{c0}\n{c1}\n{c2}\n")).unwrap();
+        let mut cstats2 = SyncStats::default();
+        ingest_codex_file(&mut store, &roots, &HashSet::new(), &codex_log, &mut cursors, &mut match_cache, &mut skipped, &mut cstats2).unwrap();
+        assert_eq!(cstats2.events_added, 1);
+
+        let cevs = store.read_session(codex_sid, 0, Some(10), 4096, &[]).unwrap().events;
+        let ccontents: Vec<&str> = cevs.iter().map(|e| e.content.as_str()).collect();
+        assert_eq!(ccontents, vec!["codex zero", "codex one"]);
+        let codex_sess = store.list_sessions(None, Some("codex"), None, None, 10).unwrap();
+        assert_eq!(codex_sess.len(), 1);
+        assert_eq!(codex_sess[0].agent, "codex");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn replay_after_truncation_or_cursor_reset_dedupes_and_skips_reserved_namespace() {
+        let base = env::temp_dir().join(format!("rem-sync-replay-{}", now_ms()));
+        fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("rem.db");
+        let mut store = Store::open(&db_path).unwrap();
+
+        // Claude: ingest two turns, then replay after truncation and after cursor reset.
+        let claude_log = base.join("claude.jsonl");
+        let l1 = r#"{"type":"user","sessionId":"c-rep","sentAtMs":1000,"message":{"role":"user","content":"alpha"}}"#;
+        let l2 = r#"{"type":"assistant","sessionId":"c-rep","sentAtMs":1001,"message":{"role":"assistant","content":"beta"}}"#;
+        let pad = r#"{"type":"progress","sessionId":"c-rep","note":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}"#;
+        fs::write(&claude_log, format!("{l1}\n{l2}\n{pad}\n")).unwrap();
+
+        let mut cursors = CursorMap::new();
+        let mut stats = SyncStats::default();
+        ingest_claude_file(&mut store, &claude_log, &mut cursors, &mut stats).unwrap();
+        assert_eq!((stats.files_ingested, stats.events_added), (1, 2));
+
+        // Truncate (shorter file, identical prefix): zero new events, zero duplicates.
+        fs::write(&claude_log, format!("{l1}\n{l2}\n")).unwrap();
+        let mut stats_trunc = SyncStats::default();
+        ingest_claude_file(&mut store, &claude_log, &mut cursors, &mut stats_trunc).unwrap();
+        assert_eq!((stats_trunc.files_ingested, stats_trunc.events_added), (0, 0));
+
+        // Cursor reset with identical prefix + 1 new line: counts only the 1 new insert.
+        let l3 = r#"{"type":"user","sessionId":"c-rep","sentAtMs":1002,"message":{"role":"user","content":"gamma"}}"#;
+        fs::write(&claude_log, format!("{l1}\n{l2}\n{l3}\n")).unwrap();
+        cursors.clear();
+        let mut stats_reset = SyncStats::default();
+        ingest_claude_file(&mut store, &claude_log, &mut cursors, &mut stats_reset).unwrap();
+        assert_eq!((stats_reset.files_ingested, stats_reset.events_added), (1, 1));
+        assert_eq!(store.read_session("c-rep", 0, Some(10), 4096, &[]).unwrap().events.len(), 3);
+
+        // Codex: cursor reset replays without duplicates and reports 0 added.
+        let proj_str = base.to_string_lossy().to_string();
+        let codex_log = base.join("codex.jsonl");
+        let c0 = format!(r#"{{"type":"session_meta","payload":{{"id":"x-rep","cwd":"{proj_str}"}}}}"#);
+        let c1 = r#"{"type":"response_item","timestamp":"2026-12-05T10:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"one"}]}}"#;
+        fs::write(&codex_log, format!("{c0}\n{c1}\n")).unwrap();
+        let roots = vec![fs::canonicalize(&base).unwrap_or(base.clone())];
+        let mut match_cache = HashMap::new();
+        let mut skipped = Vec::new();
+        let mut cx1 = SyncStats::default();
+        ingest_codex_file(&mut store, &roots, &HashSet::new(), &codex_log, &mut cursors, &mut match_cache, &mut skipped, &mut cx1).unwrap();
+        assert_eq!((cx1.files_ingested, cx1.events_added), (1, 1));
+
+        cursors.clear();
+        let mut cx2 = SyncStats::default();
+        ingest_codex_file(&mut store, &roots, &HashSet::new(), &codex_log, &mut cursors, &mut match_cache, &mut skipped, &mut cx2).unwrap();
+        assert_eq!((cx2.files_ingested, cx2.events_added), (0, 0));
+        assert_eq!(store.read_session("x-rep", 0, Some(10), 4096, &[]).unwrap().events.len(), 1);
+
+        // Provider transcripts claiming the reserved `rem~` namespace are skipped before upsert.
+        let bad_claude = base.join("bad-claude.jsonl");
+        fs::write(
+            &bad_claude,
+            "{\"type\":\"user\",\"sessionId\":\"rem~s~spoof\",\"sentAtMs\":1000,\"message\":{\"role\":\"user\",\"content\":\"nope\"}}\n",
+        )
+        .unwrap();
+        let mut bad_stats = SyncStats::default();
+        ingest_claude_file(&mut store, &bad_claude, &mut cursors, &mut bad_stats).unwrap();
+        assert_eq!(bad_stats.events_added, 0);
+
+        let bad_codex = base.join("bad-codex.jsonl");
+        fs::write(
+            &bad_codex,
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"rem~t~spoof\",\"cwd\":\"{proj_str}\"}}}}\n{c1}\n"
+            ),
+        )
+        .unwrap();
+        ingest_codex_file(&mut store, &roots, &HashSet::new(), &bad_codex, &mut cursors, &mut match_cache, &mut skipped, &mut bad_stats).unwrap();
+        assert_eq!(bad_stats.events_added, 0);
+        let all_sids: Vec<_> = store
+            .list_sessions(None, None, None, None, 20)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.session_id)
+            .collect();
+        assert!(!all_sids.iter().any(|s| s.starts_with("rem~")));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

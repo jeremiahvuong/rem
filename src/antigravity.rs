@@ -8,7 +8,7 @@
 //!   every step:       5.1.1 created-at (unix seconds)
 //! `conversation_summaries.db` maps each conversation to its title and workspace folders.
 
-use crate::db::{now_ms, open_foreign, Store};
+use crate::db::{is_manual_session_id, now_ms, open_foreign, Store};
 use crate::sync::{
     clean_user_prompt, extract_file_paths_from_json, file_mtime_and_len, first_line_title,
     path_matches_project_cached, save_cursor, CursorMap, SyncStats,
@@ -106,6 +106,9 @@ fn ingest_conversation(
     cursors: &mut CursorMap,
     stats: &mut SyncStats,
 ) -> Result<(), String> {
+    if is_manual_session_id(id) {
+        return Ok(());
+    }
     // Writes land in `-wal` first, so the newest of the two mtimes tells us if anything changed.
     let wal = PathBuf::from(format!("{}-wal", db.display()));
     let Some(mtime) = [db, wal.as_path()]
@@ -205,17 +208,18 @@ fn ingest_conversation(
                 }
             }
             for (role, tool_name, text, files) in events {
-                store.append_event(
+                if store.insert_event(
                     id,
-                    Some(next_seq),
+                    next_seq,
                     ts,
                     &role,
                     tool_name.as_deref(),
                     &text,
                     files.as_deref(),
-                )?;
+                )? {
+                    added += 1;
+                }
                 next_seq += 1;
-                added += 1;
             }
         }
         if session_dirty {
@@ -599,6 +603,98 @@ mod tests {
         let sessions = store.list_sessions(None, Some("antigravity"), None, None, 10).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].title.as_deref(), Some("Parser fix"));
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn antigravity_counts_actual_inserts_and_skips_reserved_manual_ids() {
+        let home = env::temp_dir().join(format!("rem-ag-replay-{}", now_ms()));
+        let dir = home.join(".gemini/antigravity-cli");
+        let project = home.join("repo");
+        fs::create_dir_all(dir.join("conversations")).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        let project = fs::canonicalize(&project).unwrap();
+
+        let summaries = Connection::open(dir.join("conversation_summaries.db")).unwrap();
+        summaries
+            .execute_batch("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT)")
+            .unwrap();
+        for id in ["conv-live", "rem~s~spoof"] {
+            summaries
+                .execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, 'Title', ?2)",
+                    params![id, format!(r#"["file://{}"]"#, project.display())],
+                )
+                .unwrap();
+        }
+
+        let make_conv = |name: &str| {
+            let c = Connection::open(dir.join("conversations").join(format!("{name}.db"))).unwrap();
+            c.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)")
+                .unwrap();
+            c
+        };
+        let conv = make_conv("conv-live");
+        conv.execute(
+            "INSERT INTO steps VALUES (0, ?1, 3, ?2)",
+            params![STEP_USER, ld(19, &ld(2, b"turn zero"))],
+        )
+        .unwrap();
+        let spoof = make_conv("rem~s~spoof");
+        spoof
+            .execute(
+                "INSERT INTO steps VALUES (0, ?1, 3, ?2)",
+                params![STEP_USER, ld(19, &ld(2, b"spoofed"))],
+            )
+            .unwrap();
+
+        let mut store = Store::open(&home.join("rem.db")).unwrap();
+        // Pre-sync manual note for conv-live stays isolated in rem~s~conv-live.
+        store
+            .append_manual_event(
+                "rem~s~conv-live",
+                Some("conv-live"),
+                Some("t-ag"),
+                None,
+                "agent",
+                None,
+                None,
+                1000,
+                None,
+                "handoff",
+                "pre-sync antigravity note",
+                None,
+            )
+            .unwrap();
+
+        let roots = vec![project.clone()];
+        let mut stats = SyncStats::default();
+        sync_antigravity(&mut store, &roots, &home, &mut stats).unwrap();
+        assert_eq!((stats.files_ingested, stats.events_added), (1, 1));
+
+        // Reset cursor and add step 1: step 0 is deduped, only step 1 counts as added.
+        store.conn().execute("DELETE FROM ingest_cursors", []).unwrap();
+        conv.execute(
+            "INSERT INTO steps VALUES (1, ?1, 3, ?2)",
+            params![STEP_MODEL, ld(20, &ld(1, b"turn one"))],
+        )
+        .unwrap();
+        let mut stats2 = SyncStats::default();
+        sync_antigravity(&mut store, &roots, &home, &mut stats2).unwrap();
+        assert_eq!((stats2.files_ingested, stats2.events_added), (1, 1));
+
+        // Reset cursor again with no new steps: 0 added, 0 files ingested.
+        store.conn().execute("DELETE FROM ingest_cursors", []).unwrap();
+        let mut stats3 = SyncStats::default();
+        sync_antigravity(&mut store, &roots, &home, &mut stats3).unwrap();
+        assert_eq!((stats3.files_ingested, stats3.events_added), (0, 0));
+
+        let evs = store.read_session("conv-live", 0, Some(10), 4096, &[]).unwrap().events;
+        assert_eq!(evs.len(), 2);
+        let ag_sessions = store.list_sessions(None, Some("antigravity"), None, None, 10).unwrap();
+        assert_eq!(ag_sessions.len(), 1);
+        assert_eq!(ag_sessions[0].session_id, "conv-live");
 
         let _ = fs::remove_dir_all(&home);
     }

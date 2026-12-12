@@ -112,10 +112,10 @@ pub fn run_mcp_server() -> Result<(), String> {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let caller = (name == "memory_search")
-                    .then(|| caller_session(&params))
-                    .flatten();
-                match dispatch_tool(&mut cache, name, &args, caller.as_deref()) {
+                let caller = matches!(name, "memory_search" | "memory_append")
+                    .then(|| resolve_caller(&params))
+                    .unwrap_or_default();
+                match dispatch_tool(&mut cache, name, &args, &caller) {
                     Ok(payload) => json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -242,7 +242,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "memory_append",
-            "description": "Append an explicit handoff, decision, or note to project memory (never overwrites).",
+            "description": "Append an explicit handoff, decision, or note to project memory (never overwrites). Notes are stored in a dedicated manual session (`rem~...`) whose actual `session_id` is returned; `memory_read(session_id=S)` continues to read the provider transcript, while `memory_read(thread_id)` includes associated notes.",
             "annotations": { "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
@@ -250,7 +250,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "content": { "type": "string" },
                     "role": { "type": "string", "enum": ["handoff", "decision", "note"], "default": "handoff" },
-                    "session_id": { "type": "string" },
+                    "session_id": { "type": "string", "description": "Optional target session ID; provider/custom IDs map to a dedicated `rem~s~...` session, while returned `rem~...` IDs are reused unchanged." },
                     "thread_id": { "type": "string" },
                     "agent": { "type": "string", "default": "agent" },
                     "title": { "type": "string" },
@@ -312,22 +312,219 @@ fn get_or_open<'a>(
     Ok(entry)
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CallerIdentity {
+    session_id: Option<String>,
+    thread_id: Option<String>,
+}
+
 /// Resolve per call: a long-lived server can span a /clear or provider handoff.
-fn caller_session(params: &Value) -> Option<String> {
-    // Codex's native thread ID is the session ID in its rollout.
+fn resolve_caller(params: &Value) -> CallerIdentity {
+    // Codex's native thread ID is the session ID in its rollout (shared server: per-call only).
     if let Some(id) = params["_meta"]["threadId"]
         .as_str()
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
-        return Some(id.to_owned());
+        return CallerIdentity {
+            session_id: Some(id.to_owned()),
+            thread_id: None,
+        };
     }
-    let env_id = |key| env::var(key).ok().filter(|s| !s.trim().is_empty());
+    let env_id = |key| {
+        env::var(key)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let thread_id = env_id("T3CODE_THREAD_ID");
     if let Some(id) = env_id("CLAUDE_CODE_SESSION_ID") {
-        return claude_live_session().or(Some(id));
+        return CallerIdentity {
+            session_id: claude_live_session().or(Some(id)),
+            thread_id,
+        };
     }
-    let thread = env_id("T3CODE_THREAD_ID")?;
-    let home = PathBuf::from(env::var_os("HOME")?);
-    crate::t3::active_session(&crate::t3::state_db_path(&home), &thread)
+    let session_id = thread_id.as_deref().and_then(|thread| {
+        let home = PathBuf::from(env::var_os("HOME")?);
+        crate::t3::active_session(&crate::t3::state_db_path(&home), thread)
+    });
+    CallerIdentity {
+        session_id,
+        thread_id,
+    }
+}
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn escape_manual_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            ':' => out.push_str("%3A"),
+            '~' => out.push_str("%7E"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_manual_component(s: &str) -> Option<String> {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b':' | b'~' => return None,
+            b'%' => {
+                match s.get(i + 1..i + 3)? {
+                    "25" => out.push('%'),
+                    "3A" => out.push(':'),
+                    "7E" => out.push('~'),
+                    _ => return None,
+                }
+                i += 3;
+            }
+            _ => {
+                let ch = s[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+enum CanonicalManualId {
+    Session(String),
+    Thread(String),
+    Daily,
+}
+
+fn parse_canonical_manual_id(s: &str) -> Option<CanonicalManualId> {
+    if let Some(rest) = s.strip_prefix("rem~s~") {
+        return unescape_manual_component(rest).map(CanonicalManualId::Session);
+    }
+    if let Some(rest) = s.strip_prefix("rem~t~") {
+        return unescape_manual_component(rest).map(CanonicalManualId::Thread);
+    }
+    if let Some(rest) = s.strip_prefix("rem~d~") {
+        let (day, branch) = rest.split_once('~')?;
+        let parsed: i64 = day.parse().ok()?;
+        if parsed.to_string() != day {
+            return None;
+        }
+        unescape_manual_component(branch)?;
+        return Some(CanonicalManualId::Daily);
+    }
+    None
+}
+
+struct ManualTarget {
+    session_id: String,
+    parent_session_id: Option<String>,
+    explicit_thread_id: Option<String>,
+    fallback_thread_id: Option<String>,
+}
+
+fn resolve_manual_target(
+    arg_sid: Option<&str>,
+    arg_thread: Option<&str>,
+    caller: &CallerIdentity,
+    branch: Option<&str>,
+    day_bucket: i64,
+) -> Result<ManualTarget, String> {
+    let caller_thread_for = |target_sid: &str| {
+        (caller.session_id.as_deref() == Some(target_sid))
+            .then(|| caller.thread_id.clone())
+            .flatten()
+    };
+
+    if let Some(s) = arg_sid {
+        if let Some(kind) = parse_canonical_manual_id(s) {
+            return match kind {
+                CanonicalManualId::Session(parent) => Ok(ManualTarget {
+                    session_id: s.to_owned(),
+                    fallback_thread_id: caller_thread_for(&parent),
+                    parent_session_id: Some(parent),
+                    explicit_thread_id: arg_thread.map(str::to_owned),
+                }),
+                CanonicalManualId::Thread(embedded) => {
+                    if let Some(t) = arg_thread {
+                        if t != embedded {
+                            return Err(format!(
+                                "manual session '{s}' belongs to thread '{embedded}'; refusing to reassign to '{t}'"
+                            ));
+                        }
+                    }
+                    Ok(ManualTarget {
+                        session_id: s.to_owned(),
+                        parent_session_id: None,
+                        explicit_thread_id: arg_thread.map(str::to_owned),
+                        fallback_thread_id: Some(embedded),
+                    })
+                }
+                CanonicalManualId::Daily => Ok(ManualTarget {
+                    session_id: s.to_owned(),
+                    parent_session_id: None,
+                    explicit_thread_id: arg_thread.map(str::to_owned),
+                    fallback_thread_id: None,
+                }),
+            };
+        }
+        return Ok(ManualTarget {
+            session_id: format!("rem~s~{}", escape_manual_component(s)),
+            fallback_thread_id: caller_thread_for(s),
+            parent_session_id: Some(s.to_owned()),
+            explicit_thread_id: arg_thread.map(str::to_owned),
+        });
+    }
+
+    if let Some(t) = arg_thread {
+        return Ok(ManualTarget {
+            session_id: format!("rem~t~{}", escape_manual_component(t)),
+            parent_session_id: None,
+            explicit_thread_id: Some(t.to_owned()),
+            fallback_thread_id: None,
+        });
+    }
+
+    if let Some(csid) = caller.session_id.as_deref() {
+        return Ok(ManualTarget {
+            session_id: format!("rem~s~{}", escape_manual_component(csid)),
+            parent_session_id: Some(csid.to_owned()),
+            explicit_thread_id: None,
+            fallback_thread_id: caller.thread_id.clone(),
+        });
+    }
+
+    if let Some(tid) = caller.thread_id.as_deref() {
+        return Ok(ManualTarget {
+            session_id: format!("rem~t~{}", escape_manual_component(tid)),
+            parent_session_id: None,
+            explicit_thread_id: None,
+            fallback_thread_id: Some(tid.to_owned()),
+        });
+    }
+
+    let branch_name = branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local");
+    Ok(ManualTarget {
+        session_id: format!(
+            "rem~d~{day_bucket}~{}",
+            escape_manual_component(branch_name)
+        ),
+        parent_session_id: None,
+        explicit_thread_id: None,
+        fallback_thread_id: None,
+    })
 }
 
 #[cfg(unix)]
@@ -351,7 +548,7 @@ fn dispatch_tool(
     cache: &mut ProjectCache,
     name: &str,
     args: &Value,
-    caller: Option<&str>,
+    caller: &CallerIdentity,
 ) -> Result<String, String> {
     let sync_mode = match args.get("sync").and_then(Value::as_bool) {
         Some(false) => SyncMode::Skip,
@@ -394,22 +591,23 @@ fn dispatch_tool(
                 .and_then(Value::as_f64)
                 .map(|h| now_ms() - (h * 3_600_000.0) as i64);
             let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(15);
+            let exclude_session = caller.session_id.as_deref();
             let hits = entry
                 .store
-                .search(query, branch, role, file, since_ms, caller, limit)?;
+                .search(query, branch, role, file, since_ms, exclude_session, limit)?;
             // Antigravity and adopted sessions have no local branch, so `branch` silently hides them.
             let branch_hid_matches = hits.is_empty()
                 && branch.is_some()
                 && !entry
                     .store
-                    .search(query, None, role, file, since_ms, caller, 1)?
+                    .search(query, None, role, file, since_ms, exclude_session, 1)?
                     .is_empty();
             let mut out = json!({
                 "db_path": entry.ctx.db_path,
                 "query": query,
                 "hits": hits
             });
-            if let Some(sid) = caller {
+            if let Some(sid) = exclude_session {
                 out["excluded_session"] = json!(sid);
             }
             if branch_hid_matches {
@@ -502,23 +700,20 @@ fn dispatch_tool(
                 .ok_or("missing required argument: content")?;
             let entry = get_or_open(cache, args, SyncMode::Skip)?;
             entry.ctx.refresh_git_head();
-            let role = args
-                .get("role")
-                .and_then(Value::as_str)
-                .unwrap_or("handoff");
-            let agent = args.get("agent").and_then(Value::as_str).unwrap_or("agent");
-            let title = args.get("title").and_then(Value::as_str);
+            let role = opt_str(args, "role").unwrap_or("handoff");
+            let agent = opt_str(args, "agent").unwrap_or("agent");
+            let title = opt_str(args, "title");
+            let arg_sid = opt_str(args, "session_id");
+            let arg_thread = opt_str(args, "thread_id");
             let ts = now_ms();
             let day_bucket = ts / 86_400_000;
-            let default_sid = format!(
-                "manual-{}-{}",
-                entry.ctx.branch.as_deref().unwrap_or("local"),
-                day_bucket
-            );
-            let session_id = args
-                .get("session_id")
-                .and_then(Value::as_str)
-                .unwrap_or(&default_sid);
+            let target = resolve_manual_target(
+                arg_sid,
+                arg_thread,
+                caller,
+                entry.ctx.branch.as_deref(),
+                day_bucket,
+            )?;
 
             let files_joined = args
                 .get("files_touched")
@@ -531,33 +726,31 @@ fn dispatch_tool(
                 })
                 .filter(|s| !s.is_empty());
 
-            entry.store.upsert_session(
-                session_id,
-                args.get("thread_id").and_then(Value::as_str),
+            let (seq, resolved_thread_id) = entry.store.append_manual_event(
+                &target.session_id,
+                target.parent_session_id.as_deref(),
+                target.explicit_thread_id.as_deref(),
+                target.fallback_thread_id.as_deref(),
                 agent,
                 entry.ctx.branch.as_deref(),
                 entry.ctx.git_sha.as_deref(),
                 ts,
                 title,
-                title.is_some(),
-            )?;
-            let seq = entry.store.append_event(
-                session_id,
-                None,
-                ts,
                 role,
-                None,
                 content,
                 files_joined.as_deref(),
             )?;
 
-            let out = json!({
+            let mut out = json!({
                 "ok": true,
                 "db_path": entry.ctx.db_path,
-                "session_id": session_id,
+                "session_id": target.session_id,
                 "seq": seq,
                 "role": role
             });
+            if let Some(tid) = resolved_thread_id {
+                out["thread_id"] = json!(tid);
+            }
             serde_json::to_string(&out).map_err(|e| e.to_string())
         }
         other => Err(format!("unknown tool: {other}")),
@@ -572,7 +765,9 @@ mod tests {
     fn codex_metadata_identifies_each_caller_on_a_shared_server() {
         for id in ["first", "second"] {
             let params = json!({"_meta": {"threadId": id}, "arguments": {"thread_id": "other"}});
-            assert_eq!(caller_session(&params).as_deref(), Some(id));
+            let caller = resolve_caller(&params);
+            assert_eq!(caller.session_id.as_deref(), Some(id));
+            assert_eq!(caller.thread_id, None);
         }
     }
 
@@ -585,9 +780,9 @@ mod tests {
             .upsert_session("ag-1", Some("t-1"), "antigravity", None, None, 1000, None, false)
             .unwrap();
         store
-            .append_event(
+            .insert_event(
                 "ag-1",
-                Some(0),
+                0,
                 1001,
                 "tool_result",
                 None,
@@ -596,9 +791,9 @@ mod tests {
             )
             .unwrap();
         store
-            .append_event(
+            .insert_event(
                 "ag-1",
-                Some(1),
+                1,
                 1002,
                 "decision",
                 None,
@@ -616,12 +811,13 @@ mod tests {
             },
         );
         let dir_s = dir.to_string_lossy().to_string();
+        let no_caller = CallerIdentity::default();
         let mut call = |name: &str, extra: Value| {
             let mut args = json!({"project_dir": dir_s, "sync": false});
             args.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            dispatch_tool(&mut cache, name, &args, None)
+            dispatch_tool(&mut cache, name, &args, &no_caller)
         };
 
         // A branch filter hides Antigravity (branch=NULL) sessions; the hint says so.
@@ -663,12 +859,16 @@ mod tests {
         assert!(sql_err.contains("sessions("));
 
         // If the only matching session is the caller itself, branch_hid_matches stays quiet.
+        let self_caller = CallerIdentity {
+            session_id: Some("ag-1".into()),
+            thread_id: None,
+        };
         let self_only: Value = serde_json::from_str(
             &dispatch_tool(
                 &mut cache,
                 "memory_search",
                 &json!({"project_dir": dir_s, "sync": false, "query": "OOM", "branch": "main"}),
-                Some("ag-1"),
+                &self_caller,
             )
             .unwrap(),
         )
@@ -712,9 +912,9 @@ mod tests {
         // 33 tool results, then a long roadmap answer at seq 33.
         for seq in 0..33 {
             store
-                .append_event(
+                .insert_event(
                     "s1",
-                    Some(seq),
+                    seq,
                     1000 + seq,
                     "tool_result",
                     None,
@@ -725,12 +925,12 @@ mod tests {
         }
         let roadmap = format!("roadmap {}", "y".repeat(6000));
         store
-            .append_event("s1", Some(33), 2000, "assistant", None, &roadmap, None)
+            .insert_event("s1", 33, 2000, "assistant", None, &roadmap, None)
             .unwrap();
         store
-            .append_event(
+            .insert_event(
                 "s1:subagent:a",
-                Some(0),
+                0,
                 2001,
                 "assistant",
                 None,
@@ -748,12 +948,14 @@ mod tests {
             },
         );
         let dir_s = dir.to_string_lossy().to_string();
+        let no_caller = CallerIdentity::default();
         let mut call = |name: &str, extra: Value| -> Value {
             let mut args = json!({"project_dir": dir_s, "sync": false});
             args.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            serde_json::from_str(&dispatch_tool(&mut cache, name, &args, None).unwrap()).unwrap()
+            serde_json::from_str(&dispatch_tool(&mut cache, name, &args, &no_caller).unwrap())
+                .unwrap()
         };
 
         // Roles filter before the page limit, so prose past raw seq 20 is reached, uncapped.
@@ -826,12 +1028,16 @@ mod tests {
         assert!(hits.get("excluded_session").is_none());
 
         // Caller exclusion reports excluded_session and keeps subagents searchable.
+        let s1_caller = CallerIdentity {
+            session_id: Some("s1".into()),
+            thread_id: None,
+        };
         let excluded: Value = serde_json::from_str(
             &dispatch_tool(
                 &mut cache,
                 "memory_search",
                 &json!({"project_dir": dir_s, "sync": false, "query": "roadmap"}),
-                Some("s1"),
+                &s1_caller,
             )
             .unwrap(),
         )
@@ -851,10 +1057,259 @@ mod tests {
             .upsert_session("echo", None, "claude-code", None, None, 3000, None, false)
             .unwrap();
         store
-            .append_event("echo", Some(0), 3000, "tool_result", None, &raw_text, None)
+            .insert_event("echo", 0, 3000, "tool_result", None, &raw_text, None)
             .unwrap();
         let echo_hits = store.search("db_path", None, None, None, None, None, 10).unwrap();
         assert!(echo_hits.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_append_isolates_threads_callers_round_trips_and_protects_ownership() {
+        let dir = env::temp_dir().join(format!("rem-mcp-append-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("rem.db")).unwrap();
+        store
+            .upsert_session("codex-a", Some("t-codex-a"), "codex", Some("main"), None, 1000, None, false)
+            .unwrap();
+        store
+            .insert_event("codex-a", 0, 1001, "user", None, "codex turn 0", None)
+            .unwrap();
+
+        let mut cache = ProjectCache::new();
+        cache.insert(
+            dir.clone(),
+            CachedProject {
+                ctx: ProjectContext::resolve(Some(&dir)).unwrap(),
+                store,
+                last_sync: Some(Instant::now()),
+            },
+        );
+        let dir_s = dir.to_string_lossy().to_string();
+        let call_with = |cache: &mut ProjectCache,
+                         name: &str,
+                         extra: Value,
+                         caller: &CallerIdentity|
+         -> Result<Value, String> {
+            let mut args = json!({"project_dir": dir_s, "sync": false});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            dispatch_tool(cache, name, &args, caller)
+                .map(|raw| serde_json::from_str(&raw).unwrap())
+        };
+        let no_caller = CallerIdentity::default();
+
+        // Two explicit threads on the same branch/day stay isolated.
+        let r1 = call_with(
+            &mut cache,
+            "memory_append",
+            json!({"content": "thread one decision", "role": "decision", "thread_id": "t-1"}),
+            &no_caller,
+        )
+        .unwrap();
+        let r2 = call_with(
+            &mut cache,
+            "memory_append",
+            json!({"content": "thread two decision", "role": "decision", "thread_id": "t-2"}),
+            &no_caller,
+        )
+        .unwrap();
+        assert_eq!(r1["session_id"], "rem~t~t-1");
+        assert_eq!(r2["session_id"], "rem~t~t-2");
+        assert_eq!(r1["seq"], 0);
+        assert_eq!(r2["seq"], 0);
+
+        let t1_read =
+            call_with(&mut cache, "memory_read", json!({"thread_id": "t-1"}), &no_caller).unwrap();
+        let t2_read =
+            call_with(&mut cache, "memory_read", json!({"thread_id": "t-2"}), &no_caller).unwrap();
+        assert_eq!(t1_read["events"].as_array().unwrap().len(), 1);
+        assert_eq!(t1_read["events"][0]["content"], "thread one decision");
+        assert_eq!(t2_read["events"].as_array().unwrap().len(), 1);
+        assert_eq!(t2_read["events"][0]["content"], "thread two decision");
+
+        // Two Codex callers on a shared server get separate manual sessions; codex-a inherits its thread,
+        // while unsynced codex-b starts unthreaded and fills thread_id on a later append after sync.
+        let caller_a = CallerIdentity { session_id: Some("codex-a".into()), thread_id: None };
+        let caller_b = CallerIdentity { session_id: Some("codex-b".into()), thread_id: None };
+        let ra = call_with(
+            &mut cache,
+            "memory_append",
+            json!({"content": "note from codex-a"}),
+            &caller_a,
+        )
+        .unwrap();
+        let rb0 = call_with(
+            &mut cache,
+            "memory_append",
+            json!({"content": "early note from codex-b"}),
+            &caller_b,
+        )
+        .unwrap();
+        assert_eq!(ra["session_id"], "rem~s~codex-a");
+        assert_eq!(ra["thread_id"], "t-codex-a");
+        assert_eq!(rb0["session_id"], "rem~s~codex-b");
+        assert!(rb0.get("thread_id").is_none());
+
+        // Provider codex-a transcript stays untouched under its original ID; thread read includes both.
+        let codex_a_transcript = call_with(
+            &mut cache,
+            "memory_read",
+            json!({"session_id": "codex-a"}),
+            &no_caller,
+        )
+        .unwrap();
+        assert_eq!(codex_a_transcript["events"].as_array().unwrap().len(), 1);
+        assert_eq!(codex_a_transcript["events"][0]["content"], "codex turn 0");
+        let codex_a_thread = call_with(
+            &mut cache,
+            "memory_read",
+            json!({"thread_id": "t-codex-a"}),
+            &no_caller,
+        )
+        .unwrap();
+        assert_eq!(codex_a_thread["events"].as_array().unwrap().len(), 2);
+
+        // Once codex-b is synced with a thread_id, a subsequent append fills the NULL thread_id.
+        cache
+            .get_mut(&dir)
+            .unwrap()
+            .store
+            .upsert_session("codex-b", Some("t-codex-b"), "codex", Some("main"), None, 1002, None, false)
+            .unwrap();
+        let rb1 = call_with(
+            &mut cache,
+            "memory_append",
+            json!({"content": "later note from codex-b"}),
+            &caller_b,
+        )
+        .unwrap();
+        assert_eq!(rb1["session_id"], "rem~s~codex-b");
+        assert_eq!(rb1["seq"], 1);
+        assert_eq!(rb1["thread_id"], "t-codex-b");
+
+        // Round-tripping returned manual IDs reuses them unchanged; conflicting thread reassignment fails atomically.
+        let rt = call_with(
+            &mut cache,
+            "memory_append",
+            json!({"content": "second note for codex-a", "session_id": "rem~s~codex-a"}),
+            &no_caller,
+        )
+        .unwrap();
+        assert_eq!(rt["session_id"], "rem~s~codex-a");
+        assert_eq!(rt["seq"], 1);
+        assert_eq!(rt["thread_id"], "t-codex-a");
+
+        let conflict_err = call_with(
+            &mut cache,
+            "memory_append",
+            json!({"content": "hijack attempt", "session_id": "rem~s~codex-a", "thread_id": "t-hijack"}),
+            &no_caller,
+        )
+        .unwrap_err();
+        assert!(conflict_err.contains("refusing to reassign"));
+        let check_a = call_with(
+            &mut cache,
+            "memory_read",
+            json!({"session_id": "rem~s~codex-a"}),
+            &no_caller,
+        )
+        .unwrap();
+        assert_eq!(check_a["events"].as_array().unwrap().len(), 2);
+        let hijack_read = call_with(
+            &mut cache,
+            "memory_read",
+            json!({"thread_id": "t-hijack"}),
+            &no_caller,
+        )
+        .unwrap();
+        assert!(hijack_read["events"].as_array().unwrap().is_empty());
+
+        // Passing a canonical rem~t~... ID with a mismatched thread_id is rejected even before creation.
+        let mismatch_err = call_with(
+            &mut cache,
+            "memory_append",
+            json!({"content": "bad", "session_id": "rem~t~fresh-1", "thread_id": "fresh-2"}),
+            &no_caller,
+        )
+        .unwrap_err();
+        assert!(mismatch_err.contains("refusing to reassign"));
+
+        // Colon-containing T3 thread IDs (with % and ~) encode reversibly without ':' and preserve adopted origin.
+        let weird_tid = "mcp:launch:abc%1~2";
+        let t3_only = CallerIdentity { session_id: None, thread_id: Some(weird_tid.into()) };
+        let rc = call_with(
+            &mut cache,
+            "memory_append",
+            json!({"content": "adopted colon thread handoff", "session_id": "   ", "thread_id": "  "}),
+            &t3_only,
+        )
+        .unwrap();
+        let colon_sid = rc["session_id"].as_str().unwrap().to_owned();
+        assert_eq!(colon_sid, "rem~t~mcp%3Alaunch%3Aabc%251%7E2");
+        assert!(!colon_sid.contains(':'));
+        assert_eq!(rc["thread_id"], weird_tid);
+        let rc2 = call_with(
+            &mut cache,
+            "memory_append",
+            json!({"content": "roundtrip colon thread", "session_id": colon_sid}),
+            &no_caller,
+        )
+        .unwrap();
+        assert_eq!(rc2["session_id"], colon_sid);
+        assert_eq!(rc2["seq"], 1);
+        assert_eq!(rc2["thread_id"], weird_tid);
+
+        cache
+            .get_mut(&dir)
+            .unwrap()
+            .store
+            .conn()
+            .execute(
+                "INSERT INTO adopted_threads (thread_id, origin_root) VALUES (?1, '/work/other')",
+                [weird_tid],
+            )
+            .unwrap();
+        let listed = call_with(
+            &mut cache,
+            "memory_list_sessions",
+            json!({"thread_id": weird_tid}),
+            &no_caller,
+        )
+        .unwrap();
+        assert_eq!(listed["sessions"][0]["origin"], "/work/other");
+        let searched = call_with(
+            &mut cache,
+            "memory_search",
+            json!({"query": "adopted colon thread"}),
+            &no_caller,
+        )
+        .unwrap();
+        assert_eq!(searched["hits"][0]["origin"], "/work/other");
+
+        // Threadless fallback uses rem~d~{day}~{branch} with no thread_id and round-trips cleanly.
+        let rd = call_with(
+            &mut cache,
+            "memory_append",
+            json!({"content": "anonymous daily note"}),
+            &no_caller,
+        )
+        .unwrap();
+        let daily_sid = rd["session_id"].as_str().unwrap().to_owned();
+        assert!(daily_sid.starts_with("rem~d~"));
+        assert!(!daily_sid.contains(':'));
+        assert!(rd.get("thread_id").is_none());
+        let rd2 = call_with(
+            &mut cache,
+            "memory_append",
+            json!({"content": "second daily note", "session_id": daily_sid}),
+            &no_caller,
+        )
+        .unwrap();
+        assert_eq!(rd2["session_id"], daily_sid);
+        assert_eq!(rd2["seq"], 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

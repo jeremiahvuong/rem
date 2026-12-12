@@ -7,9 +7,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAX_EVENT_CHARS: usize = 32_768;
+pub const MANUAL_SESSION_PREFIX: &str = "rem~";
 const DEFAULT_READ_EVENTS: i64 = 21;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const SCHEMA_VERSION: i64 = 3;
+
+pub fn is_manual_session_id(session_id: &str) -> bool {
+    session_id.starts_with(MANUAL_SESSION_PREFIX)
+}
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -344,10 +349,60 @@ impl Store {
         Ok(())
     }
 
+    fn session_thread_id(&self, session_id: &str) -> Result<Option<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT thread_id FROM sessions WHERE session_id = ?1")
+            .map_err(|e| format!("session_thread_id prepare failed: {e}"))?;
+        match stmt.query_row(params![session_id], |r| r.get::<_, Option<String>>(0)) {
+            Ok(tid) => Ok(tid),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(format!("session_thread_id failed: {e}")),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_event(
+        &self,
+        session_id: &str,
+        seq: i64,
+        ts: i64,
+        role: &str,
+        tool_name: Option<&str>,
+        raw_content: &str,
+        files_touched: Option<&str>,
+    ) -> Result<bool, String> {
+        if is_manual_session_id(session_id) {
+            return Err(format!(
+                "refusing to insert transcript event into reserved manual session '{session_id}'"
+            ));
+        }
+        let content = sanitize_content_cow(raw_content);
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "INSERT INTO events (session_id, seq, ts, role, tool_name, content, files_touched)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(session_id, seq) DO NOTHING",
+            )
+            .map_err(|e| format!("insert_event prepare failed: {e}"))?;
+        let rows = stmt
+            .execute(params![
+                session_id,
+                seq,
+                ts,
+                role,
+                tool_name,
+                content.as_ref(),
+                files_touched
+            ])
+            .map_err(|e| format!("insert_event failed: {e}"))?;
+        Ok(rows == 1)
+    }
+
     pub fn append_event(
         &self,
         session_id: &str,
-        seq: Option<i64>,
         ts: i64,
         role: &str,
         tool_name: Option<&str>,
@@ -355,28 +410,6 @@ impl Store {
         files_touched: Option<&str>,
     ) -> Result<i64, String> {
         let content = sanitize_content_cow(raw_content);
-
-        if let Some(explicit_seq) = seq {
-            let mut stmt = self
-                .conn
-                .prepare_cached(
-                    "INSERT OR IGNORE INTO events (session_id, seq, ts, role, tool_name, content, files_touched)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                )
-                .map_err(|e| format!("append_event prepare failed: {e}"))?;
-            stmt.execute(params![
-                session_id,
-                explicit_seq,
-                ts,
-                role,
-                tool_name,
-                content.as_ref(),
-                files_touched
-            ])
-            .map_err(|e| format!("append_event failed: {e}"))?;
-            return Ok(explicit_seq);
-        }
-
         // Single-statement INSERT ... SELECT MAX(seq)+1 is atomic under SQLite's writer serialization.
         let mut stmt = self
             .conn
@@ -395,6 +428,78 @@ impl Store {
             |r| r.get::<_, i64>(0),
         )
         .map_err(|e| format!("append_event failed: {e}"))
+    }
+
+    /// Atomically validate thread ownership, upsert a manual session, and append a manual event.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_manual_event(
+        &self,
+        session_id: &str,
+        parent_session_id: Option<&str>,
+        explicit_thread_id: Option<&str>,
+        fallback_thread_id: Option<&str>,
+        agent: &str,
+        branch: Option<&str>,
+        git_sha: Option<&str>,
+        ts: i64,
+        title: Option<&str>,
+        role: &str,
+        raw_content: &str,
+        files_touched: Option<&str>,
+    ) -> Result<(i64, Option<String>), String> {
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("begin manual append tx failed: {e}"))?;
+
+        let result: Result<(i64, Option<String>), String> = (|| {
+            let existing_thread = self.session_thread_id(session_id)?;
+            if let (Some(old), Some(new)) = (existing_thread.as_deref(), explicit_thread_id) {
+                if old != new {
+                    return Err(format!(
+                        "manual session '{session_id}' already belongs to thread '{old}'; refusing to reassign to '{new}'"
+                    ));
+                }
+            }
+
+            let resolved_thread = if let Some(t) = explicit_thread_id {
+                Some(t.to_owned())
+            } else if let Some(t) = existing_thread {
+                Some(t)
+            } else if let Some(t) = fallback_thread_id {
+                Some(t.to_owned())
+            } else if let Some(parent) = parent_session_id {
+                self.session_thread_id(parent)?
+            } else {
+                None
+            };
+
+            self.upsert_session(
+                session_id,
+                resolved_thread.as_deref(),
+                agent,
+                branch,
+                git_sha,
+                ts,
+                title,
+                title.is_some(),
+            )?;
+            let seq = self.append_event(session_id, ts, role, None, raw_content, files_touched)?;
+            Ok((seq, resolved_thread))
+        })();
+
+        match result {
+            Ok(res) => {
+                if let Err(e) = self.conn.execute_batch("COMMIT") {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    return Err(format!("commit manual append tx failed: {e}"));
+                }
+                Ok(res)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
     }
 
     pub fn list_sessions(
@@ -1041,7 +1146,6 @@ mod tests {
         let s0 = store
             .append_event(
                 "sess-1",
-                None,
                 1001,
                 "assistant",
                 None,
@@ -1052,7 +1156,6 @@ mod tests {
         let s1 = store
             .append_event(
                 "sess-1",
-                None,
                 1002,
                 "handoff",
                 None,
@@ -1197,7 +1300,7 @@ mod tests {
                 .upsert_session(sid, tid, "claude-code", Some("main"), None, ts, None, false)
                 .unwrap();
             store
-                .append_event(sid, Some(0), ts, "assistant", None, "sharedterm", None)
+                .insert_event(sid, 0, ts, "assistant", None, "sharedterm", None)
                 .unwrap();
         }
         store
@@ -1256,9 +1359,9 @@ mod tests {
             )
             .unwrap();
         store
-            .append_event(
+            .insert_event(
                 "s1",
-                Some(0),
+                0,
                 1001,
                 "tool_call",
                 Some("mcp__rem__memory_append"),
@@ -1267,9 +1370,9 @@ mod tests {
             )
             .unwrap();
         store
-            .append_event(
+            .insert_event(
                 "s1",
-                Some(1),
+                1,
                 1002,
                 "tool_result",
                 None,
@@ -1278,9 +1381,9 @@ mod tests {
             )
             .unwrap();
         store
-            .append_event(
+            .insert_event(
                 "s1",
-                Some(2),
+                2,
                 1003,
                 "decision",
                 None,
@@ -1291,9 +1394,9 @@ mod tests {
 
         // Antigravity pretty-prints rem results; another server's memory tool is not rem.
         store
-            .append_event(
+            .insert_event(
                 "s1",
-                Some(3),
+                3,
                 1004,
                 "tool_result",
                 None,
@@ -1302,9 +1405,9 @@ mod tests {
             )
             .unwrap();
         store
-            .append_event(
+            .insert_event(
                 "s1",
-                Some(4),
+                4,
                 1005,
                 "tool_call",
                 Some("mcp__memory__create_entities"),
@@ -1314,9 +1417,9 @@ mod tests {
             .unwrap();
         // Codex wraps the call in an `exec` script and the result in its script output.
         store
-            .append_event(
+            .insert_event(
                 "s1",
-                Some(5),
+                5,
                 1006,
                 "tool_call",
                 Some("exec"),
@@ -1325,9 +1428,9 @@ mod tests {
             )
             .unwrap();
         store
-            .append_event(
+            .insert_event(
                 "s1",
-                Some(6),
+                6,
                 1007,
                 "tool_result",
                 None,
@@ -1399,9 +1502,9 @@ mod tests {
         ];
         for (seq, content) in calls.iter().enumerate() {
             store
-                .append_event(
+                .insert_event(
                     "s",
-                    Some(seq as i64),
+                    seq as i64,
                     seq as i64,
                     "tool_call",
                     Some("call_mcp_tool"),
@@ -1430,7 +1533,7 @@ mod tests {
                 .upsert_session(sid, None, "claude-code", None, None, 1000, None, false)
                 .unwrap();
             store
-                .append_event(sid, Some(0), 1000, "user", None, "roadmap", None)
+                .insert_event(sid, 0, 1000, "user", None, "roadmap", None)
                 .unwrap();
         }
         let ids = |exclude| -> Vec<String> {
@@ -1459,9 +1562,9 @@ mod tests {
             .upsert_session("s1", None, "claude", Some("main"), None, 1000, None, false)
             .unwrap();
         store
-            .append_event(
+            .insert_event(
                 "s1",
-                Some(0),
+                0,
                 1001,
                 "decision",
                 None,
@@ -1489,6 +1592,80 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].role, "decision");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn insert_event_reports_actual_insert_and_rejects_reserved_manual_namespace() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store
+            .upsert_session("s1", None, "claude-code", None, None, 1000, None, false)
+            .unwrap();
+        assert!(store
+            .insert_event("s1", 0, 1001, "user", None, "first", None)
+            .unwrap());
+        assert!(!store
+            .insert_event("s1", 0, 1002, "user", None, "duplicate", None)
+            .unwrap());
+        let events = store.read_session("s1", 0, Some(10), 4096, &[]).unwrap().events;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].content, "first");
+
+        let err = store
+            .insert_event("rem~s~s1", 0, 1003, "user", None, "reserved", None)
+            .unwrap_err();
+        assert!(err.contains("reserved manual session"));
+    }
+
+    #[test]
+    fn concurrent_manual_appends_allocate_distinct_seqs() {
+        let path = env::temp_dir().join(format!("rem-concurrent-manual-{}.db", now_ms()));
+        let _init = Store::open(&path).unwrap();
+
+        let p1 = path.clone();
+        let p2 = path.clone();
+        let worker = |db_path: PathBuf, tag: &'static str| {
+            std::thread::spawn(move || {
+                let store = Store::open(&db_path).unwrap();
+                let mut seqs = Vec::new();
+                for i in 0..10 {
+                    let (seq, tid) = store
+                        .append_manual_event(
+                            "rem~s~shared",
+                            None,
+                            Some("thread-shared"),
+                            None,
+                            "agent",
+                            Some("main"),
+                            None,
+                            1000 + i,
+                            None,
+                            "note",
+                            &format!("{tag}-{i}"),
+                            None,
+                        )
+                        .unwrap();
+                    assert_eq!(tid.as_deref(), Some("thread-shared"));
+                    seqs.push(seq);
+                }
+                seqs
+            })
+        };
+
+        let mut all_seqs = worker(p1, "a").join().unwrap();
+        all_seqs.extend(worker(p2, "b").join().unwrap());
+        all_seqs.sort_unstable();
+        assert_eq!(all_seqs, (0..20).collect::<Vec<_>>());
+
+        let store = Store::open(&path).unwrap();
+        let events = store
+            .read_session("rem~s~shared", 0, Some(30), 4096, &[])
+            .unwrap()
+            .events;
+        assert_eq!(events.len(), 20);
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

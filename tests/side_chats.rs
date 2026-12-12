@@ -89,7 +89,7 @@ fn replay_recovers_a_previously_skipped_turn_without_duplicating_the_next_one() 
         "INSERT INTO sessions(session_id, agent, started_at, updated_at) VALUES ('one', 'codex', 1, 3);
          INSERT INTO events(session_id, seq, ts, role, content) VALUES
             ('one', 0, 1, 'user', 'A'), ('one', 1, 2, 'note', 'note'), ('one', 2, 3, 'user', 'C');
-         PRAGMA user_version = 3;",
+         DROP TABLE legacy_cursors;",
     ).unwrap();
     rollout(
         &home,
@@ -105,6 +105,86 @@ fn replay_recovers_a_previously_skipped_turn_without_duplicating_the_next_one() 
     rollout(&home, "one", "project", &[("user", "D")]);
     drop(sync(&home, "sync"));
     assert_eq!(contents(&db), ["A", "note", "C", "B", "D"]);
+    drop(db);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn higher_schema_version_without_transcript_tables_upgrades_once() {
+    let home = std::env::temp_dir().join(format!("rem-schema-{}", std::process::id()));
+    fs::create_dir_all(home.join("project")).unwrap();
+    let db = Connection::open(home.join("rem.db")).unwrap();
+    db.execute_batch(
+        "PRAGMA user_version = 6;
+         CREATE TABLE db_meta(key TEXT PRIMARY KEY, value TEXT);
+         INSERT INTO db_meta VALUES ('owner', 'project');
+         CREATE TABLE ingest_cursors(file_path TEXT PRIMARY KEY, byte_offset INTEGER,
+                                    mtime_ms INTEGER, next_seq INTEGER);
+         INSERT INTO ingest_cursors VALUES ('empty', 10, 1, -1), ('skipped', 10, 1, 0);",
+    )
+    .unwrap();
+    drop(sync(&home, "init"));
+    let note = call(&home, "one", "memory_append", json!({"content":"early"}));
+    assert_eq!(note["session_id"], "rem~s~one");
+    db.execute("DELETE FROM ingest_cursors", []).unwrap();
+    rollout(&home, "one", "project", &[("user", "first")]);
+    drop(sync(&home, "sync"));
+    drop(sync(&home, "sync"));
+    assert_eq!(contents(&db), ["first"]);
+    let scalar = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(scalar("PRAGMA user_version"), 6);
+    assert_eq!(
+        scalar("SELECT count(*) FROM legacy_cursors WHERE next_seq = 0"),
+        2
+    );
+    assert_eq!(scalar("SELECT count(*) FROM legacy_cursors"), 2);
+    assert_eq!(
+        scalar("SELECT value = 'project' FROM db_meta WHERE key = 'owner'"),
+        1
+    );
+    drop(db);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn upgrade_does_not_claim_another_files_turn_for_a_new_message() {
+    let home = std::env::temp_dir().join(format!("rem-overlap-{}", std::process::id()));
+    fs::create_dir_all(home.join("project")).unwrap();
+    rollout_file(
+        &home,
+        "a",
+        "one",
+        "project",
+        &[("user", "x"), ("user", "ok")],
+    );
+    let db = sync(&home, "init");
+    // V3 advanced b's cursor past z despite the collision with a's first turn.
+    rollout_file(&home, "b", "one", "project", &[("user", "z")]);
+    let b = home.join(".codex/sessions/rollout-b.jsonl");
+    db.execute(
+        "INSERT INTO ingest_cursors VALUES (?1, ?2, 0, 1)",
+        rusqlite::params![b.to_str().unwrap(), b.metadata().unwrap().len()],
+    )
+    .unwrap();
+    db.execute_batch(
+        "DROP TABLE transcript_events;
+         DROP TABLE transcript_files;
+         DROP TABLE legacy_cursors;",
+    )
+    .unwrap();
+    rollout_file(&home, "b", "one", "project", &[("user", "ok")]);
+    drop(sync(&home, "sync"));
+    assert_eq!(contents(&db), ["x", "ok", "ok"]);
+
+    // A brand new file cannot claim a's unbound first turn either.
+    rollout_file(&home, "c", "one", "project", &[("user", "x")]);
+    drop(sync(&home, "sync"));
+    assert_eq!(contents(&db), ["x", "ok", "ok", "x"]);
+    for _ in 0..2 {
+        db.execute("DELETE FROM ingest_cursors", []).unwrap();
+        drop(sync(&home, "sync"));
+        assert_eq!(contents(&db), ["x", "ok", "ok", "x", "z"]);
+    }
     drop(db);
     fs::remove_dir_all(home).unwrap();
 }

@@ -10,7 +10,7 @@ pub const MAX_EVENT_CHARS: usize = 32_768;
 pub const MANUAL_SESSION_PREFIX: &str = "rem~";
 const DEFAULT_READ_EVENTS: i64 = 21;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 3;
 
 pub fn is_manual_session_id(session_id: &str) -> bool {
     session_id.starts_with(MANUAL_SESSION_PREFIX)
@@ -140,6 +140,23 @@ pub struct ReadPage {
     pub next_start: Option<i64>,
 }
 
+// Compare exactly the values that will be persisted, including on legacy replay.
+struct EventPayload<'a> {
+    tool: Option<Cow<'a, str>>,
+    content: Cow<'a, str>,
+    files: Option<Cow<'a, str>>,
+}
+
+impl<'a> EventPayload<'a> {
+    fn new(tool: Option<&'a str>, content: &'a str, files: Option<&'a str>) -> Self {
+        Self {
+            tool: tool.map(redact_secrets_cow),
+            content: sanitize_content_cow(content),
+            files: files.map(redact_secrets_cow),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct DbStats {
     pub sessions: i64,
@@ -153,7 +170,7 @@ pub(crate) struct Transcript<'a> {
     store: &'a Store,
     path: &'a str,
     file_id: Option<i64>,
-    legacy_exhausted: Option<String>,
+    legacy_end: i64,
     pub next_seq: i64,
 }
 
@@ -163,7 +180,7 @@ impl<'a> Transcript<'a> {
             store,
             path,
             file_id: None,
-            legacy_exhausted: None,
+            legacy_end: 0,
             next_seq,
         }
     }
@@ -206,13 +223,23 @@ impl<'a> Transcript<'a> {
                 "INSERT INTO transcript_files(path) VALUES (?1) ON CONFLICT(path) DO NOTHING",
             )?
             .execute([self.path])?;
-            let id = conn
-                .prepare_cached("SELECT id FROM transcript_files WHERE path = ?1")?
-                .query_row([self.path], |r| r.get(0))?;
+            // If all cursors were cleared before upgrading there is no file
+            // history left. Allow best-effort recovery by ordinal in that case.
+            let (id, end) = conn
+                .prepare_cached(
+                    "SELECT id, COALESCE(
+                        (SELECT next_seq FROM legacy_cursors WHERE file_path = ?1),
+                        CASE WHEN EXISTS (SELECT 1 FROM legacy_cursors) THEN 0 END
+                     ) FROM transcript_files WHERE path = ?1",
+                )?
+                .query_row([self.path], |r| {
+                    Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?))
+                })?;
+            self.legacy_end = end.unwrap_or(i64::MAX);
             self.file_id = Some(id);
             id
         };
-        let content = sanitize_content_cow(&text);
+        let payload = EventPayload::new(tool.as_deref(), &text, files.as_deref());
         // Verify the payload because a truncated file can reuse a position. File
         // mtime is a fallback timestamp for all three providers and can change.
         let args = params![
@@ -221,9 +248,9 @@ impl<'a> Transcript<'a> {
             part,
             sid,
             role,
-            tool,
-            content.as_ref(),
-            files
+            payload.tool,
+            payload.content,
+            payload.files
         ];
         let replay: bool = conn
             .prepare_cached(
@@ -239,41 +266,26 @@ impl<'a> Transcript<'a> {
             return Ok(0);
         }
 
-        // V3 recorded only a file-local ordinal. Claim a matching legacy row
-        // once. A legacy note may have displaced a turn or caused it to be
-        // skipped, so never consume the next provider row on a mismatch.
-        let mut legacy = None;
-        if self.legacy_exhausted.as_deref() != Some(sid) {
-            let candidate = conn.prepare_cached(
-                "SELECT e.id, e.role = ?3 AND e.tool_name IS ?4 AND e.content = ?5 AND e.files_touched IS ?6
+        // V3 stored the file ordinal as seq. A note in that slot means the
+        // turn was skipped, even if the next turn has identical content.
+        let legacy = if self.next_seq < self.legacy_end {
+            conn.prepare_cached(
+                "SELECT e.id
                  FROM events e LEFT JOIN transcript_events x ON x.event_id = e.id
-                 WHERE e.session_id = ?1 AND e.seq >= ?2 AND x.event_id IS NULL
-                   AND e.role NOT IN ('note', 'decision', 'handoff')
-                 ORDER BY e.seq LIMIT 1",
-            )?.query_row(
-                params![sid, self.next_seq, role, tool, content.as_ref(), files],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
-            ).optional()?;
-            match candidate {
-                Some((id, true)) => legacy = Some(id),
-                Some((_, false)) => {}
-                // The ordinal only increases and the file transaction holds the writer lock.
-                None => self.legacy_exhausted = Some(sid.to_owned()),
-            }
-        }
+                 WHERE e.session_id = ?1 AND e.seq = ?2 AND x.event_id IS NULL
+                   AND e.role = ?3 AND e.tool_name IS ?4 AND e.content = ?5 AND e.files_touched IS ?6",
+            )?
+            .query_row(
+                params![sid, self.next_seq, role, payload.tool, payload.content, payload.files],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
         let event_id = match legacy {
             Some(id) => id,
-            None => {
-                let (id, _) = self.store.append_content(
-                    sid,
-                    ts,
-                    &role,
-                    tool.as_deref(),
-                    &content,
-                    files.as_deref(),
-                )?;
-                id
-            }
+            None => self.store.append_content(sid, ts, &role, &payload)?.0,
         };
         conn.prepare_cached(
             "INSERT INTO transcript_events(event_id, file_id, position, part) VALUES (?1, ?2, ?3, ?4)",
@@ -320,16 +332,30 @@ impl Store {
     }
 
     fn init_schema(&self) -> Result<(), String> {
-        let ver: i64 = self
-            .conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap_or(0);
-        if ver >= SCHEMA_VERSION {
+        // Other builds have higher user_version values without these tables.
+        // Creating the snapshot and all source metadata commits atomically.
+        let installed = || {
+            self.conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='legacy_cursors')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(|e| format!("checking transcript schema failed: {e}"))
+        };
+        if installed()? {
             return Ok(());
         }
 
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
             .map_err(|e| format!("begin schema migration failed: {e}"))?;
+        // Another process may already have captured the pre-upgrade cursors.
+        if installed()? {
+            return Ok(());
+        }
+        let ver: i64 = tx
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(|e| format!("reading schema version failed: {e}"))?;
         self.conn
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS sessions (
@@ -397,6 +423,11 @@ impl Store {
                     path TEXT NOT NULL UNIQUE
                 );
 
+                CREATE TABLE IF NOT EXISTS legacy_cursors (
+                    file_path TEXT PRIMARY KEY,
+                    next_seq INTEGER NOT NULL
+                ) WITHOUT ROWID;
+
                 CREATE TABLE IF NOT EXISTS transcript_events (
                     event_id INTEGER PRIMARY KEY REFERENCES events(id),
                     file_id INTEGER NOT NULL REFERENCES transcript_files(id),
@@ -447,10 +478,19 @@ impl Store {
             .map_err(|e| format!("creating manual link trigger failed: {e}"))?;
         }
         if ver > 0 {
+            // Snapshot once. Live cursors can be reset or advance on the very
+            // first sync, and a known empty file is different from a lost cursor.
+            tx.execute(
+                "INSERT INTO legacy_cursors SELECT file_path, MAX(next_seq, 0) FROM ingest_cursors",
+                [],
+            )
+            .map_err(|e| format!("saving legacy cursors failed: {e}"))?;
             self.link_unowned_notes()?;
         }
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-            .map_err(|e| format!("updating schema version failed: {e}"))?;
+        if ver < SCHEMA_VERSION {
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .map_err(|e| format!("updating schema version failed: {e}"))?;
+        }
         tx.commit()
             .map_err(|e| format!("committing schema failed: {e}"))
     }
@@ -616,16 +656,10 @@ impl Store {
         raw_content: &str,
         files_touched: Option<&str>,
     ) -> Result<i64, String> {
-        self.append_content(
-            session_id,
-            ts,
-            role,
-            tool_name,
-            &sanitize_content_cow(raw_content),
-            files_touched,
-        )
-        .map(|(_, seq)| seq)
-        .map_err(|e| format!("append_event failed: {e}"))
+        let payload = EventPayload::new(tool_name, raw_content, files_touched);
+        self.append_content(session_id, ts, role, &payload)
+            .map(|(_, seq)| seq)
+            .map_err(|e| format!("append_event failed: {e}"))
     }
 
     fn append_content(
@@ -633,9 +667,7 @@ impl Store {
         session_id: &str,
         ts: i64,
         role: &str,
-        tool_name: Option<&str>,
-        content: &str,
-        files_touched: Option<&str>,
+        payload: &EventPayload<'_>,
     ) -> rusqlite::Result<(i64, i64)> {
         // Single-statement INSERT ... SELECT MAX(seq)+1 is atomic under SQLite's writer serialization.
         let mut stmt = self.conn.prepare_cached(
@@ -648,7 +680,7 @@ impl Store {
              RETURNING id, seq",
         )?;
         stmt.query_row(
-            params![session_id, ts, role, tool_name, content, files_touched],
+            params![session_id, ts, role, payload.tool, payload.content, payload.files],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
     }
@@ -708,15 +740,15 @@ impl Store {
             title.is_some(),
         )?;
         if let Some(parent) = parent_session_id {
-            if explicit_thread_id.is_some() {
-                // Confirming the current inferred owner explicitly pins it too.
+            if explicit_thread_id.is_some() || (unowned && fallback_thread_id.is_some()) {
+                // Only a caller thread actually used to assign ownership pins it.
                 self.conn
                     .execute(
                         "DELETE FROM manual_links WHERE manual_id = ?1",
                         [session_id],
                     )
                     .map_err(|e| format!("pinning manual thread failed: {e}"))?;
-            } else if unowned && fallback_thread_id.is_none() {
+            } else if unowned {
                 self.link_manual(parent, session_id)?;
             }
         }
@@ -1826,6 +1858,116 @@ mod tests {
         assert_eq!(replay.ingest("s1", 0, 1002, [part(), part()]).unwrap(), 0);
         let err = replay.ingest("rem~s~s1", 0, 1003, [part()]).unwrap_err();
         assert!(err.contains("reserved manual session"));
+    }
+
+    #[test]
+    fn replay_compares_the_redacted_tool_content_and_files() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store
+            .upsert_session("s", None, "codex", None, None, 0, None, false)
+            .unwrap();
+        let raw = "sk-proj-1234567890abcdef1234567890";
+        for expected in [1, 0] {
+            let mut transcript = Transcript::new(&store, "test.jsonl", 0);
+            let part = (
+                "tool_call".into(),
+                Some(raw.into()),
+                raw.into(),
+                Some(raw.into()),
+            );
+            assert_eq!(transcript.ingest("s", 0, 1, [part]).unwrap(), expected);
+        }
+        let page = store.read_session("s", 0, None, 0, &[]).unwrap();
+        assert_eq!(page.events.len(), 1);
+        let event = &page.events[0];
+        let redacted = "sk-proj-[REDACTED]";
+        assert_eq!(event.content, redacted);
+        assert_eq!(event.tool_name.as_deref(), Some(redacted));
+        assert_eq!(event.files_touched.as_deref(), Some(redacted));
+    }
+
+    #[test]
+    fn replay_matches_identical_legacy_turns_by_their_original_ordinal() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store
+            .upsert_session("one", None, "codex", None, None, 1, None, false)
+            .unwrap();
+        for (ts, role, text) in [
+            (10, "user", "A"),
+            (15, "note", "manual"),
+            (30, "user", "yes"),
+        ] {
+            store
+                .append_event("one", ts, role, None, text, None)
+                .unwrap();
+        }
+        for expected in [1, 0] {
+            let mut transcript = Transcript::new(&store, "one.jsonl", 0);
+            let mut added = 0;
+            for (pos, ts, text) in [(100, 10, "A"), (200, 20, "yes"), (300, 30, "yes")] {
+                let event = ("user".into(), None, text.into(), None);
+                added += transcript.ingest("one", pos, ts, [event]).unwrap();
+            }
+            assert_eq!(added, expected);
+        }
+        let mut stmt = store.conn().prepare(
+            "SELECT position, seq, ts FROM transcript_events JOIN events ON id = event_id ORDER BY position",
+        ).unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<(i64, i64, i64)>>>()
+            .unwrap();
+        assert_eq!(rows, [(100, 0, 10), (200, 3, 20), (300, 2, 30)]);
+    }
+
+    #[test]
+    fn caller_thread_claims_unowned_notes_before_the_first_handoff() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let append = |sid: &str, thread: Option<&str>| {
+            store
+                .append_manual_event(
+                    &format!("rem~s~{sid}"),
+                    Some(sid),
+                    None,
+                    thread,
+                    "agent",
+                    None,
+                    None,
+                    1,
+                    None,
+                    "note",
+                    "before sync",
+                    None,
+                )
+                .unwrap();
+        };
+        let assign = |sid, thread| {
+            store
+                .upsert_session(sid, Some(thread), "codex", None, None, 2, None, false)
+                .unwrap();
+        };
+        append("one", None);
+        append("one", Some("side"));
+        assign("one", "parent");
+        assert_eq!(
+            store
+                .read_thread("side", 0, None, 0, &[])
+                .unwrap()
+                .events
+                .len(),
+            2
+        );
+
+        // An unused fallback must not pin a previously inherited owner.
+        assign("two", "parent");
+        append("two", None);
+        append("two", Some("unused"));
+        assign("two", "corrected");
+        assert_eq!(
+            store.session_thread_id("rem~s~two").unwrap().as_deref(),
+            Some("corrected")
+        );
     }
 
     #[test]

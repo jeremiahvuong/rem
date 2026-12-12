@@ -44,8 +44,8 @@ pub(crate) struct Cursor {
     pub offset: u64,
     pub mtime: i64,
     pub seq: i64,
-    // Process-local hints. Only offset, mtime and seq are stored in schema v3.
-    pub session_id: Option<String>,
+    // Optional hints. SQLite owns the offset, modification time and sequence.
+    pub codex_id_hash: Option<u64>,
     pub fingerprint: Option<u64>,
 }
 

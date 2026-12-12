@@ -58,4 +58,6 @@ rem explorer   # optional local web UI for sessions, commands, search & read-onl
 
 `rem init` creates `<git-common-dir>/rem.db` and syncs existing transcripts without adding any files to your working tree.
 
+To speed up restarts, rem keeps a disposable `rem.db.hints` file beside the database. It contains hashes of cursor metadata, session IDs and sampled log bytes. SQLite keeps the actual progress. You can delete the cache at any time. Without matching hints, rem checks skipped Codex headers again and replays changed JSONL files.
+
 To update, re-run the `cargo install` command (cargo rebuilds when `main` has new commits), then restart your agents so running `rem mcp` servers pick up the new binary.

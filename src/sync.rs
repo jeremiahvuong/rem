@@ -1,3 +1,5 @@
+mod hints;
+
 use crate::db::{Cursor, Store};
 use crate::project::ProjectContext;
 use rusqlite::{params, Connection, Transaction};
@@ -18,6 +20,8 @@ pub struct SyncStats {
     pub files_scanned: usize,
     pub files_ingested: usize,
     pub events_added: usize,
+    #[serde(skip)]
+    hints_changed: bool,
 }
 
 pub fn sync_project_transcripts(
@@ -45,7 +49,11 @@ fn sync_at(
     let known_roots = &store.record_and_load_roots(worktree_roots);
     let mut cursors = match store.cursor_cache.take() {
         Some((v, cursors)) if v == version => cursors,
-        _ => store.load_all_cursors().map_err(|e| format!("load cursors failed: {e}"))?,
+        _ => {
+            let mut rows = store.load_all_cursors().map_err(|e| format!("load cursors failed: {e}"))?;
+            hints::restore(store.conn(), known_roots, &mut rows);
+            rows
+        }
     };
     let mut path_match_cache: HashMap<String, bool> = HashMap::new();
     let mut stats = SyncStats::default();
@@ -71,6 +79,10 @@ fn sync_at(
             &mut stats,
         )
     })?;
+    if stats.hints_changed {
+        // Only publish after the SQLite transactions succeed. A failed cache write is harmless.
+        let _ = hints::save(store.conn(), known_roots, &cursors);
+    }
     store.cursor_cache = Some((version, cursors));
     Ok(stats)
 }
@@ -101,7 +113,7 @@ impl Cursor {
                next_seq = excluded.next_seq
              WHERE NOT ?5 OR ingest_cursors.next_seq = 0"
         ).map_err(|e| format!("prepare cursor failed: {e}"))?;
-        let skipped = self.session_id.is_some() && self.seq == 0;
+        let skipped = self.codex_id_hash.is_some() && self.seq == 0;
         stmt.execute(params![key, self.offset, self.mtime, self.seq, skipped])
             .map(|n| n > 0)
             .map_err(|e| format!("save cursor failed: {e}"))
@@ -132,13 +144,13 @@ struct Jsonl {
 }
 
 impl Jsonl {
-    fn open(path: &Path, cursors: &CursorMap, adopted: Option<&HashSet<String>>) -> Option<Self> {
+    fn open(path: &Path, cursors: &CursorMap, adopted: Option<&HashSet<u64>>) -> Option<Self> {
         let (mtime, len) = file_mtime_and_len(path)?;
         let key = path.to_string_lossy();
         if let Some(old) = cursors.get(key.as_ref()) {
             // Learn skipped rollout IDs on a cold cache, then recheck only adopted IDs.
             let recheck = old.seq == 0 && adopted.is_some_and(|ids| {
-                old.session_id.as_ref().is_none_or(|id| ids.contains(id))
+                old.codex_id_hash.as_ref().is_none_or(|id| ids.contains(id))
             });
             if !recheck && old.unchanged(mtime, len) {
                 return None;
@@ -177,9 +189,9 @@ impl Jsonl {
 
     fn resume(&mut self, old: &Cursor) -> std::io::Result<()> {
         let start = self.cursor.offset; // after session_meta for Codex
-        // After a restart the first change needs a replay. Existing event sequences are unique.
+        // Replay from the start when no matching hint survived. Event sequences are unique.
         let Some(saved) = old.fingerprint else { return Ok(()) };
-        if old.offset < start || old.offset >= self.len || old.session_id != self.cursor.session_id {
+        if old.offset < start || old.offset >= self.len || old.codex_id_hash != self.cursor.codex_id_hash {
             return Ok(());
         }
         if self.fingerprint(old.offset)? == saved {
@@ -205,14 +217,16 @@ impl Jsonl {
         }
         let tx = store.conn().unchecked_transaction().map_err(|e| e.to_string())?;
         let added = read(&mut self.reader, &mut self.cursor)?;
-        if self.cursor.session_id.is_some() && self.cursor.seq == 0 {
+        if self.cursor.codex_id_hash.is_some() && self.cursor.seq == 0 {
             self.cursor.seq = EMPTY_INGESTED;
         }
         self.cursor.fingerprint = self.fingerprint(self.cursor.offset).ok();
         if self.cursor.fingerprint.is_none() {
             self.cursor.mtime = 0;
         }
-        self.cursor.commit(tx, self.key, cursors, stats, added)
+        self.cursor.commit(tx, self.key, cursors, stats, added)?;
+        stats.hints_changed = true;
+        Ok(())
     }
 }
 
@@ -584,6 +598,8 @@ fn sync_codex(
     let mut files = Vec::new();
     collect_jsonl_recursive(&sessions_root, &mut files);
 
+    // A digest match only reopens a file. Eligibility still requires the exact header ID or cwd.
+    let adopted = CodexIds::new(adopted);
     // Batch non-matching cursor updates into a single transaction (flushing even if a later file fails).
     let mut skipped_cursors = Vec::new();
     let mut first_err: Option<String> = None;
@@ -593,7 +609,7 @@ fn sync_codex(
         if let Err(e) = ingest_codex_file(
             store,
             known_roots,
-            adopted,
+            &adopted,
             &path,
             cursors,
             path_match_cache,
@@ -610,6 +626,7 @@ fn sync_codex(
         for (key, cursor) in skipped_cursors {
             if cursor.save(&tx, &key)? {
                 cursors.insert(key, cursor);
+                stats.hints_changed = true;
             }
         }
         tx.commit().map_err(|e| format!("commit failed: {e}"))?;
@@ -664,18 +681,29 @@ fn rollout_id(stem: &str) -> &str {
 
 const EMPTY_INGESTED: i64 = -1;
 
+struct CodexIds<'a> {
+    exact: &'a HashSet<String>,
+    hashes: HashSet<u64>,
+}
+
+impl<'a> CodexIds<'a> {
+    fn new(exact: &'a HashSet<String>) -> Self {
+        Self { exact, hashes: exact.iter().map(hints::hash).collect() }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ingest_codex_file(
     store: &mut Store,
     known_roots: &[PathBuf],
-    adopted: &HashSet<String>,
+    adopted: &CodexIds<'_>,
     path: &Path,
     cursors: &mut CursorMap,
     path_match_cache: &mut HashMap<String, bool>,
     skipped_cursors: &mut Vec<(String, Cursor)>,
     stats: &mut SyncStats,
 ) -> Result<(), String> {
-    let Some(mut log) = Jsonl::open(path, cursors, Some(adopted)) else { return Ok(()) };
+    let Some(mut log) = Jsonl::open(path, cursors, Some(&adopted.hashes)) else { return Ok(()) };
     let mut buf = Vec::new();
     let Some(first) = next_line(&mut log.reader, &mut buf, &mut log.cursor) else {
         return Ok(());
@@ -690,8 +718,8 @@ fn ingest_codex_file(
     // Preserve the historical session key for ID-less logs. Only discovery uses the suffix.
     let sid = meta_id.unwrap_or(stem);
     let provider_id = meta_id.unwrap_or_else(|| rollout_id(stem));
-    log.cursor.session_id = Some(if valid { provider_id.into() } else { String::new() });
-    let eligible = valid && (adopted.contains(provider_id) || payload["cwd"].as_str()
+    log.cursor.codex_id_hash = Some(hints::hash(if valid { provider_id } else { "" }));
+    let eligible = valid && (adopted.exact.contains(provider_id) || payload["cwd"].as_str()
         .is_some_and(|cwd| path_matches_project_cached(cwd, known_roots, path_match_cache)));
     if !eligible {
         // An outage or malformed replacement can't advance a previously ingested file.
@@ -700,7 +728,8 @@ fn ingest_codex_file(
                 return Ok(());
             }
             if old.unchanged(log.cursor.mtime, log.len) {
-                old.session_id = log.cursor.session_id;
+                stats.hints_changed |= old.codex_id_hash != log.cursor.codex_id_hash;
+                old.codex_id_hash = log.cursor.codex_id_hash;
                 return Ok(());
             }
         }
@@ -1214,7 +1243,7 @@ mod tests {
         ingest_codex_file(
             &mut store,
             &roots,
-            &HashSet::new(),
+            &CodexIds::new(&HashSet::new()),
             &log_path,
             &mut cursors,
             &mut match_cache,
@@ -1268,7 +1297,8 @@ mod tests {
         let (mut cursors, mut cache, mut stats) = (CursorMap::new(), HashMap::new(), SyncStats::default());
         let mut ingest = |store: &mut Store, adopted: &HashSet<String>, cursors: &mut CursorMap| {
             let mut skipped = Vec::new();
-            ingest_codex_file(store, &roots, adopted, &log, cursors, &mut cache, &mut skipped, &mut stats).unwrap();
+            ingest_codex_file(store, &roots, &CodexIds::new(adopted), &log,
+                cursors, &mut cache, &mut skipped, &mut stats).unwrap();
             cursors.extend(skipped);
         };
 
@@ -1296,7 +1326,7 @@ mod tests {
         let adopted = HashSet::from([id.to_string()]);
         let ingest = |store: &mut Store, adopted: &HashSet<String>| {
             let mut cursors = store.load_all_cursors().unwrap();
-            ingest_codex_file(store, &[], adopted, &log,
+            ingest_codex_file(store, &[], &CodexIds::new(adopted), &log,
                 &mut cursors, &mut HashMap::new(), &mut Vec::new(), &mut SyncStats::default()).unwrap();
         };
         ingest(&mut store, &adopted);
@@ -1582,7 +1612,8 @@ mod tests {
         let mut skipped = Vec::new();
         let mut stats = SyncStats::default();
         let roots = vec![fs::canonicalize(&base).unwrap_or(base.clone())];
-        ingest_codex_file(&mut store, &roots, &HashSet::new(), &log_path, &mut cursors, &mut match_cache, &mut skipped, &mut stats).unwrap();
+        ingest_codex_file(&mut store, &roots, &CodexIds::new(&HashSet::new()), &log_path,
+            &mut cursors, &mut match_cache, &mut skipped, &mut stats).unwrap();
 
         // Previously the image-only message and image-only tool output were dropped (1 event).
         assert_eq!(stats.events_added, 3);
@@ -1716,7 +1747,7 @@ mod tests {
         let s2 = Store::open(&db).unwrap();
 
         let cursor = |offset, seq| Cursor {
-            offset, seq, session_id: Some("codex".into()), ..Cursor::default()
+            offset, seq, codex_id_hash: Some(hints::hash("codex")), ..Cursor::default()
         };
         for (key, seq) in [("pos", 3), ("empty", EMPTY_INGESTED), ("skip", 0)] {
             cursor(100, seq).save(s1.conn(), key).unwrap();
@@ -1748,6 +1779,43 @@ mod tests {
         assert_eq!(contents(&store, "adopted"), ["arbitrary"]);
         assert_eq!(contents(&store, "legacy"), ["legacy-name"]);
         assert!(contents(&store, "different-id").is_empty());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn restart_hints_require_matching_cursors_and_intact_bytes() {
+        let home = test_home("hints");
+        let db = home.join("rem.db");
+        let store = Store::open(&db).unwrap();
+        let log = home.join(".codex/sessions/log.jsonl");
+        let key = log.to_str().unwrap();
+        let cursor = Cursor {
+            offset: 50, mtime: 71, seq: 1,
+            codex_id_hash: Some(hints::hash("private-session")), fingerprint: Some(123),
+        };
+        cursor.save(store.conn(), key).unwrap();
+        let rows = CursorMap::from([(key.to_owned(), cursor)]);
+        hints::save(store.conn(), &[], &rows).unwrap();
+        drop(store);
+
+        let store = Store::open(&db).unwrap();
+        let restored = || {
+            let mut saved = store.load_all_cursors().unwrap();
+            hints::restore(store.conn(), &[], &mut saved);
+            saved
+        };
+        assert_eq!(restored(), rows);
+        let path = home.join("rem.db.hints");
+        let mut bytes = fs::read(&path).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("private-session"));
+        // Corrupt a digit while leaving the JSON valid.
+        let i = bytes.windows(3).rposition(|w| w == b"123").unwrap();
+        bytes[i] = b'4';
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(restored(), store.load_all_cursors().unwrap());
+        hints::save(store.conn(), &[], &rows).unwrap();
+        store.conn().execute("UPDATE ingest_cursors SET next_seq = 2", []).unwrap();
+        assert_eq!(restored(), store.load_all_cursors().unwrap());
         fs::remove_dir_all(home).unwrap();
     }
 

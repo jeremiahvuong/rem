@@ -6,7 +6,7 @@ mod project;
 mod sync;
 mod t3;
 
-use db::Store;
+use db::{open_existing_verified, open_or_init_verified};
 use project::ProjectContext;
 use std::env;
 use std::fs;
@@ -67,7 +67,7 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
     let dir = args.iter().find(|a| !a.starts_with('-')).map(PathBuf::from);
 
     let mut ctx = ProjectContext::resolve(dir.as_deref())?;
-    let mut store = Store::open(&ctx.db_path)?;
+    let mut store = open_or_init_verified(&ctx)?;
     let sync_stats = sync_project_transcripts(&mut store, &mut ctx)?;
     let db_stats = store.stats()?;
 
@@ -83,22 +83,10 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn require_initialized(ctx: &ProjectContext) -> Result<(), String> {
-    if !ctx.db_path.exists() {
-        return Err(format!(
-            "rem is not initialized for {} (no db at {}). Run `rem init` first.",
-            ctx.canonical_root.display(),
-            ctx.db_path.display()
-        ));
-    }
-    Ok(())
-}
-
 fn cmd_sync(args: &[String]) -> Result<(), String> {
     let dir = args.first().map(PathBuf::from);
     let mut ctx = ProjectContext::resolve(dir.as_deref())?;
-    require_initialized(&ctx)?;
-    let mut store = Store::open(&ctx.db_path)?;
+    let mut store = open_existing_verified(&ctx)?;
     let stats = sync_project_transcripts(&mut store, &mut ctx)?;
     println!(
         "Synced {}: scanned {} files, ingested {} files, added {} events",
@@ -114,8 +102,7 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     let query = args.first().ok_or("usage: rem search <query> [dir]")?;
     let dir = args.get(1).map(PathBuf::from);
     let mut ctx = ProjectContext::resolve(dir.as_deref())?;
-    require_initialized(&ctx)?;
-    let mut store = Store::open(&ctx.db_path)?;
+    let mut store = open_existing_verified(&ctx)?;
     let _ = sync_project_transcripts(&mut store, &mut ctx);
     let hits = store.search(query, None, None, None, None, None, 15)?;
     println!(
@@ -137,13 +124,13 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
         );
         return Ok(());
     }
-    let store = Store::open(&ctx.db_path)?;
+    let store = open_existing_verified(&ctx)?;
     let stats = store.stats()?;
     let size_bytes = fs::metadata(&ctx.db_path).map(|m| m.len()).unwrap_or(0);
     println!("initialized  : true");
     println!("db_path      : {}", ctx.db_path.display());
     println!("project_root : {}", ctx.canonical_root.display());
-    println!("is_git       : {}", ctx.is_git);
+    println!("is_git       : {}", ctx.is_git());
     println!("branch       : {}", ctx.branch.as_deref().unwrap_or("-"));
     println!("size_bytes   : {size_bytes}");
     println!("sessions     : {}", stats.sessions);

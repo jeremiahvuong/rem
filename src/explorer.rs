@@ -1,4 +1,4 @@
-use crate::db::Store;
+use crate::db::{open_existing_verified, Store};
 use crate::project::ProjectContext;
 use crate::sync::sync_project_transcripts;
 use serde_json::json;
@@ -34,15 +34,7 @@ pub fn cmd_explorer(args: &[String]) -> Result<(), String> {
     }
 
     let mut ctx = ProjectContext::resolve(dir.as_deref())?;
-    if !ctx.db_path.exists() {
-        return Err(format!(
-            "rem is not initialized for {} (no db at {}). Run `rem init` first.",
-            ctx.canonical_root.display(),
-            ctx.db_path.display()
-        ));
-    }
-
-    let mut store = Store::open(&ctx.db_path)?;
+    let mut store = open_existing_verified(&ctx)?;
     let _ = sync_project_transcripts(&mut store, &mut ctx);
 
     let listener = TcpListener::bind(("127.0.0.1", port))

@@ -12,6 +12,37 @@ use std::time::UNIX_EPOCH;
 
 pub(crate) type CursorMap = HashMap<String, (u64, i64, i64)>;
 
+/// Marker stored in `ingest_cursors.next_seq` for an adopted transcript that parsed 0 events,
+/// distinguishing it from an un-adopted skip cursor (`next_seq == 0`).
+const EMPTY_ADOPTED: i64 = -1;
+
+pub(crate) struct ProjectMatcher<'a> {
+    ctx: &'a ProjectContext,
+    cache: HashMap<String, bool>,
+}
+
+impl<'a> ProjectMatcher<'a> {
+    pub(crate) fn new(ctx: &'a ProjectContext) -> Self {
+        Self {
+            ctx,
+            cache: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn ctx(&self) -> &'a ProjectContext {
+        self.ctx
+    }
+
+    pub(crate) fn matches(&mut self, raw: &str) -> bool {
+        if let Some(&hit) = self.cache.get(raw) {
+            return hit;
+        }
+        let matched = self.ctx.owns(Path::new(raw));
+        self.cache.insert(raw.to_string(), matched);
+        matched
+    }
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct SyncStats {
     pub files_scanned: usize,
@@ -29,35 +60,32 @@ pub fn sync_project_transcripts(
     let home = PathBuf::from(home);
     let state_db = crate::t3::state_db_path(&home);
     ctx.refresh_worktrees();
-    let known_roots = store.record_and_load_roots(&ctx.worktree_roots);
     let mut cursors = store.load_all_cursors();
-    let mut path_match_cache: HashMap<String, bool> = HashMap::new();
+    let mut matcher = ProjectMatcher::new(ctx);
     let mut stats = SyncStats::default();
 
     for _ in 0..4 {
         let adopted = crate::t3::adopted_sessions(store, &state_db);
-        sync_claude_code(store, &known_roots, &adopted, &home, &mut cursors, &mut stats)?;
+        sync_claude_code(store, &mut matcher, &adopted, &home, &mut cursors, &mut stats)?;
         sync_codex(
             store,
-            &known_roots,
+            &mut matcher,
             &adopted.ids,
             &home,
             &mut cursors,
-            &mut path_match_cache,
             &mut stats,
         )?;
         crate::antigravity::sync_antigravity_with_cache(
             store,
-            &known_roots,
+            &mut matcher,
             &adopted.ids,
             &home,
             &mut cursors,
-            &mut path_match_cache,
             &mut stats,
         )?;
 
         // A side chat in another project can start without appending to the parent transcript.
-        if !crate::t3::fill_and_adopt(store, &state_db, &known_roots) {
+        if !crate::t3::fill_and_adopt(store, &state_db, &mut matcher) {
             break;
         }
     }
@@ -113,51 +141,152 @@ fn encode_claude_project_dir(path: &Path) -> String {
         .collect()
 }
 
+struct ClaudeCandidate {
+    path: PathBuf,
+    is_adopted: bool,
+    parent_log: Option<PathBuf>,
+}
+
+// A skipped transcript has sequence zero at EOF. Rewind it if T3 later adopts it,
+// but resume an already parsed, empty adopted transcript at its saved offset.
+fn resume_cursor(cursors: &CursorMap, key: &str, adopted: bool) -> (u64, i64, i64) {
+    match cursors.get(key) {
+        Some(&(off, mtime, EMPTY_ADOPTED)) => (off, mtime, 0),
+        Some(&cursor) if !adopted || cursor.2 > 0 => cursor,
+        _ => (0, 0, 0),
+    }
+}
+
+// Only the first top-level cwd identifies the session. A later cd cannot change ownership.
+fn initial_claude_cwd(mut reader: impl BufRead) -> std::io::Result<Option<String>> {
+    let mut line = String::new();
+    for _ in 0..1024 {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        if !line.ends_with('\n') {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        if !line.contains("\"cwd\"") {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(cwd) = val["cwd"].as_str().filter(|s| !s.is_empty()) {
+            return Ok(Some(cwd.to_owned()));
+        }
+    }
+    // An incomplete scan cannot establish that a subagent has no cwd of its own.
+    Err(std::io::ErrorKind::InvalidData.into())
+}
+
+fn flush_skipped_cursors(
+    store: &Store,
+    cursors: &mut CursorMap,
+    skipped: Vec<(String, u64, i64, i64)>,
+) -> Result<(), String> {
+    if skipped.is_empty() {
+        return Ok(());
+    }
+    let tx = store
+        .conn()
+        .unchecked_transaction()
+        .map_err(|e| e.to_string())?;
+    for (key, offset, mtime, seq) in skipped {
+        save_cursor(store, &key, offset, mtime, seq)?;
+        cursors.insert(key, (offset, mtime, seq));
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
 fn sync_claude_code(
     store: &mut Store,
-    known_roots: &[PathBuf],
+    matcher: &mut ProjectMatcher<'_>,
     adopted: &crate::t3::Adopted,
     home: &Path,
     cursors: &mut CursorMap,
     stats: &mut SyncStats,
 ) -> Result<(), String> {
-    let projects_root = home.join(".claude/projects");
-    if !projects_root.is_dir() {
+    let projects = home.join(".claude/projects");
+    if !projects.is_dir() {
         return Ok(());
     }
-
-    let mut dirs_to_check = BTreeSet::new();
-    for root in known_roots {
-        let candidate = projects_root.join(encode_claude_project_dir(root));
-        if candidate.is_dir() {
-            dirs_to_check.insert(candidate);
+    let ctx = matcher.ctx();
+    let hint = ctx.claude_hint_dir.iter().filter(|dir| ctx.owns(dir));
+    let mut dirs: BTreeSet<_> = ctx
+        .worktree_roots
+        .iter()
+        .chain(hint)
+        .map(|root| projects.join(encode_claude_project_dir(root)))
+        .collect();
+    let mut candidates = Vec::new();
+    for dir in &dirs {
+        let mut files = Vec::new();
+        collect_jsonl_recursive(dir, &mut files);
+        for path in files {
+            // The encoded directory may contain both local and adopted sessions.
+            let Ok(rel) = path.strip_prefix(dir) else {
+                continue;
+            };
+            let mut parts = rel.iter();
+            let Some(first) = parts.next().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let (id, parent_log) = match parts.next().and_then(|s| s.to_str()) {
+                None => (first.strip_suffix(".jsonl"), None),
+                Some("subagents") => (Some(first), Some(dir.join(format!("{first}.jsonl")))),
+                _ => (None, None),
+            };
+            let is_adopted = id.is_some_and(|id| adopted.ids.contains(id));
+            candidates.push(ClaudeCandidate {
+                path,
+                is_adopted,
+                parent_log,
+            });
         }
     }
-
-    let mut files = Vec::new();
-    for dir in &dirs_to_check {
-        collect_jsonl_recursive(dir, &mut files);
-    }
-    // Adopted threads ran in other folders: take only their `<id>.jsonl` and `<id>/subagents/`.
+    // Outside this project, enumerate only the specific sessions adopted by T3.
     for root in &adopted.roots {
-        let dir = projects_root.join(encode_claude_project_dir(root));
-        if dirs_to_check.contains(&dir) {
+        let dir = projects.join(encode_claude_project_dir(root));
+        if !dirs.insert(dir.clone()) {
             continue;
         }
         for id in &adopted.ids {
+            if Path::new(id).file_name() != Some(id.as_ref()) {
+                continue;
+            }
             let log = dir.join(format!("{id}.jsonl"));
+            let mut files = Vec::new();
             if log.is_file() {
                 files.push(log);
             }
-            collect_jsonl_recursive(&dir.join(id), &mut files);
+            collect_jsonl_recursive(&dir.join(id).join("subagents"), &mut files);
+            candidates.extend(files.into_iter().map(|path| ClaudeCandidate {
+                path,
+                is_adopted: true,
+                parent_log: None,
+            }));
         }
     }
 
-    for path in files {
+    let mut parents = HashMap::new();
+    let mut skipped = Vec::new();
+    let result = candidates.into_iter().try_for_each(|candidate| {
         stats.files_scanned += 1;
-        ingest_claude_file(store, &path, cursors, stats)?;
-    }
-    Ok(())
+        ingest_claude_file(
+            store,
+            matcher,
+            candidate,
+            &mut parents,
+            cursors,
+            &mut skipped,
+            stats,
+        )
+    });
+    flush_skipped_cursors(store, cursors, skipped)?;
+    result
 }
 
 struct PendingSession {
@@ -171,15 +300,23 @@ struct PendingSession {
 
 fn ingest_claude_file(
     store: &mut Store,
-    path: &Path,
+    matcher: &mut ProjectMatcher<'_>,
+    candidate: ClaudeCandidate,
+    parents: &mut HashMap<PathBuf, Option<String>>,
     cursors: &mut CursorMap,
+    skipped_cursors: &mut Vec<(String, u64, i64, i64)>,
     stats: &mut SyncStats,
 ) -> Result<(), String> {
-    let Some((mtime_ms, len)) = file_mtime_and_len(path) else {
+    let ClaudeCandidate {
+        path,
+        is_adopted,
+        parent_log,
+    } = candidate;
+    let Some((mtime_ms, len)) = file_mtime_and_len(&path) else {
         return Ok(());
     };
-    let key = path.to_string_lossy().to_string();
-    let (start_offset, prev_mtime, prev_seq) = cursors.get(&key).copied().unwrap_or((0, 0, 0));
+    let key = path.to_string_lossy().into_owned();
+    let (start_offset, prev_mtime, prev_seq) = resume_cursor(cursors, &key, is_adopted);
     if start_offset == len && prev_mtime == mtime_ms {
         return Ok(());
     }
@@ -189,13 +326,37 @@ fn ingest_claude_file(
         (start_offset, prev_seq)
     };
 
-    let Ok(mut file) = File::open(path) else {
+    let Ok(file) = File::open(&path) else {
         return Ok(());
     };
-    if file.seek(SeekFrom::Start(seek_to)).is_err() {
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+
+    // Check from byte zero even for old positive cursors. A subagent can inherit its
+    // parent's cwd only after a complete read found no cwd of its own.
+    if !is_adopted {
+        let Ok(cwd) = initial_claude_cwd(&mut reader) else {
+            return Ok(());
+        };
+        let cwd = cwd.as_ref().or_else(|| {
+            let parent = parent_log?;
+            parents
+                .entry(parent)
+                .or_insert_with_key(|path| {
+                    initial_claude_cwd(BufReader::new(File::open(path).ok()?))
+                        .ok()
+                        .flatten()
+                })
+                .as_ref()
+        });
+        let Some(cwd) = cwd else { return Ok(()) }; // No header yet. Retry without a cursor.
+        if !matcher.matches(cwd) {
+            skipped_cursors.push((key, len, mtime_ms, prev_seq));
+            return Ok(());
+        }
+    }
+    if (!is_adopted || seek_to > 0) && reader.seek(SeekFrom::Start(seek_to)).is_err() {
         return Ok(());
     }
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
 
     let fallback_sid = path
         .file_stem()
@@ -203,12 +364,11 @@ fn ingest_claude_file(
         .unwrap_or("claude-session")
         .to_string();
 
-    store
-        .conn()
-        .execute_batch("BEGIN")
-        .map_err(|e| format!("begin tx failed: {e}"))?;
-
-    let result: Result<(u64, usize), String> = (|| {
+    let added = {
+        let tx = store
+            .conn()
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
         let mut line = String::new();
         let mut offset = seek_to;
         let mut added_here = 0usize;
@@ -394,28 +554,21 @@ fn ingest_claude_file(
             }
         }
 
-        save_cursor(store, &key, offset, mtime_ms, next_seq)?;
-        cursors.insert(key, (offset, mtime_ms, next_seq));
-        Ok((offset, added_here))
-    })();
-
-    match result {
-        Ok((_, added_here)) => {
-            if let Err(e) = store.conn().execute_batch("COMMIT") {
-                let _ = store.conn().execute_batch("ROLLBACK");
-                return Err(format!("commit tx failed: {e}"));
-            }
-            if added_here > 0 {
-                stats.files_ingested += 1;
-                stats.events_added += added_here;
-            }
-            Ok(())
-        }
-        Err(e) => {
-            let _ = store.conn().execute_batch("ROLLBACK");
-            Err(e)
-        }
+        let seq = if is_adopted && next_seq == 0 {
+            EMPTY_ADOPTED
+        } else {
+            next_seq
+        };
+        save_cursor(store, &key, offset, mtime_ms, seq)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        cursors.insert(key, (offset, mtime_ms, seq));
+        added_here
+    };
+    if added > 0 {
+        stats.files_ingested += 1;
+        stats.events_added += added;
     }
+    Ok(())
 }
 
 type ExtractedEvent = (String, Option<String>, String, Option<String>);
@@ -506,11 +659,10 @@ fn extract_claude_content(
 /// Line 0 is `{"type":"session_meta","payload":{"id":...,"cwd":...}}`.
 fn sync_codex(
     store: &mut Store,
-    known_roots: &[PathBuf],
+    matcher: &mut ProjectMatcher<'_>,
     adopted: &HashSet<String>,
     home: &Path,
     cursors: &mut CursorMap,
-    path_match_cache: &mut HashMap<String, bool>,
     stats: &mut SyncStats,
 ) -> Result<(), String> {
     let sessions_root = home.join(".codex/sessions");
@@ -521,56 +673,13 @@ fn sync_codex(
     let mut files = Vec::new();
     collect_jsonl_recursive(&sessions_root, &mut files);
 
-    // Batch non-matching cursor updates into a single transaction (flushing even if a later file fails).
-    let mut skipped_cursors: Vec<(String, u64, i64, i64)> = Vec::new();
-    let mut first_err: Option<String> = None;
-
-    for path in files {
+    let mut skipped = Vec::new();
+    let result = files.into_iter().try_for_each(|path| {
         stats.files_scanned += 1;
-        if let Err(e) = ingest_codex_file(
-            store,
-            known_roots,
-            adopted,
-            &path,
-            cursors,
-            path_match_cache,
-            &mut skipped_cursors,
-            stats,
-        ) {
-            first_err = Some(e);
-            break;
-        }
-    }
-
-    if !skipped_cursors.is_empty() {
-        store
-            .conn()
-            .execute_batch("BEGIN")
-            .map_err(|e| format!("begin tx failed: {e}"))?;
-        let res = (|| -> Result<(), String> {
-            for (key, offset, mtime_ms, seq) in skipped_cursors {
-                save_cursor(store, &key, offset, mtime_ms, seq)?;
-                cursors.insert(key, (offset, mtime_ms, seq));
-            }
-            Ok(())
-        })();
-        match res {
-            Ok(()) => {
-                if let Err(e) = store.conn().execute_batch("COMMIT") {
-                    let _ = store.conn().execute_batch("ROLLBACK");
-                    return Err(format!("commit tx failed: {e}"));
-                }
-            }
-            Err(e) => {
-                let _ = store.conn().execute_batch("ROLLBACK");
-                return Err(e);
-            }
-        }
-    }
-    if let Some(e) = first_err {
-        return Err(e);
-    }
-    Ok(())
+        ingest_codex_file(store, matcher, adopted, &path, cursors, &mut skipped, stats)
+    });
+    flush_skipped_cursors(store, cursors, skipped)?;
+    result
 }
 
 fn collect_jsonl_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -589,31 +698,12 @@ fn collect_jsonl_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-pub(crate) fn path_matches_project_cached(
-    cwd: &str,
-    known_roots: &[PathBuf],
-    cache: &mut HashMap<String, bool>,
-) -> bool {
-    if let Some(&hit) = cache.get(cwd) {
-        return hit;
-    }
-    let p = Path::new(cwd);
-    let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let matched = known_roots
-        .iter()
-        .any(|r| canon == *r || canon.starts_with(r));
-    cache.insert(cwd.to_string(), matched);
-    matched
-}
-
-#[allow(clippy::too_many_arguments)]
 fn ingest_codex_file(
     store: &mut Store,
-    known_roots: &[PathBuf],
+    matcher: &mut ProjectMatcher<'_>,
     adopted: &HashSet<String>,
     path: &Path,
     cursors: &mut CursorMap,
-    path_match_cache: &mut HashMap<String, bool>,
     skipped_cursors: &mut Vec<(String, u64, i64, i64)>,
     stats: &mut SyncStats,
 ) -> Result<(), String> {
@@ -627,14 +717,7 @@ fn ingest_codex_file(
         .and_then(|s| s.to_str())
         .and_then(|s| s.get(s.len().saturating_sub(36)..))
         .filter(|id| adopted.contains(*id));
-    // Older skipped rollouts have seq 0 at EOF. Mark an adopted, parsed but empty rollout
-    // separately so we don't replay its handoff on every sync. Its first event is still seq 0.
-    const EMPTY_ADOPTED: i64 = -1;
-    let (start_offset, prev_mtime, prev_seq) = match cursors.get(&key) {
-        Some(&(off, mtime, EMPTY_ADOPTED)) => (off, mtime, 0),
-        Some(&c) if adopted_id.is_none() || c.2 > 0 => c,
-        _ => (0, 0, 0),
-    };
+    let (start_offset, prev_mtime, prev_seq) = resume_cursor(cursors, &key, adopted_id.is_some());
     if start_offset == len && prev_mtime == mtime_ms {
         return Ok(());
     }
@@ -658,8 +741,7 @@ fn ingest_codex_file(
     };
     let payload = meta.get("payload");
     let cwd = payload.and_then(|p| p.get("cwd")).and_then(Value::as_str);
-    let matches = adopted_id.is_some()
-        || cwd.is_some_and(|c| path_matches_project_cached(c, known_roots, path_match_cache));
+    let matches = adopted_id.is_some() || cwd.is_some_and(|c| matcher.matches(c));
     if !matches {
         skipped_cursors.push((key, len, mtime_ms, prev_seq));
         return Ok(());
@@ -697,12 +779,11 @@ fn ingest_codex_file(
         return Ok(());
     }
 
-    store
-        .conn()
-        .execute_batch("BEGIN")
-        .map_err(|e| format!("begin tx failed: {e}"))?;
-
-    let result: Result<usize, String> = (|| {
+    let added = {
+        let tx = store
+            .conn()
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
         let mut offset = seek_to;
         let mut line = String::new();
         let mut added_here = 0usize;
@@ -887,27 +968,15 @@ fn ingest_codex_file(
 
         let seq = if adopted_id.is_some() && next_seq == 0 { EMPTY_ADOPTED } else { next_seq };
         save_cursor(store, &key, offset, mtime_ms, seq)?;
+        tx.commit().map_err(|e| e.to_string())?;
         cursors.insert(key, (offset, mtime_ms, seq));
-        Ok(added_here)
-    })();
-
-    match result {
-        Ok(added_here) => {
-            if let Err(e) = store.conn().execute_batch("COMMIT") {
-                let _ = store.conn().execute_batch("ROLLBACK");
-                return Err(format!("commit tx failed: {e}"));
-            }
-            if added_here > 0 {
-                stats.files_ingested += 1;
-                stats.events_added += added_here;
-            }
-            Ok(())
-        }
-        Err(e) => {
-            let _ = store.conn().execute_batch("ROLLBACK");
-            Err(e)
-        }
+        added_here
+    };
+    if added > 0 {
+        stats.files_ingested += 1;
+        stats.events_added += added;
     }
+    Ok(())
 }
 
 /// T3 prefixes replayed turns with a metadata line. Ordinary bracketed prose is user content.
@@ -1180,7 +1249,31 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 mod tests {
     use super::*;
     use crate::db::now_ms;
+    use crate::project::tests::{git, temp_dir};
+    use serde_json::json;
     use std::io::Write;
+
+    fn ingest_local_claude(store: &mut Store, path: &Path) -> usize {
+        let ctx = ProjectContext::resolve(path.parent()).unwrap();
+        let mut stats = SyncStats::default();
+        let mut cursors = store.load_all_cursors();
+        let file = ClaudeCandidate {
+            path: path.to_owned(),
+            is_adopted: false,
+            parent_log: None,
+        };
+        ingest_claude_file(
+            store,
+            &mut ProjectMatcher::new(&ctx),
+            file,
+            &mut HashMap::new(),
+            &mut cursors,
+            &mut Vec::new(),
+            &mut stats,
+        )
+        .unwrap();
+        stats.events_added
+    }
 
     #[test]
     fn half_written_line_is_preserved_until_newline() {
@@ -1188,28 +1281,26 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
         let db_path = base.join("rem.db");
         let log_path = base.join("sess.jsonl");
+        let base_str = fs::canonicalize(&base).unwrap().to_string_lossy().to_string();
 
         // Write one complete line and one partial line without trailing '\n'.
-        let part1 = r#"{"type":"user","sessionId":"s1","sentAtMs":1000,"message":{"role":"user","content":"Hello world"}}"#;
+        let part1 = format!(
+            r#"{{"type":"user","cwd":"{base_str}","sessionId":"s1","sentAtMs":1000,"message":{{"role":"user","content":"Hello world"}}}}"#
+        );
         let part2_a = r#"{"type":"assistant","sessionId":"s1","sentAtMs":1001,"message":{"role":"assistant","content":"Partial "#;
         let part2_b = "finished\"}}\n";
 
         fs::write(&log_path, format!("{part1}\n{part2_a}")).unwrap();
 
         let mut store = Store::open(&db_path).unwrap();
-        let mut cursors = CursorMap::new();
-        let mut stats = SyncStats::default();
-        ingest_claude_file(&mut store, &log_path, &mut cursors, &mut stats).unwrap();
-        assert_eq!(stats.events_added, 1);
+        assert_eq!(ingest_local_claude(&mut store, &log_path), 1);
 
         // Now flush the rest of line 2.
         let mut f = fs::OpenOptions::new().append(true).open(&log_path).unwrap();
         f.write_all(part2_b.as_bytes()).unwrap();
         drop(f);
 
-        let mut stats2 = SyncStats::default();
-        ingest_claude_file(&mut store, &log_path, &mut cursors, &mut stats2).unwrap();
-        assert_eq!(stats2.events_added, 1);
+        assert_eq!(ingest_local_claude(&mut store, &log_path), 1);
 
         let evs = store.read_session("s1", 0, Some(10), 4096, &[]).unwrap().events;
         assert_eq!(evs.len(), 2);
@@ -1237,17 +1328,16 @@ mod tests {
 
         let mut store = Store::open(&db_path).unwrap();
         let mut cursors = CursorMap::new();
-        let mut match_cache = HashMap::new();
         let mut skipped = Vec::new();
         let mut stats = SyncStats::default();
-        let roots = vec![fs::canonicalize(&base).unwrap_or(base.clone())];
+        let ctx = ProjectContext::resolve(Some(&base)).unwrap();
+        let mut matcher = ProjectMatcher::new(&ctx);
         ingest_codex_file(
             &mut store,
-            &roots,
+            &mut matcher,
             &HashSet::new(),
             &log_path,
             &mut cursors,
-            &mut match_cache,
             &mut skipped,
             &mut stats,
         )
@@ -1294,11 +1384,12 @@ mod tests {
         .unwrap();
 
         let mut store = Store::open(&base.join("rem.db")).unwrap();
-        let roots = vec![fs::canonicalize(&proj).unwrap()];
-        let (mut cursors, mut cache, mut stats) = (CursorMap::new(), HashMap::new(), SyncStats::default());
+        let ctx = ProjectContext::resolve(Some(&proj)).unwrap();
+        let mut matcher = ProjectMatcher::new(&ctx);
+        let (mut cursors, mut stats) = (CursorMap::new(), SyncStats::default());
         let mut ingest = |store: &mut Store, adopted: &HashSet<String>, cursors: &mut CursorMap| {
             let mut skipped = Vec::new();
-            ingest_codex_file(store, &roots, adopted, &log, cursors, &mut cache, &mut skipped, &mut stats).unwrap();
+            ingest_codex_file(store, &mut matcher, adopted, &log, cursors, &mut skipped, &mut stats).unwrap();
             for (k, off, mtime, seq) in skipped {
                 cursors.insert(k, (off, mtime, seq));
             }
@@ -1325,10 +1416,12 @@ mod tests {
             "content":"Context handoff (full_thread_summary):\nProvider context handoff. Thread: parent."}});
         fs::write(&log, format!("{meta}\n{header}\n")).unwrap();
         let mut store = Store::open(&base.join("rem.db")).unwrap();
+        let ctx = ProjectContext::resolve(Some(&base)).unwrap();
         let ingest = |store: &mut Store| {
             let mut cursors = store.load_all_cursors();
-            ingest_codex_file(store, &[], &HashSet::from([id.to_string()]), &log,
-                &mut cursors, &mut HashMap::new(), &mut Vec::new(), &mut SyncStats::default()).unwrap();
+            let mut matcher = ProjectMatcher::new(&ctx);
+            ingest_codex_file(store, &mut matcher, &HashSet::from([id.to_string()]), &log,
+                &mut cursors, &mut Vec::new(), &mut SyncStats::default()).unwrap();
         };
         ingest(&mut store);
         store.upsert_session(id, Some("side"), "codex", None, None, 1, None, false).unwrap();
@@ -1352,25 +1445,23 @@ mod tests {
         let db_path = base.join("rem.db");
         let parent_log = base.join("parent.jsonl");
         let sub_log = base.join("agent-abc.jsonl");
+        let base_str = fs::canonicalize(&base).unwrap().to_string_lossy().to_string();
 
         fs::write(
             &parent_log,
-            "{\"type\":\"user\",\"sessionId\":\"p1\",\"sentAtMs\":1000,\"message\":{\"role\":\"user\",\"content\":\"Parent turn\"}}\n",
+            format!(r#"{{"type":"user","cwd":"{base_str}","sessionId":"p1","sentAtMs":1000,"message":{{"role":"user","content":"Parent turn"}}}}"#) + "\n",
         )
         .unwrap();
         fs::write(
             &sub_log,
-            "{\"type\":\"user\",\"sessionId\":\"p1\",\"agentId\":\"abc\",\"sentAtMs\":1001,\"message\":{\"role\":\"user\",\"content\":\"Subagent turn\"}}\n",
+            format!(r#"{{"type":"user","cwd":"{base_str}","sessionId":"p1","agentId":"abc","sentAtMs":1001,"message":{{"role":"user","content":"Subagent turn"}}}}"#) + "\n",
         )
         .unwrap();
 
         let mut store = Store::open(&db_path).unwrap();
-        let mut cursors = CursorMap::new();
-        let mut stats = SyncStats::default();
-        ingest_claude_file(&mut store, &parent_log, &mut cursors, &mut stats).unwrap();
-        ingest_claude_file(&mut store, &sub_log, &mut cursors, &mut stats).unwrap();
+        assert_eq!(ingest_local_claude(&mut store, &parent_log), 1);
+        assert_eq!(ingest_local_claude(&mut store, &sub_log), 1);
 
-        assert_eq!(stats.events_added, 2);
         let parent_evs = store.read_session("p1", 0, Some(5), 4096, &[]).unwrap().events;
         let sub_evs = store.read_session("p1:subagent:abc", 0, Some(5), 4096, &[]).unwrap().events;
         assert_eq!(parent_evs.len(), 1);
@@ -1450,17 +1541,16 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
         let db_path = base.join("rem.db");
         let log_path = base.join("sess.jsonl");
+        let base_str = fs::canonicalize(&base).unwrap().to_string_lossy().to_string();
 
         let lines = [
-            r#"{"type":"user","sessionId":"s-br","gitBranch":"main","sentAtMs":1000,"message":{"role":"user","content":"Start on main"}}"#,
-            r#"{"type":"assistant","sessionId":"s-br","gitBranch":"feat/new","sentAtMs":2000,"message":{"role":"assistant","content":"Switched branch"}}"#,
+            format!(r#"{{"type":"user","cwd":"{base_str}","sessionId":"s-br","gitBranch":"main","sentAtMs":1000,"message":{{"role":"user","content":"Start on main"}}}}"#),
+            r#"{"type":"assistant","sessionId":"s-br","gitBranch":"feat/new","sentAtMs":2000,"message":{"role":"assistant","content":"Switched branch"}}"#.to_string(),
         ];
         fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
 
         let mut store = Store::open(&db_path).unwrap();
-        let mut cursors = CursorMap::new();
-        let mut stats = SyncStats::default();
-        ingest_claude_file(&mut store, &log_path, &mut cursors, &mut stats).unwrap();
+        ingest_local_claude(&mut store, &log_path);
 
         let sessions = store
             .list_sessions(Some("feat/new"), None, None, None, 10)
@@ -1499,10 +1589,10 @@ mod tests {
 
         let mut store = Store::open(&db_path).unwrap();
         let mut cursors = CursorMap::new();
-        let mut match_cache = HashMap::new();
         let mut stats = SyncStats::default();
-        let roots = vec![fs::canonicalize(&proj).unwrap()];
-        sync_codex(&mut store, &roots, &HashSet::new(), &base, &mut cursors, &mut match_cache, &mut stats).unwrap();
+        let ctx = ProjectContext::resolve(Some(&proj)).unwrap();
+        let mut matcher = ProjectMatcher::new(&ctx);
+        sync_codex(&mut store, &mut matcher, &HashSet::new(), &base, &mut cursors, &mut stats).unwrap();
         assert_eq!(stats.events_added, 1);
 
         let _ = fs::set_permissions(&bad_file, fs::Permissions::from_mode(0o644));
@@ -1546,10 +1636,11 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
         let db_path = base.join("rem.db");
         let log = base.join("s.jsonl");
+        let base_str = fs::canonicalize(&base).unwrap().to_string_lossy().to_string();
         let payload = "QUJD".repeat(1000); // 3000 decoded bytes, never stored
         let lines = [
             // Image + prompt: marker trails the prompt so the session title stays the prompt.
-            format!(r#"{{"type":"user","sessionId":"img","sentAtMs":1000,"message":{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{payload}"}}}},{{"type":"text","text":"why is this orange?"}}]}}}}"#),
+            format!(r#"{{"type":"user","cwd":"{base_str}","sessionId":"img","sentAtMs":1000,"message":{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{payload}"}}}},{{"type":"text","text":"why is this orange?"}}]}}}}"#),
             // Image-only message still yields an event.
             format!(r#"{{"type":"user","sessionId":"img","sentAtMs":1001,"message":{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/jpeg","data":"{payload}"}}}}]}}}}"#),
             // Tool result with screenshot keeps text + marker in order.
@@ -1558,10 +1649,7 @@ mod tests {
         fs::write(&log, format!("{}\n", lines.join("\n"))).unwrap();
 
         let mut store = Store::open(&db_path).unwrap();
-        let mut cursors = CursorMap::new();
-        let mut stats = SyncStats::default();
-        ingest_claude_file(&mut store, &log, &mut cursors, &mut stats).unwrap();
-        assert_eq!(stats.events_added, 3);
+        assert_eq!(ingest_local_claude(&mut store, &log), 3);
 
         let evs = store.read_session("img", 0, Some(10), 4096, &[]).unwrap().events;
         let contents: Vec<&str> = evs.iter().map(|e| e.content.as_str()).collect();
@@ -1602,11 +1690,11 @@ mod tests {
 
         let mut store = Store::open(&db_path).unwrap();
         let mut cursors = CursorMap::new();
-        let mut match_cache = HashMap::new();
         let mut skipped = Vec::new();
         let mut stats = SyncStats::default();
-        let roots = vec![fs::canonicalize(&base).unwrap_or(base.clone())];
-        ingest_codex_file(&mut store, &roots, &HashSet::new(), &log_path, &mut cursors, &mut match_cache, &mut skipped, &mut stats).unwrap();
+        let ctx = ProjectContext::resolve(Some(&base)).unwrap();
+        let mut matcher = ProjectMatcher::new(&ctx);
+        ingest_codex_file(&mut store, &mut matcher, &HashSet::new(), &log_path, &mut cursors, &mut skipped, &mut stats).unwrap();
 
         // Previously the image-only message and image-only tool output were dropped (1 event).
         assert_eq!(stats.events_added, 3);
@@ -1678,5 +1766,152 @@ mod tests {
         let joined = append_markers(cleaned, markers);
         assert_eq!(joined, format!("ship it\n{m}"));
         assert_eq!(first_line_title(&joined), "ship it");
+    }
+
+    fn contents(store: &Store) -> Vec<String> {
+        let mut stmt = store
+            .conn()
+            .prepare("SELECT content FROM events ORDER BY content")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn claude_collision_checks_initial_cwd_even_with_an_existing_cursor() {
+        let home = temp_dir("claude-collision");
+        let ours = home.join("my_repo");
+        let other = home.join("my-repo");
+        fs::create_dir(&ours).unwrap();
+        fs::create_dir(&other).unwrap();
+        let encoded = encode_claude_project_dir(&ours);
+        assert_eq!(encoded, encode_claude_project_dir(&other));
+        let dir = home.join(".claude/projects").join(encoded);
+        fs::create_dir_all(&dir).unwrap();
+        let append = |name: &str, item: Value| {
+            let path = dir.join(format!("{name}.jsonl"));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            writeln!(file, "{item}").unwrap();
+            path
+        };
+        let turn = |cwd: Option<&Path>, text: &str| {
+            let mut item = json!({"type":"user","message":{"role":"user","content":text}});
+            if let Some(dir) = cwd {
+                item["cwd"] = json!(dir);
+            }
+            item
+        };
+        let metadata = json!({"type":"file-history-snapshot","snapshot":{"cwd":other}});
+        append("local", metadata.clone());
+        append("local", turn(Some(&ours), "first"));
+        append("local", turn(Some(&other), "after cd"));
+        append("local/subagents/bad", turn(Some(&other), "foreign child"));
+        let delayed = append("delayed", metadata);
+        let waiting = append("later/subagents/child", turn(None, "child"));
+        let foreign = append("foreign", turn(Some(&other), "foreign"));
+        let legacy = append("legacy", turn(Some(&other), "previously imported"));
+        let adopted = append("side", turn(Some(&other), "side"));
+        append("side/subagents/sub", turn(Some(&other), "side child"));
+
+        let ctx = ProjectContext::resolve(Some(&ours)).unwrap();
+        let mut store = Store::open(&home.join("rem.db")).unwrap();
+        let (mtime, len) = file_mtime_and_len(&legacy).unwrap();
+        save_cursor(&store, &legacy.to_string_lossy(), len, mtime, 5).unwrap();
+        let sync = |store: &mut Store, ids| {
+            let mut cursors = store.load_all_cursors();
+            let adopted = crate::t3::Adopted {
+                ids,
+                ..Default::default()
+            };
+            sync_claude_code(
+                store,
+                &mut ProjectMatcher::new(&ctx),
+                &adopted,
+                &home,
+                &mut cursors,
+                &mut SyncStats::default(),
+            )
+            .unwrap();
+            cursors
+        };
+        let cursors = sync(&mut store, HashSet::new());
+        assert_eq!(contents(&store), ["after cd", "first"]);
+        for file in [delayed, waiting] {
+            assert!(!cursors.contains_key(file.to_str().unwrap()));
+        }
+        for file in [foreign, adopted] {
+            assert!(cursors.contains_key(file.to_str().unwrap()));
+        }
+
+        // A later local cwd cannot override an initial foreign cwd. A newly adopted
+        // session and a child whose parent just arrived must replay unchanged files.
+        append("foreign", turn(Some(&ours), "foreign append"));
+        append("legacy", turn(None, "legacy append"));
+        append("delayed", turn(Some(&ours), "delayed"));
+        append("later", turn(Some(&ours), "parent"));
+        sync(&mut store, HashSet::from(["side".into()]));
+        assert_eq!(
+            contents(&store),
+            [
+                "after cd",
+                "child",
+                "delayed",
+                "first",
+                "parent",
+                "side",
+                "side child"
+            ]
+        );
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn codex_excludes_nested_repo_unless_adopted_and_skips_unchanged_files() {
+        let home = temp_dir("codex-iso");
+        let repo = home.join("repo");
+        let nested = repo.join("nested");
+        git(&repo, &["init", "-q"]);
+        git(&nested, &["init", "-q"]);
+        let dir = home.join(".codex/sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let side = "11111111-2222-3333-4444-555555555555";
+        for (id, cwd) in [("local", &repo), ("foreign", &nested), (side, &nested)] {
+            let meta = json!({"type":"session_meta","payload":{"id":id,"cwd":cwd}});
+            let turn = json!({"type":"response_item","payload":{"type":"message","role":"user",
+                "content":[{"type":"input_text","text":id}]}});
+            fs::write(
+                dir.join(format!("rollout-{id}.jsonl")),
+                format!("{meta}\n{turn}\n"),
+            )
+            .unwrap();
+        }
+        let ctx = ProjectContext::resolve(Some(&repo)).unwrap();
+        let mut store = Store::open(&home.join("rem.db")).unwrap();
+        let adopted = HashSet::from([side.to_string()]);
+        let sync = |store: &mut Store| {
+            let mut cursors = store.load_all_cursors();
+            sync_codex(
+                store,
+                &mut ProjectMatcher::new(&ctx),
+                &adopted,
+                &home,
+                &mut cursors,
+                &mut SyncStats::default(),
+            )
+            .unwrap();
+        };
+        sync(&mut store);
+        assert_eq!(contents(&store), [side, "local"]);
+        let writes = store.conn().total_changes();
+        sync(&mut store);
+        assert_eq!(store.conn().total_changes(), writes);
+        fs::remove_dir_all(home).unwrap();
     }
 }

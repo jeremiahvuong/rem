@@ -12,9 +12,9 @@ Specifically made in mind for [T3 Code](https://t3.codes/), however works with v
 
 - **Opt-in per project across git worktrees:** only `rem init` creates `<git-common-dir>/rem.db` (shared by all worktrees, invisible to `git status`; falls back to `~/.local/share/rem/<slug>-<hash>.db` for non-git dirs).
 - **Lazy incremental sync:** on read, ingests new turns from **Claude Code** (including subagents), **Codex**, and **Antigravity** (T3 provider + CLI), skipping unchanged files via `mtime + cursor`.
-- **Cross-project threads:** a T3 thread this project starts in another folder (e.g. a blog post launched from a research repo) is adopted and kept in sync here; threads in that folder that this project didn't start are never ingested.
-- **Cross-machine sync (optional):** point every machine at one private git repo (`rem remote <git-url>`); each project's rem.db pushes its redacted turns there and pulls the other machines' in the background, adding nothing to MCP query latency and never touching the project's own `origin`. Projects without a git remote don't sync.
-- **Clean & redact:** strips T3 harness wrappers and duplicate handoff replays (extracting `thread_id`, with read-only fallback to T3 Code's state db), redacts common secrets, and caps oversized blobs.
+- **Cross-project threads:** rem follows T3 threads and side chats this project starts in another folder. Unrelated threads in that folder stay out of project memory.
+- **Cross-machine sync (optional)** exchanges redacted turns in the background through a private Git repo configured with `rem remote <git-url>`. Projects without a Git remote stay local. Rem never pushes memory to the project's own `origin`.
+- **Clean & redact:** strips T3 wrappers and duplicate handoff replays, redacts common secrets, and caps oversized blobs. A read-only lookup in T3 Code's state database identifies each fork's own thread. The handoff supplies a fallback `thread_id` when available.
 
 ## MCP
 
@@ -27,6 +27,8 @@ Specifically made in mind for [T3 Code](https://t3.codes/), however works with v
 - `memory_read` — read verbatim turns by `session_id` (`start_seq..=end_seq`) or chronologically across a handed-off `thread_id`, optionally filtered by `roles`
 - `memory_query` — read-only SQLite `SELECT`/`WITH` escape hatch (2s timeout)
 - `memory_append` — append an explicit `handoff`, `decision`, or `note`
+
+`memory_search` skips the caller's session when it can identify it from request metadata, Claude Code, or T3's active provider. The response names it in `excluded_session`. Earlier sessions in the same thread remain searchable. Default search also skips rem's own tool calls and results. Set `role` to `tool_call` or `tool_result` to inspect them, or use `memory_read` to read any session directly.
 
 ## Explorer
 

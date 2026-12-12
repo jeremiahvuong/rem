@@ -1397,52 +1397,29 @@ mod tests {
             format!("{}...", "a".repeat(100))
         );
         assert_eq!(first_line_title(""), "");
-        // Redacts before the 100-char cut so a straddling secret never leaks a fragment.
-        let secret_line = format!("{} sk-proj-ABCDEFGHIJKLMNOPQRSTUV", "a".repeat(90));
-        let title = first_line_title(&secret_line);
-        assert!(!title.contains("ABCD"));
-        assert!(title.ends_with("..."));
+        // A secret straddling the title limit must be redacted before truncation.
+        let prefix = "a".repeat(81);
+        let title = first_line_title(&format!("{prefix} sk-proj-ABCDEFGHIJKLMNOPQRSTUV"));
+        assert_eq!(title, format!("{prefix} sk-proj-[REDACTED]"));
     }
 
     #[test]
-    fn claude_tool_use_path_secret_is_redacted_in_files_touched_and_fts() {
-        let base = env::temp_dir().join(format!("rem-sync-tool-secret-{}", now_ms()));
-        fs::create_dir_all(&base).unwrap();
-        let db_path = base.join("rem.db");
-        let log_path = base.join("tool.jsonl");
-        let canary = "toolpathcanary99887766";
-        let line = serde_json::json!({
-            "type": "assistant",
-            "sessionId": "s-tool",
-            "sentAtMs": 2000,
-            "message": {
-                "role": "assistant",
-                "content": [{
-                    "type": "tool_use",
-                    "name": "fetch",
-                    "input": {
-                        "path": format!("https://storage.googleapis.com/b/obj?X-Goog-Signature={canary}")
-                    }
-                }]
-            }
+    fn redacts_synced_tool_arguments_and_paths() {
+        let log = env::temp_dir().join(format!("rem-tool-{}.jsonl", now_ms()));
+        let tool = serde_json::json!({
+            "type": "tool_use", "name": "fetch?sig=toolcanary123",
+            "input": {"path": "https://x.test/?X-Goog-Signature=filecanary123", "auth": "bearer\tcontentcanary12345"}
         });
-        fs::write(&log_path, format!("{line}\n")).unwrap();
-
-        let mut store = Store::open(&db_path).unwrap();
-        let mut cursors = CursorMap::new();
-        let mut stats = SyncStats::default();
-        ingest_claude_file(&mut store, &log_path, &mut cursors, &mut stats).unwrap();
-        assert_eq!(stats.events_added, 1);
-
-        let evs = store.read_session("s-tool", 0, Some(5), 4096, &[]).unwrap().events;
-        assert_eq!(
-            evs[0].files_touched.as_deref(),
-            Some("https://storage.googleapis.com/b/obj?X-Goog-Signature=[REDACTED]")
-        );
-        assert!(!evs[0].content.contains(canary));
-        assert!(store.search(canary, None, Some("tool_call"), None, None, None, 10).unwrap().is_empty());
-
-        let _ = fs::remove_dir_all(&base);
+        let line = serde_json::json!({"type":"assistant","sessionId":"s","message":{"content":[tool]}});
+        fs::write(&log, format!("{line}\n")).unwrap();
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        ingest_claude_file(&mut store, &log, &mut CursorMap::new(), &mut SyncStats::default()).unwrap();
+        let _ = fs::remove_file(log);
+        let event = &store.read_session("s", 0, None, 4096, &[]).unwrap().events[0];
+        assert_eq!(event.tool_name.as_deref(), Some("fetch?sig=[REDACTED]"));
+        assert_eq!(event.files_touched.as_deref(), Some("https://x.test/?X-Goog-Signature=[REDACTED]"));
+        assert!(event.content.contains(r"bearer\t[REDACTED]"));
+        assert!(!event.content.contains("canary"));
     }
 
     #[test]

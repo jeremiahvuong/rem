@@ -47,11 +47,15 @@ fn sync_at(
     let version = store.conn().query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
         .map_err(|e| e.to_string())?;
     let known_roots = &store.record_and_load_roots(worktree_roots);
+    // Another process can add a root between the version read and the roots query.
+    // Never publish skipped IDs learned under an older set of roots with the new scope.
+    let scope = hints::hash(known_roots);
+    let stamp = (version, scope);
     let mut cursors = match store.cursor_cache.take() {
-        Some((v, cursors)) if v == version => cursors,
+        Some((cached, cursors)) if cached == stamp => cursors,
         _ => {
             let mut rows = store.load_all_cursors().map_err(|e| format!("load cursors failed: {e}"))?;
-            hints::restore(store.conn(), known_roots, &mut rows);
+            hints::restore(store.conn(), scope, &mut rows);
             rows
         }
     };
@@ -81,9 +85,9 @@ fn sync_at(
     })?;
     if stats.hints_changed {
         // Only publish after the SQLite transactions succeed. A failed cache write is harmless.
-        let _ = hints::save(store.conn(), known_roots, &cursors);
+        let _ = hints::save(store.conn(), scope, &cursors);
     }
-    store.cursor_cache = Some((version, cursors));
+    store.cursor_cache = Some((stamp, cursors));
     Ok(stats)
 }
 
@@ -1795,13 +1799,14 @@ mod tests {
         };
         cursor.save(store.conn(), key).unwrap();
         let rows = CursorMap::from([(key.to_owned(), cursor)]);
-        hints::save(store.conn(), &[], &rows).unwrap();
+        hints::save(store.conn(), 0, &rows).unwrap();
         drop(store);
 
         let store = Store::open(&db).unwrap();
         let restored = || {
             let mut saved = store.load_all_cursors().unwrap();
-            hints::restore(store.conn(), &[], &mut saved);
+            // A new worktree changes skip eligibility, not an ingested log's fingerprint.
+            hints::restore(store.conn(), 1, &mut saved);
             saved
         };
         assert_eq!(restored(), rows);
@@ -1813,7 +1818,7 @@ mod tests {
         bytes[i] = b'4';
         fs::write(&path, bytes).unwrap();
         assert_eq!(restored(), store.load_all_cursors().unwrap());
-        hints::save(store.conn(), &[], &rows).unwrap();
+        hints::save(store.conn(), 0, &rows).unwrap();
         store.conn().execute("UPDATE ingest_cursors SET next_seq = 2", []).unwrap();
         assert_eq!(restored(), store.load_all_cursors().unwrap());
         fs::remove_dir_all(home).unwrap();
@@ -1828,12 +1833,16 @@ mod tests {
         for external in [false, true] {
             let db = home.join(format!("{external}.db"));
             let mut store = Store::open(&db).unwrap();
-            let sync = |s: &mut Store| sync_at(s, &[home.join("project")], &home, &home.join("absent")).unwrap().events_added;
+            let sync = |s: &mut Store| {
+                sync_at(s, &[home.join("project")], &home, &home.join("absent")).unwrap().events_added
+            };
             assert_eq!(sync(&mut store), 0);
             if external {
                 Store::open(&db).unwrap().record_and_load_roots(std::slice::from_ref(&home));
             } else {
-                store.record_and_load_roots(std::slice::from_ref(&home));
+                // Same-connection writes leave data_version unchanged. This models a root
+                // committed by another writer between the version read and the roots query.
+                store.conn().execute("INSERT INTO known_roots VALUES (?1)", [home.to_str().unwrap()]).unwrap();
             }
             assert_eq!(sync(&mut store), 1);
             assert_eq!(contents(&store, "session"), ["Worktree"]);

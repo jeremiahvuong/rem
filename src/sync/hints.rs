@@ -17,6 +17,8 @@ pub(super) fn hash(value: &(impl Hash + ?Sized)) -> u64 {
 }
 
 fn key(scope: u64, path: &str, c: &Cursor) -> u64 {
+    // New worktrees affect skipped rollouts. Imported prefixes remain verifiable.
+    let scope = if c.seq == 0 { scope } else { 0 };
     hash(&(scope, path, c.offset, c.mtime, c.seq))
 }
 
@@ -58,11 +60,10 @@ fn read(path: &Path, count: usize) -> Option<Hints> {
     serde_json::from_slice(json).ok()
 }
 
-pub(super) fn restore(conn: &Connection, roots: &[PathBuf], rows: &mut CursorMap) {
+pub(super) fn restore(conn: &Connection, scope: u64, rows: &mut CursorMap) {
     let Some(hints) = path(conn).and_then(|p| read(&p, rows.len())) else {
         return;
     };
-    let scope = hash(roots);
     for (file, c) in rows {
         if let Some(&pair) = hints.get(&key(scope, file, c)) {
             (c.codex_id_hash, c.fingerprint) = pair;
@@ -70,11 +71,10 @@ pub(super) fn restore(conn: &Connection, roots: &[PathBuf], rows: &mut CursorMap
     }
 }
 
-pub(super) fn save(conn: &Connection, roots: &[PathBuf], rows: &CursorMap) -> io::Result<()> {
+pub(super) fn save(conn: &Connection, scope: u64, rows: &CursorMap) -> io::Result<()> {
     let Some(path) = path(conn) else {
         return Ok(());
     };
-    let scope = hash(roots);
     let hints: Hints = rows
         .iter()
         .filter(|(_, c)| c.codex_id_hash.is_some() || c.fingerprint.is_some())
@@ -89,7 +89,11 @@ pub(super) fn save(conn: &Connection, roots: &[PathBuf], rows: &CursorMap) -> io
         }
     }
     let json = serde_json::to_vec(&hints)?;
-    let tmp = path.with_extension(format!("hints.{}.tmp", std::process::id()));
+    let tmp = path.with_extension(format!(
+        "hints.{}.{}.tmp",
+        std::process::id(),
+        crate::db::now_ms()
+    ));
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
     #[cfg(unix)]

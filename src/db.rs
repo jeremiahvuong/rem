@@ -53,7 +53,7 @@ pub struct Store {
     conn: Connection,
     db_path: PathBuf,
     ro_conn: Option<Connection>,
-    pub(crate) cursor_cache: Option<(i64, HashMap<String, Cursor>)>,
+    pub(crate) cursor_cache: Option<((i64, u64), HashMap<String, Cursor>)>,
     pub(crate) last_t3_sync: Option<crate::t3::T3Cache>,
 }
 
@@ -278,7 +278,6 @@ impl Store {
         // Only acquire a write lock when a genuinely new root appears.
         for r in current {
             if !all.contains(r) {
-                self.cursor_cache = None; // A skipped rollout may belong to the new root.
                 if let Ok(mut stmt) = self
                     .conn
                     .prepare_cached("INSERT OR IGNORE INTO known_roots (root) VALUES (?1)")

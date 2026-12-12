@@ -1,4 +1,4 @@
-use crate::db::Store;
+use crate::db::{AppendError, Store};
 use crate::project::ProjectContext;
 use rusqlite::params;
 use serde::Serialize;
@@ -48,6 +48,21 @@ pub struct SyncStats {
     pub files_scanned: usize,
     pub files_ingested: usize,
     pub events_added: usize,
+    pub warning: Option<String>,
+}
+
+impl SyncStats {
+    // A conflicting file has already rolled back its turns and cursor. Other
+    // files can still sync. Storage failures affect the whole database.
+    pub(crate) fn finish_file(&mut self, result: Result<(), AppendError>) -> Result<(), String> {
+        match result {
+            Err(AppendError::Conflict(message)) => {
+                self.warning.get_or_insert(message);
+                Ok(())
+            }
+            other => other.map_err(String::from),
+        }
+    }
 }
 
 pub fn sync_project_transcripts(
@@ -90,6 +105,9 @@ pub fn sync_project_transcripts(
         }
     }
 
+    if let Some(warning) = &stats.warning {
+        eprintln!("rem sync warning: {warning}. The transcript will be retried.");
+    }
     Ok(stats)
 }
 
@@ -275,7 +293,7 @@ fn sync_claude_code(
     let mut skipped = Vec::new();
     let result = candidates.into_iter().try_for_each(|candidate| {
         stats.files_scanned += 1;
-        ingest_claude_file(
+        let result = ingest_claude_file(
             store,
             matcher,
             candidate,
@@ -283,7 +301,8 @@ fn sync_claude_code(
             cursors,
             &mut skipped,
             stats,
-        )
+        );
+        stats.finish_file(result)
     });
     flush_skipped_cursors(store, cursors, skipped)?;
     result
@@ -306,7 +325,7 @@ fn ingest_claude_file(
     cursors: &mut CursorMap,
     skipped_cursors: &mut Vec<(String, u64, i64, i64)>,
     stats: &mut SyncStats,
-) -> Result<(), String> {
+) -> Result<(), AppendError> {
     let ClaudeCandidate {
         path,
         is_adopted,
@@ -676,7 +695,8 @@ fn sync_codex(
     let mut skipped = Vec::new();
     let result = files.into_iter().try_for_each(|path| {
         stats.files_scanned += 1;
-        ingest_codex_file(store, matcher, adopted, &path, cursors, &mut skipped, stats)
+        let result = ingest_codex_file(store, matcher, adopted, &path, cursors, &mut skipped, stats);
+        stats.finish_file(result)
     });
     flush_skipped_cursors(store, cursors, skipped)?;
     result
@@ -706,7 +726,7 @@ fn ingest_codex_file(
     cursors: &mut CursorMap,
     skipped_cursors: &mut Vec<(String, u64, i64, i64)>,
     stats: &mut SyncStats,
-) -> Result<(), String> {
+) -> Result<(), AppendError> {
     let Some((mtime_ms, len)) = file_mtime_and_len(path) else {
         return Ok(());
     };
@@ -1302,7 +1322,7 @@ mod tests {
 
         assert_eq!(ingest_local_claude(&mut store, &log_path), 1);
 
-        let evs = store.read_session("s1", 0, Some(10), 4096, &[]).unwrap().events;
+        let evs = store.read_session("s1", 0, Some(10), crate::db::ReadOptions::capped(4096), &[]).unwrap().events;
         assert_eq!(evs.len(), 2);
         assert_eq!(evs[1].content, "Partial finished");
 
@@ -1397,11 +1417,11 @@ mod tests {
 
         // Outside the project: skipped, leaving a cursor at the end of the file.
         ingest(&mut store, &HashSet::new(), &mut cursors);
-        assert!(store.read_session(id, 0, Some(5), 4096, &[]).unwrap().events.is_empty());
+        assert!(store.read_session(id, 0, Some(5), crate::db::ReadOptions::capped(4096), &[]).unwrap().events.is_empty());
 
         // Once adopted, the whole file is ingested despite that cursor.
         ingest(&mut store, &HashSet::from([id.to_string()]), &mut cursors);
-        assert_eq!(store.read_session(id, 0, Some(5), 4096, &[]).unwrap().events.len(), 1);
+        assert_eq!(store.read_session(id, 0, Some(5), crate::db::ReadOptions::capped(4096), &[]).unwrap().events.len(), 1);
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1432,7 +1452,7 @@ mod tests {
         writeln!(file, "{}", serde_json::json!({"type":"response_item","payload":{
             "type":"message","role":"user","content":"First turn"}})).unwrap();
         ingest(&mut store);
-        let page = store.read_thread("side", 0, Some(5), 4096, &[]).unwrap();
+        let page = store.read_thread("side", 0, Some(5), crate::db::ReadOptions::capped(4096), &[]).unwrap();
         assert_eq!(page.events[0].seq, 0);
         assert_eq!(page.events[0].content, "First turn");
         let _ = fs::remove_dir_all(&base);
@@ -1462,8 +1482,8 @@ mod tests {
         assert_eq!(ingest_local_claude(&mut store, &parent_log), 1);
         assert_eq!(ingest_local_claude(&mut store, &sub_log), 1);
 
-        let parent_evs = store.read_session("p1", 0, Some(5), 4096, &[]).unwrap().events;
-        let sub_evs = store.read_session("p1:subagent:abc", 0, Some(5), 4096, &[]).unwrap().events;
+        let parent_evs = store.read_session("p1", 0, Some(5), crate::db::ReadOptions::capped(4096), &[]).unwrap().events;
+        let sub_evs = store.read_session("p1:subagent:abc", 0, Some(5), crate::db::ReadOptions::capped(4096), &[]).unwrap().events;
         assert_eq!(parent_evs.len(), 1);
         assert_eq!(sub_evs.len(), 1);
 
@@ -1651,7 +1671,7 @@ mod tests {
         let mut store = Store::open(&db_path).unwrap();
         assert_eq!(ingest_local_claude(&mut store, &log), 3);
 
-        let evs = store.read_session("img", 0, Some(10), 4096, &[]).unwrap().events;
+        let evs = store.read_session("img", 0, Some(10), crate::db::ReadOptions::capped(4096), &[]).unwrap().events;
         let contents: Vec<&str> = evs.iter().map(|e| e.content.as_str()).collect();
         assert_eq!(
             contents,
@@ -1698,7 +1718,7 @@ mod tests {
 
         // Previously the image-only message and image-only tool output were dropped (1 event).
         assert_eq!(stats.events_added, 3);
-        let evs = store.read_session("codex-img", 0, Some(10), 4096, &[]).unwrap().events;
+        let evs = store.read_session("codex-img", 0, Some(10), crate::db::ReadOptions::capped(4096), &[]).unwrap().events;
         let contents: Vec<&str> = evs.iter().map(|e| e.content.as_str()).collect();
         assert_eq!(
             contents,

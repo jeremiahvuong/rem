@@ -25,7 +25,7 @@ Specifically made in mind for [T3 Code](https://t3.codes/), however works with v
 - `memory_list_sessions` — orient on recent sessions, branches, and `thread_id`s
 - `memory_search` — FTS5 BM25 search returning ranked snippets (decisions/handoffs first; falls back to OR when nothing matches every term)
 - `memory_read` — read verbatim turns by `session_id` (`start_seq..=end_seq`) or chronologically across a handed-off `thread_id`, optionally filtered by `roles`
-- `memory_query` — read-only SQLite `SELECT`/`WITH` escape hatch (2s timeout)
+- `memory_query` — read-only SQLite `SELECT`/`WITH` escape hatch (~2s timeout, 256 KiB result budget)
 - `memory_append` — append an explicit `handoff`, `decision`, or `note`
 
 `memory_search` skips the caller's session when it can identify it from request metadata, Claude Code, or T3's active provider. The response names it in `excluded_session`. Earlier sessions in the same thread remain searchable. Default search also skips rem's own tool calls and results. Set `role` to `tool_call` or `tool_result` to inspect them, or use `memory_read` to read any session directly.
@@ -39,7 +39,7 @@ rem explorer [dir] [--port N] [--no-open]   # alias: rem ui
 Starts a zero-dependency local web UI (`127.0.0.1`) to browse project memory directly in your browser:
 - Browse sessions across Claude Code, Codex, and Antigravity, or click **thread** to view a handed-off T3 thread chronologically.
 - Instant FTS5 search with role filters (`user`, `assistant`, `commands`, `results`, `handoff`).
-- Built-in read-only SQL box (2s timeout) and on-demand **Sync**.
+- Built-in read-only SQL box (~2s timeout) and on-demand **Sync**.
 
 ## Install & Setup
 

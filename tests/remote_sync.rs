@@ -183,6 +183,66 @@ fn shared_transcript_keeps_each_writers_next_turn_in_both_arrival_orders() {
 }
 
 #[test]
+fn rewritten_fork_does_not_block_other_files_providers_or_publication() {
+    let p = Project::new("rewritten");
+    p.enable_sync();
+    let db = Connection::open(p.0.join("rem.db")).unwrap();
+    db.execute_batch(
+        "INSERT INTO sessions(session_id, machine_id, agent, started_at, updated_at)
+         VALUES ('s', 'peer', 'claude-code', 1, 1);
+         INSERT INTO events(session_id, seq, ts, role, content, is_remote)
+         VALUES ('s', 0, 1, 'user', 'peer', 1);",
+    ).unwrap();
+    let root = p.0.canonicalize().unwrap();
+    let encoded = root.to_string_lossy().replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+    let dir = p.0.join(".claude/projects").join(encoded);
+    fs::create_dir_all(&dir).unwrap();
+    let turn = |text: &str| format!("{}\n", json!({"type":"user", "cwd":root,
+        "message":{"role":"user","content":text}}));
+    let log = dir.join("s.jsonl");
+    let original = turn("local history before a rewrite");
+    fs::write(&log, &original).unwrap();
+    assert!(p.rem("sync").output().unwrap().status.success());
+    let cursor = || db.query_row(
+        "SELECT byte_offset, next_seq FROM ingest_cursors WHERE file_path LIKE '%/s.jsonl'",
+        [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    ).unwrap();
+    let before = cursor();
+    fs::write(&log, turn("shorter")).unwrap();
+    fs::write(dir.join("z.jsonl"), turn("other Claude turn")).unwrap();
+    let codex = p.0.join(".codex/sessions");
+    fs::create_dir_all(&codex).unwrap();
+    let meta = json!({"type":"session_meta","payload":{"id":"cx","cwd":root}});
+    let item = json!({"type":"response_item","payload":{"type":"message","role":"user",
+        "content":[{"type":"input_text","text":"Codex turn"}]}});
+    fs::write(codex.join("rollout-cx.jsonl"), format!("{meta}\n{item}\n")).unwrap();
+    for _ in 0..2 {
+        let output = p.rem("sync").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unresolved local turn conflict"));
+        assert_eq!(cursor(), before);
+        let published: i64 = db.query_row("SELECT export_seq FROM remote_state", [], |r| r.get(0)).unwrap();
+        assert_eq!(published, 3);
+    }
+    let texts: String = db.query_row(
+        "SELECT group_concat(content, '|') FROM (SELECT content FROM events ORDER BY content)",
+        [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(texts, "Codex turn|local history before a rewrite|other Claude turn|peer");
+    fs::write(&log, original + &turn("resumed")).unwrap();
+    assert!(p.rem("sync").output().unwrap().status.success());
+    assert_eq!(cursor().1, 2);
+
+    // SQLite failures must still fail the sync.
+    db.execute_batch("CREATE TRIGGER fail_insert BEFORE INSERT ON events
+                      BEGIN SELECT RAISE(ABORT, 'write failure'); END;").unwrap();
+    fs::write(dir.join("next.jsonl"), turn("storage check")).unwrap();
+    let output = p.rem("sync").output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("write failure"));
+}
+
+#[test]
 fn relative_git_environment_cannot_redirect_a_pinned_projects_remote() {
     let project = Project::new("pinned");
     let caller = Project::new("caller");

@@ -1,13 +1,19 @@
 use crate::project::ProjectContext;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::limits::Limit;
 use rusqlite::{params, types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAX_EVENT_CHARS: usize = 32_768;
+pub const RESPONSE_BUDGET: usize = 256 * 1024;
+// Space for row_count/rows/truncated or next_start/truncated (including delimiters).
+pub const RESPONSE_RESERVE: usize = 64;
 const DEFAULT_READ_EVENTS: i64 = 21;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const SCHEMA_VERSION: i64 = 6;
@@ -45,6 +51,77 @@ pub struct Store {
     db_path: PathBuf,
     ro_conn: Option<Connection>,
     pub(crate) last_t3_sync: Option<crate::t3::SyncStamp>,
+}
+
+#[derive(Debug)]
+pub(crate) enum AppendError {
+    Conflict(String),
+    Storage(String),
+}
+
+impl From<String> for AppendError {
+    fn from(message: String) -> Self {
+        Self::Storage(message)
+    }
+}
+
+impl From<AppendError> for String {
+    fn from(error: AppendError) -> Self {
+        match error {
+            AppendError::Conflict(message) | AppendError::Storage(message) => message,
+        }
+    }
+}
+
+/// Local ingestion and peer imports must compare the same values they write.
+pub(crate) struct EventText<'a> {
+    pub tool: Option<Cow<'a, str>>,
+    pub content: Cow<'a, str>,
+    pub files: Option<Cow<'a, str>>,
+}
+
+impl<'a> EventText<'a> {
+    pub fn new(tool: Option<&'a str>, content: &'a str, files: Option<&'a str>) -> Self {
+        Self {
+            tool: tool.map(redact_secrets_cow),
+            content: sanitize_content_cow(content),
+            files: files.map(redact_secrets_cow),
+        }
+    }
+
+    pub fn matching_row(
+        &self, db: &Connection, sid: &str, seq: i64, ts: i64, role: &str, keep_local: bool,
+    ) -> rusqlite::Result<Option<(i64, bool)>> {
+        let mut stmt = db.prepare_cached(
+            "SELECT id, is_remote, ts, tool_name, files_touched FROM events
+             WHERE session_id = ?1 AND seq = ?2 AND ((?3 AND is_remote = 0) OR (role = ?4 AND content = ?5))",
+        )?;
+        let mut rows = stmt.query(params![sid, seq, keep_local, role, self.content])?;
+        let Some(row) = rows.next()? else { return Ok(None) };
+        let remote = row.get::<_, bool>(1)?;
+        let hit = Some((row.get(0)?, remote));
+        if keep_local && !remote {
+            return Ok(hit);
+        }
+        // Older databases stored raw tool names and paths. Compare them in
+        // memory so the original append-only rows remain untouched.
+        let matches = |index, field: Option<&str>| -> rusqlite::Result<bool> {
+            let old = row.get::<_, Option<String>>(index)?;
+            Ok(old.as_deref() == field || old.as_deref().map(redact_secrets_cow).as_deref() == field)
+        };
+        if !matches(3, self.tool.as_deref())? || !matches(4, self.files.as_deref())? {
+            return Ok(None);
+        }
+        // A file's mtime can vary on replay. For lossy redactions require
+        // matching timestamps too, since distinct calls can look identical.
+        if row.get::<_, i64>(2)? != ts
+            && [Some(self.content.as_ref()), self.tool.as_deref(), self.files.as_deref()]
+                .into_iter().flatten().any(|s| s.contains("[REDACTED]") || s.contains("[PRIVATE KEY REDACTED]"))
+        {
+            return Ok(None);
+        }
+        Ok(hit)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -101,10 +178,30 @@ pub struct EventRecord {
     pub files_touched: Option<String>,
 }
 
-#[derive(Debug)]
+pub struct ReadOptions {
+    /// Cap all roles in bytes. Zero disables the cap. None caps only tool events.
+    pub max_chars_per_event: Option<usize>,
+    /// Serialized event bytes including commas, excluding brackets and metadata.
+    pub max_bytes: Option<usize>,
+}
+
+impl ReadOptions {
+    pub fn capped(cap: usize) -> Self {
+        Self { max_chars_per_event: Some(cap), max_bytes: None }
+    }
+}
+
+#[derive(Debug, Default)]
 pub struct ReadPage {
     pub events: Vec<EventRecord>,
     pub next_start: Option<i64>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct QueryResult {
+    pub rows: Vec<Value>,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -337,12 +434,12 @@ impl Store {
         map
     }
 
-    pub fn query_read_only(&mut self, sql: &str, max_rows: usize) -> Result<Vec<Value>, String> {
-        if self.ro_conn.is_none() {
-            let conn = open_read_only_conn(&self.db_path)?;
-            self.ro_conn = Some(conn);
-        }
-        exec_read_only_query(self.ro_conn.as_ref().unwrap(), sql, max_rows)
+    pub fn query_read_only(&mut self, sql: &str, max_rows: usize) -> Result<QueryResult, String> {
+        let conn = match &self.ro_conn {
+            Some(conn) => conn,
+            None => self.ro_conn.insert(open_read_only_conn(&self.db_path)?),
+        };
+        exec_read_only_query(conn, sql, max_rows)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -397,10 +494,28 @@ impl Store {
     // A local provider may start writing an ID already imported from a peer.
     // Keep the local fork stable even if the database changes publishing ID.
     fn local_fork(&self, sid: &str) -> Result<String, String> {
-        self.conn.prepare_cached("SELECT legacy_suffix FROM remote_state WHERE id = 1")
+        let err = |e: rusqlite::Error| format!("failed to resolve local fork: {e}");
+        let suffix = self.conn.prepare_cached("SELECT legacy_suffix FROM remote_state WHERE id = 1")
             .and_then(|mut s| s.query_row([], |r| r.get::<_, String>(0)))
-            .map(|suffix| format!("{sid}:local:{suffix}"))
-            .map_err(|e| format!("failed to resolve local fork: {e}"))
+            .map_err(err)?;
+        self.writable_fork(sid, "local", &suffix)
+    }
+
+    // A copied database may have inherited the same suffix as a peer. Skip
+    // peer-owned IDs in a stable order and reuse our existing fork on replay.
+    fn writable_fork(&self, sid: &str, kind: &str, suffix: &str) -> Result<String, String> {
+        let err = |e: rusqlite::Error| format!("failed to check fork owner: {e}");
+        let mut peer = self.conn.prepare_cached(
+            "SELECT 1 FROM sessions WHERE session_id = ?1 AND machine_id IS NOT NULL",
+        ).map_err(err)?;
+        let mut n = u32::from_str_radix(suffix, 16).map_err(|_| "invalid replica suffix")?;
+        loop {
+            let id = format!("{sid}:{kind}:{n:08x}");
+            if !peer.exists([&id]).map_err(err)? {
+                return Ok(id);
+            }
+            n = n.wrapping_add(1);
+        }
     }
 
     /// Append to a peer-owned session under a local ID, inheriting its thread.
@@ -420,7 +535,7 @@ impl Store {
             "SELECT thread_id FROM sessions WHERE session_id = ?1 AND machine_id IS NOT NULL",
         ).and_then(|mut s| s.query_row([&sid], |r| r.get(0)).optional()).map_err(err)?;
         Ok(match parent {
-            Some(thread) => (format!("{sid}:append:{}", suffix()?), thread),
+            Some(thread) => (self.writable_fork(&sid, "append", &suffix()?)?, thread),
             None => (sid, None),
         })
     }
@@ -434,12 +549,8 @@ impl Store {
         tool_name: Option<&str>,
         raw_content: &str,
         files_touched: Option<&str>,
-    ) -> Result<i64, String> {
-        let content = sanitize_content_cow(raw_content);
-        let tool = tool_name.map(redact_secrets_cow);
-        let tool_name = tool.as_deref();
-        let files = files_touched.map(redact_secrets_cow);
-        let files_touched = files.as_deref();
+    ) -> Result<i64, AppendError> {
+        let text = EventText::new(tool_name, raw_content, files_touched);
 
         if let Some(explicit_seq) = seq {
             let err = |e: rusqlite::Error| format!("append_event failed: {e}");
@@ -448,19 +559,16 @@ impl Store {
                  SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 FROM sessions WHERE session_id = ?1 AND machine_id IS NULL",
             ).map_err(err)?;
             let mut insert = |id: &str| stmt.execute(params![
-                id, explicit_seq, ts, role, tool_name, content.as_ref(), files_touched,
+                id, explicit_seq, ts, role, text.tool, text.content, text.files,
             ]).map_err(err);
             if insert(session_id)? != 0 {
                 return Ok(explicit_seq);
             }
             // A shared opening can stay in place. A divergent local turn must
             // survive even when a pre-v6 import already occupied this slot.
-            let replay = |id: &str, keep_local: bool| self.conn.prepare_cached(
-                "SELECT 1 FROM events WHERE session_id = ?1 AND seq = ?2 AND ((?7 AND is_remote = 0) OR
-                 (role = ?3 AND tool_name IS ?4 AND content = ?5 AND files_touched IS ?6))",
-            ).and_then(|mut s| s.exists(params![
-                id, explicit_seq, role, tool_name, content.as_ref(), files_touched, keep_local,
-            ])).map_err(err);
+            let replay = |id: &str, keep_local| text
+                .matching_row(&self.conn, id, explicit_seq, ts, role, keep_local)
+                .map(|row| row.is_some()).map_err(err);
             if !replay(session_id, true)? {
                 let fork = self.local_fork(session_id)?;
                 // For a peer-owned ID upsert_session already created the fork.
@@ -472,7 +580,9 @@ impl Store {
                      FROM sessions WHERE session_id = ?1 AND machine_id IS NULL",
                 ).and_then(|mut s| s.execute([session_id, &fork])).map_err(err)?;
                 if insert(&fork)? == 0 && !replay(&fork, false)? {
-                    return Err(format!("unresolved local turn conflict in {fork} at {explicit_seq}"));
+                    return Err(AppendError::Conflict(format!(
+                        "unresolved local turn conflict in {} at {explicit_seq}", redact_secrets_cow(&fork)
+                    )));
                 }
             }
             return Ok(explicit_seq);
@@ -492,10 +602,10 @@ impl Store {
             )
             .map_err(|e| format!("append_event prepare failed: {e}"))?;
         stmt.query_row(
-            params![session_id, ts, role, tool_name, content.as_ref(), files_touched],
+            params![session_id, ts, role, text.tool, text.content, text.files],
             |r| r.get::<_, i64>(0),
         )
-        .map_err(|e| format!("append_event failed: {e}"))
+        .map_err(|e| AppendError::Storage(format!("append_event failed: {e}")))
     }
 
     pub fn list_sessions(
@@ -524,6 +634,7 @@ impl Store {
                    AND (?2 IS NULL OR s.agent = ?2)
                    AND (?3 IS NULL OR s.thread_id = ?3)
                    AND (?4 IS NULL OR s.updated_at >= ?4)
+                   AND (s.session_id NOT GLOB '*:local:????????' OR event_count > 0)
                  ORDER BY s.updated_at DESC
                  LIMIT ?5",
             )
@@ -643,7 +754,11 @@ impl Store {
                    ))
                    AND (?4 IS NULL OR COALESCE(e.files_touched, '') LIKE ?4)
                    AND (?5 IS NULL OR e.ts >= ?5)
-                   AND (?7 IS NULL OR e.session_id <> ?7)
+                   -- The caller may also own a local fork. Keep other copies and subagents.
+                   AND (?7 IS NULL OR (e.session_id <> ?7 AND (s.machine_id IS NOT NULL
+                        OR e.session_id NOT GLOB '*:local:????????'
+                        OR substr(e.session_id, -8) GLOB '*[^0-9a-fA-F]*'
+                        OR substr(e.session_id, 1, length(e.session_id) - length(':local:00000000')) <> ?7)))
                  ORDER BY score ASC, e.ts DESC
                  LIMIT ?6",
             )
@@ -687,7 +802,7 @@ impl Store {
         session_id: &str,
         start_seq: i64,
         end_seq: Option<i64>,
-        max_chars_per_event: usize,
+        opts: ReadOptions,
         roles: &[&str],
     ) -> Result<ReadPage, String> {
         let limit = if end_seq.is_some() { 200 } else { DEFAULT_READ_EVENTS };
@@ -703,9 +818,7 @@ impl Store {
             )
             .map_err(|e| format!("read_session prepare failed: {e}"))?;
         let params = params![session_id, start_seq, end_seq, roles_csv(roles), limit + 1];
-        let mut events = collect_events(&mut stmt, params, max_chars_per_event)?;
-        let next_start = (events.len() as i64 > limit).then(|| events.pop().unwrap().seq);
-        Ok(ReadPage { events, next_start })
+        collect_events(&mut stmt, params, limit as usize, opts, None)
     }
 
     /// Events of a thread in time order across its sessions, filtered by `roles` before
@@ -715,7 +828,7 @@ impl Store {
         thread_id: &str,
         offset: i64,
         end_offset: Option<i64>,
-        max_chars_per_event: usize,
+        opts: ReadOptions,
         roles: &[&str],
     ) -> Result<ReadPage, String> {
         let offset = offset.max(0);
@@ -724,10 +837,11 @@ impl Store {
                 end.saturating_sub(offset).saturating_add(1)
             })
             .clamp(1, 200);
+        // Keep large event bodies out of the thread sort. Fetch them only as the page fills.
         let mut stmt = self
             .conn
             .prepare_cached(
-                "SELECT e.id, e.session_id, e.seq, e.ts, e.role, e.tool_name, e.content, e.files_touched
+                "SELECT e.id, e.session_id, e.seq, e.ts
                  FROM events e
                  JOIN sessions s ON s.session_id = e.session_id
                  WHERE s.thread_id = ?1
@@ -736,13 +850,14 @@ impl Store {
                  LIMIT ?2 OFFSET ?3",
             )
             .map_err(|e| format!("read_thread prepare failed: {e}"))?;
+        let body = self
+            .conn
+            .prepare_cached("SELECT role, tool_name, content, files_touched FROM events WHERE id = ?1")
+            .map_err(|e| format!("read_thread prepare failed: {e}"))?;
         let params = params![thread_id, limit + 1, offset, roles_csv(roles)];
-        let mut events = collect_events(&mut stmt, params, max_chars_per_event)?;
-        let next_start = (events.len() as i64 > limit).then(|| {
-            events.pop();
-            offset + limit
-        });
-        Ok(ReadPage { events, next_start })
+        let mut page = collect_events(&mut stmt, params, limit as usize, opts, Some(body))?;
+        page.next_start = page.next_start.map(|_| offset + page.events.len() as i64);
+        Ok(page)
     }
 
     pub fn stats(&self) -> Result<DbStats, String> {
@@ -770,32 +885,77 @@ fn roles_csv(roles: &[&str]) -> Option<String> {
     (!roles.is_empty()).then(|| format!(",{},", roles.join(",")))
 }
 
-/// Maps `id, session_id, seq, ts, role, tool_name, content, files_touched` rows to events.
+struct ByteCounter(usize);
+
+impl io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn serialized_json_len<T: Serialize>(val: &T) -> Result<usize, String> {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, val).map_err(|e| e.to_string())?;
+    Ok(counter.0)
+}
+
+/// Stop at the first omitted event. Session cursors use its seq, thread cursors use offsets.
 fn collect_events(
     stmt: &mut rusqlite::CachedStatement<'_>,
     params: impl rusqlite::Params,
-    max_chars_per_event: usize,
-) -> Result<Vec<EventRecord>, String> {
-    let rows = stmt
-        .query_map(params, |r| {
-            let mut content: String = r.get(6)?;
-            if max_chars_per_event > 0 && content.len() > max_chars_per_event {
-                content = truncate_utf8(&content, max_chars_per_event);
+    limit: usize,
+    opts: ReadOptions,
+    mut body: Option<rusqlite::CachedStatement<'_>>,
+) -> Result<ReadPage, String> {
+    let mut rows = stmt.query(params).map_err(|e| format!("read query failed: {e}"))?;
+    let row_error = |e| format!("read row error: {e}");
+    let mut page = ReadPage::default();
+    let mut used = 0;
+    while let Some(r) = rows.next().map_err(row_error)? {
+        if page.events.len() == limit {
+            page.next_start = Some(r.get(2).map_err(row_error)?);
+            break;
+        }
+        let (id, session_id, seq, ts) = r.try_into().map_err(row_error)?;
+        let (role, tool_name, mut content, files_touched): (String, _, String, _) = match &mut body {
+            Some(stmt) => stmt.query_row([id], |row| row.try_into()).map_err(row_error)?,
+            None => (
+                r.get(4).map_err(row_error)?,
+                r.get(5).map_err(row_error)?,
+                r.get(6).map_err(row_error)?,
+                r.get(7).map_err(row_error)?,
+            ),
+        };
+        let cap = match opts.max_chars_per_event {
+            Some(n) => n,
+            None if role.starts_with("tool_") => 4_000,
+            None => 0,
+        };
+        if cap > 0 && content.len() > cap {
+            content = truncate_utf8(&content, cap);
+        }
+        let event = EventRecord { id, session_id, seq, ts, role, tool_name, content, files_touched };
+        if let Some(budget) = opts.max_bytes {
+            used += serialized_json_len(&event)? + usize::from(!page.events.is_empty());
+            if used > budget {
+                if page.events.is_empty() {
+                    return Err(format!(
+                        "first event needs {used} bytes, with {budget} bytes available after reserving response metadata. Try a smaller max_chars_per_event or select specific fields with memory_query"
+                    ));
+                }
+                page.next_start = Some(seq);
+                page.truncated = true;
+                break;
             }
-            Ok(EventRecord {
-                id: r.get(0)?,
-                session_id: r.get(1)?,
-                seq: r.get(2)?,
-                ts: r.get(3)?,
-                role: r.get(4)?,
-                tool_name: r.get(5)?,
-                content,
-                files_touched: r.get(7)?,
-            })
-        })
-        .map_err(|e| format!("read query failed: {e}"))?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|e| format!("read row error: {e}"))
+        }
+        page.events.push(event);
+    }
+    Ok(page)
 }
 
 fn require_initialized(ctx: &ProjectContext) -> Result<(), String> {
@@ -886,77 +1046,102 @@ fn open_read_only_conn(db_path: &Path) -> Result<Connection, String> {
 
     conn.execute_batch(
         "PRAGMA query_only = ON;
-         PRAGMA busy_timeout = 5000;
+         PRAGMA busy_timeout = 500;
          PRAGMA temp_store = MEMORY;
          PRAGMA mmap_size = 268435456;",
     )
     .map_err(|e| format!("failed to set read-only pragma: {e}"))?;
-    Ok(conn)
-}
 
-#[cfg(test)]
-pub fn read_only_query(db_path: &Path, sql: &str, max_rows: usize) -> Result<Vec<Value>, String> {
-    let conn = open_read_only_conn(db_path)?;
-    exec_read_only_query(&conn, sql, max_rows)
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, 4 * 1024 * 1024);
+    conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, 65_536);
+    conn.set_limit(Limit::SQLITE_LIMIT_COLUMN, 64);
+    conn.set_limit(Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 4_096);
+
+    // SQLite can apply PRAGMAs during prepare, even under EXPLAIN.
+    conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Select | AuthAction::Read { .. } | AuthAction::Recursive => Authorization::Allow,
+        AuthAction::Function { function_name }
+            if !function_name.eq_ignore_ascii_case("load_extension")
+                && !function_name.eq_ignore_ascii_case("fts3_tokenizer") =>
+        {
+            Authorization::Allow
+        }
+        // FTS5 reads `PRAGMA main.data_version` during virtual-table connection.
+        AuthAction::Pragma {
+            pragma_name: "data_version",
+            pragma_value: None,
+        } => Authorization::Allow,
+        // Read-only schema introspection (e.g. `pragma_table_info('events')`).
+        AuthAction::Pragma {
+            pragma_name: "table_info" | "table_xinfo" | "index_list" | "index_info" | "index_xinfo",
+            ..
+        } => Authorization::Allow,
+        _ => Authorization::Deny,
+    }));
+
+    Ok(conn)
 }
 
 pub(crate) fn exec_read_only_query(
     conn: &Connection,
     sql: &str,
     max_rows: usize,
-) -> Result<Vec<Value>, String> {
-    let trimmed = sql.trim();
-    let upper = trimmed.to_ascii_uppercase();
-    if !(upper.starts_with("SELECT") || upper.starts_with("WITH") || upper.starts_with("EXPLAIN")) {
-        return Err("only read-only SELECT / WITH / EXPLAIN queries are permitted".to_string());
-    }
-
-    // Guard against runaway user SQL freezing the single-threaded MCP server.
+) -> Result<QueryResult, String> {
     let deadline = Instant::now() + QUERY_TIMEOUT;
     conn.progress_handler(1000, Some(move || Instant::now() >= deadline));
-
-    let res = (|| -> Result<Vec<Value>, String> {
-        let mut stmt = conn
-            .prepare(trimmed)
-            .map_err(|e| format!("SQL prepare error: {e}"))?;
-        let col_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
-
-        let mut rows = stmt
-            .query([])
-            .map_err(|e| format!("SQL query error: {e}"))?;
-        let mut results = Vec::new();
-        let cap = max_rows.clamp(1, 500);
-
-        while let Some(row) = rows.next().map_err(|e| format!("SQL row error: {e}"))? {
-            if results.len() >= cap {
-                break;
-            }
-            let mut obj = Map::new();
-            for (i, name) in col_names.iter().enumerate() {
-                let val = match row.get_ref(i).map_err(|e| e.to_string())? {
-                    ValueRef::Null => Value::Null,
-                    ValueRef::Integer(n) => Value::from(n),
-                    ValueRef::Real(f) => Value::from(f),
-                    ValueRef::Text(bytes) => {
-                        let s = String::from_utf8_lossy(bytes);
-                        if s.len() > 8192 {
-                            Value::String(truncate_utf8(&s, 8192))
-                        } else {
-                            Value::String(s.into_owned())
-                        }
-                    }
-                    ValueRef::Blob(bytes) => Value::String(format!("<blob {} bytes>", bytes.len())),
-                };
-                obj.insert(name.clone(), val);
-            }
-            results.push(Value::Object(obj));
-        }
-
-        Ok(results)
-    })();
-
+    let result = collect_query_rows(conn, sql.trim(), max_rows.clamp(1, 500));
     conn.progress_handler(0, None::<fn() -> bool>);
-    res
+    // SQLite can echo entire computed values. Leave room for the MCP schema hint.
+    result.map_err(|e| truncate_utf8(&e, 4096))
+}
+
+fn collect_query_rows(conn: &Connection, sql: &str, cap: usize) -> Result<QueryResult, String> {
+    if sql.is_empty() {
+        return Err("empty SQL query".to_string());
+    }
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| format!("SQL prepare error: {e}"))?;
+    if !stmt.readonly() || stmt.column_count() == 0 {
+        return Err("only read-only queries returning rows are permitted".to_string());
+    }
+    let col_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| format!("SQL query error: {e}"))?;
+    let mut result = QueryResult::default();
+    let mut used = 0;
+    while let Some(row) = rows.next().map_err(|e| format!("SQL row error: {e}"))? {
+        if result.rows.len() == cap {
+            result.truncated = true;
+            break;
+        }
+        let mut obj = Map::new();
+        for (i, name) in col_names.iter().enumerate() {
+            let val = match row.get_ref(i).map_err(|e| e.to_string())? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(n) => Value::from(n),
+                ValueRef::Real(f) => Value::from(f),
+                ValueRef::Text(bytes) => Value::String(truncate_utf8(&String::from_utf8_lossy(bytes), 8192)),
+                ValueRef::Blob(bytes) => Value::String(format!("<blob {} bytes>", bytes.len())),
+            };
+            obj.insert(name.clone(), val);
+        }
+        let value = Value::Object(obj);
+        used += serialized_json_len(&value)? + usize::from(!result.rows.is_empty());
+        if used > RESPONSE_BUDGET - RESPONSE_RESERVE {
+            if result.rows.is_empty() {
+                return Err(format!(
+                    "first query row ({used} bytes) exceeds {RESPONSE_BUDGET}-byte response budget; narrow the projection"
+                ));
+            }
+            result.truncated = true;
+            break;
+        }
+        result.rows.push(value);
+    }
+    Ok(result)
 }
 
 fn escape_fts_query(raw: &str, keep_ops: bool) -> String {
@@ -1220,10 +1405,37 @@ mod tests {
         for _ in 0..2 {
             store.append_event("s", Some(1), 2, "user", None, "this machine", None).unwrap();
         }
-        let turns = store.read_thread("t", 0, None, 0, &[]).unwrap().events;
+        let turns = store.read_thread("t", 0, None, ReadOptions::capped(0), &[]).unwrap().events;
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].content, "other machine");
         assert_eq!(turns[1].content, "this machine");
+    }
+
+    #[test]
+    fn copied_database_keeps_a_writable_fork_when_the_original_claims_its_suffix() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store.conn().execute_batch(
+            "UPDATE remote_state SET legacy_suffix = 'ffffffff';
+             INSERT INTO sessions(session_id, machine_id, agent, started_at, updated_at)
+             VALUES ('s', 'peer', 'codex', 1, 1), ('s:local:ffffffff', 'original', 'codex', 1, 1);
+             INSERT INTO events(session_id, seq, ts, role, content, is_remote)
+             VALUES ('s', 0, 1, 'user', 'opening', 1), ('s:local:ffffffff', 1, 2, 'user', 'original', 1);"
+        ).unwrap();
+        store.upsert_session("s", Some("local"), "codex", None, None, 2, None, false).unwrap();
+        store.append_event("s", Some(0), 1, "user", None, "opening", None).unwrap();
+        assert_eq!(store.list_sessions(None, None, None, None, 10).unwrap().len(), 2);
+        for _ in 0..2 {
+            store.append_event("s", Some(1), 2, "user", None, "copied", None).unwrap();
+        }
+        let sessions = store.list_sessions(None, None, Some("local"), None, 10).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].event_count, 1);
+        assert!(sessions[0].machine.is_none());
+        // The caller's resolved fork moved past an occupied suffix. Only our
+        // own fork should be excluded, not the other copy's matching prefix.
+        let search = |q| store.search(q, None, None, None, None, Some("s"), 10).unwrap();
+        assert!(search("copied").is_empty());
+        assert_eq!(search("original")[0].session_id, "s:local:ffffffff");
     }
 
     #[test]
@@ -1269,7 +1481,7 @@ mod tests {
     #[test]
     fn roundtrip_append_search_read_and_readonly_sql() {
         let path = env::temp_dir().join(format!("rem-test-{}.db", now_ms()));
-        let store = Store::open(&path).unwrap();
+        let mut store = Store::open(&path).unwrap();
         store
             .upsert_session(
                 "sess-1",
@@ -1349,14 +1561,15 @@ mod tests {
         assert_eq!(hits[0].thread_id.as_deref(), Some("thread-1"));
 
         let events = store
-            .read_session("sess-1", 0, Some(10), 4096, &[])
+            .read_session("sess-1", 0, Some(10), ReadOptions::capped(4096), &[])
             .unwrap()
             .events;
         assert_eq!(events.len(), 2);
 
-        let rows = read_only_query(&path, "SELECT COUNT(*) AS n FROM events", 10).unwrap();
-        assert_eq!(rows[0]["n"], 2);
-        assert!(read_only_query(&path, "DELETE FROM events", 10).is_err());
+        let res = store.query_read_only("SELECT COUNT(*) AS n FROM events", 10).unwrap();
+        assert_eq!(res.rows[0]["n"], 2);
+        assert!(!res.truncated);
+        assert!(store.query_read_only("DELETE FROM events", 10).is_err());
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
@@ -1480,17 +1693,102 @@ mod tests {
 
     #[test]
     fn query_timeout_aborts_runaway_sql() {
-        let path = env::temp_dir().join(format!("rem-timeout-{}.db", now_ms()));
-        let _store = Store::open(&path).unwrap();
-        let res = read_only_query(
-            &path,
-            "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c) SELECT COUNT(*) FROM c",
-            10,
-        );
-        assert!(res.is_err());
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+        let dir = env::temp_dir().join(format!("rem-timeout-{}", now_ms()));
+        let mut store = Store::open(&dir.join("rem.db")).unwrap();
+        let sql = "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c) SELECT COUNT(*) FROM c";
+        assert!(store.query_read_only(sql, 10).unwrap_err().contains("interrupted"));
+        // The cached connection remains usable after the interrupt.
+        assert_eq!(store.query_read_only("SELECT 1 AS n", 1).unwrap().rows[0]["n"], 1);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_only_authorizer_blocks_side_effects_and_allows_fts_and_introspection() {
+        let dir = env::temp_dir().join(format!("rem-auth-{}", now_ms()));
+        let mut store = Store::open(&dir.join("rem.db")).unwrap();
+        store.upsert_session("s", None, "codex", None, None, 0, None, false).unwrap();
+        store.append_event("s", None, 1, "user", None, "test authorizer", None).unwrap();
+
+        // FTS5 needs PRAGMA main.data_version on first use of the cached connection.
+        let sql = "SELECT snippet(events_fts, 0, '[', ']', '...', 10) AS snip,
+                          highlight(events_fts, 0, '<', '>') AS hl
+                   FROM events_fts WHERE events_fts MATCH 'authorizer' ORDER BY bm25(events_fts)";
+        let fts = store.query_read_only(sql, 10).unwrap();
+        assert_eq!(fts.rows[0]["snip"], "test [authorizer]");
+        assert_eq!(fts.rows[0]["hl"], "test <authorizer>");
+
+        let heap_limit = |s: &Store| {
+            s.conn().query_row("PRAGMA hard_heap_limit", [], |r| r.get::<_, i64>(0)).unwrap()
+        };
+        let before = heap_limit(&store);
+        let target = dir.join("vacuum.db");
+        for sql in [
+            "EXPLAIN PRAGMA hard_heap_limit = 1000000000000",
+            "EXPLAIN PRAGMA query_only = OFF",
+            "EXPLAIN PRAGMA Busy_Timeout = 99999",
+            "EXPLAIN PRAGMA case_sensitive_like = 1",
+            "PRAGMA user_version",
+            "PRAGMA data_version = 1",
+            "ATTACH DATABASE ':memory:' AS extra",
+            "EXPLAIN ATTACH DATABASE ':memory:' AS extra",
+            "EXPLAIN DETACH DATABASE main",
+            "EXPLAIN INSERT INTO events DEFAULT VALUES",
+            "UPDATE events SET role = 'x'",
+            "EXPLAIN CREATE TEMP TABLE scratch(x)",
+            "EXPLAIN BEGIN",
+            "SAVEPOINT sp1",
+            "VACUUM",
+            &format!("VACUUM INTO '{}'", target.display()),
+            &format!("EXPLAIN VACUUM INTO '{}'", target.display()),
+            "SELECT Load_Extension('nope')",
+            "SELECT Fts3_Tokenizer('simple')",
+            "   ",
+            "-- only a comment",
+        ] {
+            assert!(store.query_read_only(sql, 10).is_err(), "allowed {sql}");
+        }
+        assert!(!target.exists());
+
+        // Trailing statements are ignored. Neither global nor connection settings changed.
+        let sql = "SELECT 1 AS n; PRAGMA hard_heap_limit = 1000000000000; PRAGMA case_sensitive_like = 1";
+        assert_eq!(store.query_read_only(sql, 1).unwrap().rows[0]["n"], 1);
+        assert_eq!(heap_limit(&store), before);
+        assert_eq!(store.query_read_only("SELECT 'a' LIKE 'A' AS ci", 1).unwrap().rows[0]["ci"], 1);
+
+        for sql in [
+            "/* comment */ SELECT row_number() OVER () FROM events",
+            "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x<3) SELECT * FROM c",
+            "SELECT value FROM json_each('[1]')",
+            "SELECT name FROM pragma_table_info('events')",
+            "SELECT name FROM pragma_index_list('events')",
+            "PRAGMA table_info('events')",
+            "SELECT name FROM sqlite_schema",
+            "EXPLAIN SELECT * FROM events",
+            "EXPLAIN QUERY PLAN SELECT rowid FROM events_fts WHERE events_fts MATCH 'test'",
+        ] {
+            let result = store.query_read_only(sql, 10).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert!(!result.rows.is_empty(), "{sql}");
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_only_query_enforces_runtime_limits() {
+        let dir = env::temp_dir().join(format!("rem-limits-{}", now_ms()));
+        let mut store = Store::open(&dir.join("rem.db")).unwrap();
+        for (sql, reason) in [
+            ("SELECT zeroblob(5000000)", "too big"),
+            (&format!("SELECT '{}'", "x".repeat(70_000)), "too long"),
+            (&format!("SELECT {}", ["1"; 65].join(",")), "too many columns"),
+            (&format!("SELECT 'a' LIKE '{}'", "a".repeat(5_000)), "pattern too complex"),
+        ] {
+            let err = store.query_read_only(sql, 10).unwrap_err();
+            assert!(err.contains(reason), "expected {reason}, got {err}");
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1736,7 +2034,7 @@ mod tests {
     fn search_excludes_only_the_exact_caller_session() {
         let path = env::temp_dir().join(format!("rem-exclude-{}.db", now_ms()));
         let store = Store::open(&path).unwrap();
-        for sid in ["live", "live:subagent:a", "older"] {
+        for sid in ["live", "live:local:ordinary", "live:subagent:a", "older"] {
             store
                 .upsert_session(sid, None, "claude-code", None, None, 1000, None, false)
                 .unwrap();
@@ -1754,8 +2052,8 @@ mod tests {
             ids.sort();
             ids
         };
-        assert_eq!(ids(None), ["live", "live:subagent:a", "older"]);
-        assert_eq!(ids(Some("live")), ["live:subagent:a", "older"]);
+        assert_eq!(ids(None), ["live", "live:local:ordinary", "live:subagent:a", "older"]);
+        assert_eq!(ids(Some("live")), ["live:local:ordinary", "live:subagent:a", "older"]);
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

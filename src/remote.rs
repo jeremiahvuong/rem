@@ -6,7 +6,7 @@
 //! Commits chain to their parent so pushes send only new objects; peers fetch `--depth=1`, so chunks
 //! merged away by compaction are never downloaded.
 
-use crate::db::{now_ms, redact_secrets_cow, sanitize_content_cow, Store};
+use crate::db::{now_ms, redact_secrets_cow, EventText, Store};
 use crate::project::{fnv1a_64, git_for_dir, ProjectContext, ProjectRemotes};
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -429,24 +429,16 @@ enum Import {
 impl WireEvent {
     fn insert(&self, store: &Store, sid: &str, peer: &str) -> rusqlite::Result<Import> {
         let db = store.conn();
-        let content = sanitize_content_cow(&self.content);
-        let tool = self.tool_name.as_deref().map(redact_secrets_cow);
-        let files = self.files_touched.as_deref().map(redact_secrets_cow);
+        let text = EventText::new(self.tool_name.as_deref(), &self.content, self.files_touched.as_deref());
         // An empty slot in another writer's session is reserved for its next turn.
         let inserted = db.prepare_cached(
             "INSERT OR IGNORE INTO events (session_id, seq, ts, role, tool_name, content, files_touched, is_remote)
              SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, 1 FROM sessions WHERE session_id = ?1 AND machine_id = ?8",
-        )?.execute(params![sid, self.seq, self.ts, self.role, tool.as_deref(), content.as_ref(), files.as_deref(), peer])?;
+        )?.execute(params![sid, self.seq, self.ts, self.role, text.tool, text.content, text.files, peer])?;
         if inserted > 0 {
             return Ok(Import::Inserted);
         }
-        // Compare payloads before suppressing a local export. Re-ingestion can
-        // change a timestamp derived from a file's mtime.
-        let same = db.prepare_cached(
-            "SELECT id, is_remote FROM events WHERE session_id = ?1 AND seq = ?2
-             AND role = ?3 AND tool_name IS ?4 AND content = ?5 AND files_touched IS ?6",
-        )?.query_row(params![sid, self.seq, self.role, tool.as_deref(), content.as_ref(), files.as_deref()],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?))).optional()?;
+        let same = text.matching_row(db, sid, self.seq, self.ts, &self.role, false)?;
         let Some((id, remote)) = same else { return Ok(Import::Conflict) };
         if !remote {
             db.prepare_cached("INSERT OR IGNORE INTO remote_duplicates(event_id) VALUES (?1)")?.execute([id])?;
@@ -512,8 +504,10 @@ fn pull_peer(store: &Store, sync_git: &Path, peer: &str, ref_oid: &str, legacy_s
     // A restored DB may now see its own old publications as a peer. Map pre-sync
     // manual IDs back to their original local rows without changing those rows.
     let mut aliases: HashMap<String, String> = store.conn().prepare_cached(
-        "SELECT session_id || '@' || ?2, session_id FROM sessions
+        "SELECT session_id || '@' || ?2, session_id FROM sessions s
          WHERE machine_id IS NULL AND session_id GLOB 'manual-*' AND instr(session_id, '@') = 0
+           AND NOT EXISTS (SELECT 1 FROM remote_conflicts c
+                           WHERE c.machine_id = ?1 AND c.session_id = s.session_id || '@' || ?2)
          UNION ALL SELECT session_id, local_id FROM remote_conflicts WHERE machine_id = ?1",
     ).and_then(|mut s| s.query_map([peer, legacy_suffix], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()).map_err(err)?;
     let Tree { meta: meta_oid, mut chunks } = read_tree(sync_git, ref_oid)?;
@@ -628,7 +622,9 @@ fn redacted(s: String) -> String {
 fn metadata(store: &Store, short: &str) -> rusqlite::Result<WireMeta> {
     let sessions = store.conn().prepare_cached(
         "SELECT session_id, thread_id, agent, branch, git_sha, started_at, updated_at, title, title_custom
-         FROM sessions WHERE machine_id IS NULL ORDER BY session_id",
+         FROM sessions WHERE machine_id IS NULL AND (session_id NOT GLOB '*:local:????????'
+             OR EXISTS (SELECT 1 FROM events WHERE events.session_id = sessions.session_id))
+         ORDER BY session_id",
     )?.query_map([], |r| Ok(WireSession {
         session_id: export_sid(r.get(0)?, short),
         thread_id: r.get(1)?,
@@ -973,6 +969,7 @@ fn kill_group(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::ReadOptions;
 
     struct Machine {
         ctx: ProjectContext,
@@ -1072,7 +1069,7 @@ mod tests {
         let s = a.sync(&url);
         assert!(s.pushed && s.exported_events == 0);
         b.sync(&url);
-        assert_eq!(b.store.read_thread("t1", 0, None, 0, &[]).unwrap().events.len(), 2);
+        assert_eq!(b.store.read_thread("t1", 0, None, ReadOptions::capped(0), &[]).unwrap().events.len(), 2);
         let sa = b.store.list_sessions(None, None, Some("t1"), None, 10).unwrap();
         assert_eq!(sa.iter().find(|x| x.session_id == "sa").unwrap().title.as_deref(), Some("Renamed"));
         assert_eq!(count(&b.store, "SELECT COUNT(*) FROM adopted_threads WHERE is_remote = 1"), 1);
@@ -1165,6 +1162,36 @@ mod tests {
     }
 
     #[test]
+    fn legacy_tool_fields_match_without_editing_history_or_merging_distinct_redacted_calls() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store.upsert_session("s", None, "agent", None, None, 1, None, false).unwrap();
+        let raw = "sk-proj-1234567890abcdef1234567890";
+        store.conn().execute(
+            "INSERT INTO events (session_id, seq, ts, role, tool_name, content, files_touched)
+             VALUES ('s', 0, 1, 'tool_call', ?1, 'read', ?1)", [raw],
+        ).unwrap();
+        let mut ev = WireEvent {
+            wire_seq: 1, session_id: "s".into(), seq: 0, ts: 1, role: "tool_call".into(),
+            tool_name: Some("sk-proj-[REDACTED]".into()), content: "read".into(),
+            files_touched: Some("sk-proj-[REDACTED]".into()),
+        };
+        assert!(matches!(ev.insert(&store, "s", "peer").unwrap(), Import::Duplicate));
+        ev.ts = 2;
+        assert!(matches!(ev.insert(&store, "s", "peer").unwrap(), Import::Conflict));
+        assert!(store.conn().prepare("SELECT 1 FROM events WHERE tool_name = ?1 AND files_touched = ?1")
+            .unwrap().exists([raw]).unwrap());
+
+        // Peer first. A later local call with a different secret needs its own slot.
+        WireSession::default().merge(&store, "r", "peer").unwrap();
+        assert!(matches!(ev.insert(&store, "r", "peer").unwrap(), Import::Inserted));
+        store.upsert_session("r", None, "agent", None, None, 1, None, false).unwrap();
+        let other = "sk-proj-0000000000000000000000000";
+        store.append_event("r", Some(0), 3, &ev.role, Some(other), "read", Some(other)).unwrap();
+        assert_eq!(count(&store, "SELECT count(*) FROM events WHERE session_id GLOB 'r:local:*'
+            AND ts = 3 AND tool_name = 'sk-proj-[REDACTED]' AND files_touched = tool_name"), 1);
+    }
+
+    #[test]
     fn offline_writers_keep_distinct_turns_and_skip_exact_duplicates_without_edits() {
         let base = mk_tmp("offline");
         let url = bare(&base);
@@ -1235,11 +1262,11 @@ mod tests {
         update("parent");
         a.sync(&url);
         b.sync(&url);
-        assert_eq!(b.store.read_thread("parent", 0, None, 0, &[]).unwrap().events.len(), 1);
+        assert_eq!(b.store.read_thread("parent", 0, None, ReadOptions::capped(0), &[]).unwrap().events.len(), 1);
         update("side");
         assert_eq!(a.sync(&url).exported_events, 0);
         assert_eq!(b.sync(&url).imported_events, 0);
-        let events = |m: &Machine| m.store.read_thread("side", 0, None, 0, &[]).unwrap().events;
+        let events = |m: &Machine| m.store.read_thread("side", 0, None, ReadOptions::capped(0), &[]).unwrap().events;
         let remote = events(&b);
         assert_eq!(remote.len(), 1);
         assert_eq!(events(&a)[0].content, remote[0].content);
@@ -1284,15 +1311,17 @@ mod tests {
         a.store.conn().execute("VACUUM INTO ?1", [ctx.db_path.to_str().unwrap()]).unwrap();
         let b = Machine { store: Store::open(&ctx.db_path).unwrap(), ctx, sync_git };
 
-        a.add("a", 0, "original");
-        b.add("b", 0, "copy");
+        // The copies share a legacy manual alias. Once the turns diverge,
+        // the recorded conflict must win over that alias on subsequent pulls.
+        a.add("manual-main-1", 1, "original");
+        b.add("manual-main-1", 1, "copy");
         a.sync(&url);
         assert_eq!(observer.sync(&url).imported_events, 2);
         assert_eq!(b.sync(&url).exported_events, 1);
         assert_ne!(replica_id(&a.store).unwrap(), replica_id(&b.store).unwrap());
         assert_eq!(observer.sync(&url).imported_events, 1);
 
-        a.add("a", 1, "accepted before failure");
+        a.add("manual-main-1", 2, "accepted before failure");
         a.store.conn().execute_batch(
             "CREATE TRIGGER fail_cursor BEFORE UPDATE OF published_oid ON remote_state
              WHEN NEW.published_oid IS NOT NULL BEGIN SELECT RAISE(ABORT, 'fail cursor'); END;"
@@ -1300,7 +1329,7 @@ mod tests {
         assert!(a.try_sync(&url).unwrap_err().contains("fail cursor"));
         assert_eq!(observer.sync(&url).imported_events, 1);
         a.store.conn().execute_batch("DROP TRIGGER fail_cursor").unwrap();
-        a.add("a", 2, "after failure");
+        a.add("manual-main-1", 3, "after failure");
         assert_eq!(a.sync(&url).exported_events, 1);
         assert_eq!(observer.sync(&url).imported_events, 1);
         for m in [&a, &b, &observer] {

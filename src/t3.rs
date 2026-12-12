@@ -136,11 +136,11 @@ fn try_fill(store: &mut Store, t3: &Connection) -> Option<usize> {
         return Some(0);
     }
 
-    // A peer may already own the native ID. T3 still identifies our local
-    // transcript by that ID, even when its turns went to a local fork.
+    // T3 knows only the native ID. Correct every local part of that transcript,
+    // including a fork created to preserve a turn in a pre-v6 mixed session.
     let forks: HashMap<_, _> = current.keys().filter_map(|id| {
         let (native, suffix) = id.rsplit_once(":local:")?;
-        (suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) && !current.contains_key(native))
+        (suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
             .then_some((native, id))
     }).collect();
     let pairs: Vec<(String, String)> = t3
@@ -153,7 +153,10 @@ fn try_fill(store: &mut Store, t3: &Connection) -> Option<usize> {
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         .ok()?
         .flatten()
-        .map(|(n, t)| (forks.get(n.as_str()).map_or(n, |id| (*id).clone()), t))
+        .flat_map(|(n, t)| {
+            let fork = forks.get(n.as_str()).map(|id| ((*id).clone(), t.clone()));
+            std::iter::once((n, t)).chain(fork)
+        })
         .filter(|(n, t)| {
             !t.is_empty() && current.get(n).is_some_and(|cur| cur.as_deref() != Some(t.as_str()))
         })
@@ -418,6 +421,15 @@ mod tests {
             [], |r| Ok((r.get(0)?, r.get(1)?)),
         ).unwrap();
         assert_eq!(threads, ("peer-thread".into(), "thread-a".into()));
+        // A pre-v6 mixed session can own both the native ID and a local fork.
+        store.conn().execute_batch(
+            "UPDATE sessions SET thread_id = 'inherited' WHERE session_id = 's2';
+             INSERT INTO events(session_id, seq, ts, role, content, is_remote)
+             VALUES ('s2', 0, 1, 'user', 'peer', 1);",
+        ).unwrap();
+        store.append_event("s2", Some(0), 2, "user", None, "local", None).unwrap();
+        assert_eq!(try_fill(&mut store, &t3), Some(2));
+        assert_eq!(try_fill(&mut store, &t3), Some(0));
         let _ = fs::remove_dir_all(&base);
     }
 

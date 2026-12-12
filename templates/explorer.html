@@ -214,8 +214,8 @@ $("btn-sql").onclick = () => { $("sql-box").classList.toggle("open"); $("btn-sql
 $("btn-run-sql").onclick = async () => {
   $("sql-status").textContent = "running…";
   try {
-    const rows = await api("/api/sql", { method: "POST", body: $("sql-input").value });
-    $("sql-status").textContent = `${rows.length} rows`;
+    const { rows, truncated } = await api("/api/sql?meta=1", { method: "POST", body: $("sql-input").value });
+    $("sql-status").textContent = `${rows.length} ${rows.length === 1 ? "row" : "rows"}${truncated ? " · results truncated" : ""}`;
     if (!rows.length) { $("sql-out").innerHTML = `<div class="empty">0 rows</div>`; return; }
     const cols = Object.keys(rows[0]);
     $("sql-out").innerHTML = `<table><thead><tr>${cols.map(c => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>` +

@@ -664,7 +664,7 @@ mod tests {
         assert_eq!(read["events"].as_array().unwrap().len(), 1);
         let args = json!({"thread_id": "t-1", "start_seq": 0, "end_seq": 0, "roles": ["decision"]});
         let thread = project.call("memory_read", args);
-        assert_eq!(thread["events"].as_array().unwrap().len(), 1);
+        assert_eq!(thread["events"], read["events"]);
         assert_eq!(thread["events"][0]["role"], "decision");
     }
 
@@ -704,9 +704,9 @@ mod tests {
                     Some(seq),
                     1000 + seq,
                     "tool_result",
-                    None,
+                    Some("read"),
                     &"x".repeat(5000),
-                    None,
+                    Some("src/db.rs"),
                 )
                 .unwrap();
         }
@@ -768,13 +768,14 @@ mod tests {
             json!({"thread_id": "t-1", "start_seq": 0, "end_seq": 32}),
         );
         assert_eq!(page["events"].as_array().unwrap().len(), 33);
+        assert_eq!(page["events"][0], raw["events"][0]);
         assert_eq!(page["next_start"], 33);
         assert!(page.get("truncated").is_none());
         let tail = project.call(
             "memory_read",
             json!({"thread_id": "t-1", "start_seq": 33, "end_seq": 33}),
         );
-        assert_eq!(tail["events"].as_array().unwrap().len(), 1);
+        assert_eq!(tail["events"], one["events"]);
         assert!(tail.get("next_start").is_none());
 
         // Hits carry the session title; subagents inherit their parent's.

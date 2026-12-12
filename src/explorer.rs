@@ -170,14 +170,17 @@ fn handle_connection(
             Err(e) => write_json(&mut stream, "500 Internal Server Error", &json!({ "error": e })),
         },
         ("POST", "/api/sql") => match store.query_read_only(&body, 200) {
-            Ok(res) => write_json(&mut stream, "200 OK", &serde_json::Value::Array(res.rows)),
+            Ok(res) if params.get("meta").is_some_and(|v| v == "1") => {
+                write_json(&mut stream, "200 OK", &res)
+            }
+            Ok(res) => write_json(&mut stream, "200 OK", &res.rows),
             Err(e) => write_json(&mut stream, "400 Bad Request", &json!({ "error": e })),
         },
         _ => write_json(&mut stream, "404 Not Found", &json!({ "error": "not found" })),
     }
 }
 
-fn write_json(stream: &mut TcpStream, status: &str, val: &serde_json::Value) -> Result<(), String> {
+fn write_json(stream: &mut TcpStream, status: &str, val: &impl serde::Serialize) -> Result<(), String> {
     let bytes = serde_json::to_vec(val).map_err(|e| e.to_string())?;
     write_response(stream, status, "application/json; charset=utf-8", &bytes)
 }

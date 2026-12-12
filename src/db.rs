@@ -124,7 +124,7 @@ pub struct ReadPage {
     pub truncated: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize)]
 pub struct QueryResult {
     pub rows: Vec<Value>,
     pub truncated: bool,
@@ -626,7 +626,7 @@ impl Store {
             )
             .map_err(|e| format!("read_session prepare failed: {e}"))?;
         let params = params![session_id, start_seq, end_seq, roles_csv(roles), limit + 1];
-        collect_events(&mut stmt, params, limit as usize, opts)
+        collect_events(&mut stmt, params, limit as usize, opts, None)
     }
 
     /// Events of a thread in time order across its sessions, filtered by `roles` before
@@ -645,10 +645,11 @@ impl Store {
                 end.saturating_sub(offset).saturating_add(1)
             })
             .clamp(1, 200);
+        // Keep large event bodies out of the thread sort. Fetch them only as the page fills.
         let mut stmt = self
             .conn
             .prepare_cached(
-                "SELECT e.id, e.session_id, e.seq, e.ts, e.role, e.tool_name, e.content, e.files_touched
+                "SELECT e.id, e.session_id, e.seq, e.ts
                  FROM events e
                  JOIN sessions s ON s.session_id = e.session_id
                  WHERE s.thread_id = ?1
@@ -657,8 +658,12 @@ impl Store {
                  LIMIT ?2 OFFSET ?3",
             )
             .map_err(|e| format!("read_thread prepare failed: {e}"))?;
+        let body = self
+            .conn
+            .prepare_cached("SELECT role, tool_name, content, files_touched FROM events WHERE id = ?1")
+            .map_err(|e| format!("read_thread prepare failed: {e}"))?;
         let params = params![thread_id, limit + 1, offset, roles_csv(roles)];
-        let mut page = collect_events(&mut stmt, params, limit as usize, opts)?;
+        let mut page = collect_events(&mut stmt, params, limit as usize, opts, Some(body))?;
         page.next_start = page.next_start.map(|_| offset + page.events.len() as i64);
         Ok(page)
     }
@@ -713,37 +718,36 @@ fn collect_events(
     params: impl rusqlite::Params,
     limit: usize,
     opts: ReadOptions,
+    mut body: Option<rusqlite::CachedStatement<'_>>,
 ) -> Result<ReadPage, String> {
     let mut rows = stmt.query(params).map_err(|e| format!("read query failed: {e}"))?;
     let row_error = |e| format!("read row error: {e}");
     let mut page = ReadPage::default();
     let mut used = 0;
     while let Some(r) = rows.next().map_err(row_error)? {
-        let seq = r.get(2).map_err(row_error)?;
         if page.events.len() == limit {
-            page.next_start = Some(seq);
+            page.next_start = Some(r.get(2).map_err(row_error)?);
             break;
         }
-        let role: String = r.get(4).map_err(row_error)?;
+        let (id, session_id, seq, ts) = r.try_into().map_err(row_error)?;
+        let (role, tool_name, mut content, files_touched): (String, _, String, _) = match &mut body {
+            Some(stmt) => stmt.query_row([id], |row| row.try_into()).map_err(row_error)?,
+            None => (
+                r.get(4).map_err(row_error)?,
+                r.get(5).map_err(row_error)?,
+                r.get(6).map_err(row_error)?,
+                r.get(7).map_err(row_error)?,
+            ),
+        };
         let cap = match opts.max_chars_per_event {
             Some(n) => n,
             None if role.starts_with("tool_") => 4_000,
             None => 0,
         };
-        let mut content: String = r.get(6).map_err(row_error)?;
         if cap > 0 && content.len() > cap {
             content = truncate_utf8(&content, cap);
         }
-        let event = EventRecord {
-            id: r.get(0).map_err(row_error)?,
-            session_id: r.get(1).map_err(row_error)?,
-            seq,
-            ts: r.get(3).map_err(row_error)?,
-            role,
-            tool_name: r.get(5).map_err(row_error)?,
-            content,
-            files_touched: r.get(7).map_err(row_error)?,
-        };
+        let event = EventRecord { id, session_id, seq, ts, role, tool_name, content, files_touched };
         if let Some(budget) = opts.max_bytes {
             used += serialized_json_len(&event)? + usize::from(!page.events.is_empty());
             if used > budget {

@@ -2,14 +2,14 @@ use rusqlite::{params, types::ValueRef, Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAX_EVENT_CHARS: usize = 32_768;
 const DEFAULT_READ_EVENTS: i64 = 21;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -39,12 +39,20 @@ pub(crate) fn open_foreign(path: &Path) -> Option<Connection> {
     Some(c)
 }
 
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Cursor {
+    pub offset: u64,
+    pub mtime: i64,
+    pub seq: i64,
+    pub session_id: Option<String>, // Codex, including skipped rollouts
+    pub fingerprint: Option<i64>,   // consumed JSONL bytes
+}
+
 pub struct Store {
     conn: Connection,
     db_path: PathBuf,
     ro_conn: Option<Connection>,
     pub(crate) last_t3_sync: Option<crate::t3::T3Cache>,
-    pub(crate) seen_adopted_ids: HashSet<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -113,6 +121,11 @@ pub struct DbStats {
 }
 
 impl Store {
+    #[cfg(test)]
+    pub(crate) fn in_memory() -> Self {
+        Self::open(Path::new(":memory:")).unwrap()
+    }
+
     pub fn open(db_path: &Path) -> Result<Self, String> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)
@@ -136,7 +149,6 @@ impl Store {
             db_path: db_path.to_path_buf(),
             ro_conn: None,
             last_t3_sync: None,
-            seen_adopted_ids: HashSet::new(),
         };
         store.init_schema()?;
         Ok(store)
@@ -151,16 +163,20 @@ impl Store {
     }
 
     fn init_schema(&self) -> Result<(), String> {
-        let ver: i64 = self
-            .conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap_or(0);
-        if ver >= SCHEMA_VERSION {
+        let version = || {
+            self.conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .map_err(|e| e.to_string())
+        };
+        if version()? >= SCHEMA_VERSION {
             return Ok(());
         }
-
-        self.conn
-            .execute_batch(
+        // Serialize upgrades across MCP and CLI processes. Recheck after acquiring the lock.
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin schema upgrade failed: {e}"))?;
+        if version()? >= SCHEMA_VERSION {
+            return Ok(());
+        }
+        tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS sessions (
                     session_id TEXT PRIMARY KEY,
                     thread_id  TEXT,
@@ -228,24 +244,25 @@ impl Store {
                 CREATE TABLE IF NOT EXISTS adopted_threads (
                     thread_id   TEXT PRIMARY KEY,
                     origin_root TEXT NOT NULL
-                );",
+                );
+
+                ALTER TABLE ingest_cursors ADD COLUMN session_id TEXT;
+                ALTER TABLE ingest_cursors ADD COLUMN fingerprint INTEGER;
+                CREATE TRIGGER IF NOT EXISTS recheck_skipped_rollouts AFTER INSERT ON known_roots BEGIN
+                    UPDATE ingest_cursors SET mtime_ms = 0 WHERE next_seq = 0 AND session_id IS NOT NULL;
+                END;",
             )
             .map_err(|e| format!("failed to initialize schema: {e}"))?;
 
         // Safe migration for DBs created before thread_id existed.
-        let _ = self
-            .conn
-            .execute("ALTER TABLE sessions ADD COLUMN thread_id TEXT", []);
-        self.conn
-            .execute(
+        let _ = tx.execute("ALTER TABLE sessions ADD COLUMN thread_id TEXT", []);
+        tx.execute(
                 "CREATE INDEX IF NOT EXISTS idx_sessions_thread ON sessions(thread_id)",
                 [],
             )
             .map_err(|e| format!("failed to create thread_id index: {e}"))?;
-        let _ = self
-            .conn
-            .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"));
-        Ok(())
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| format!("commit schema upgrade failed: {e}"))
     }
 
     pub fn record_and_load_roots(&mut self, current: &[PathBuf]) -> Vec<PathBuf> {
@@ -261,51 +278,35 @@ impl Store {
             }
         }
         // Only acquire a write lock when a genuinely new root appears.
-        let mut inserted_root = false;
         for r in current {
             if !all.contains(r) {
                 if let Ok(mut stmt) = self
                     .conn
                     .prepare_cached("INSERT OR IGNORE INTO known_roots (root) VALUES (?1)")
                 {
-                    if stmt
-                        .execute(params![r.to_string_lossy().as_ref()])
-                        .is_ok_and(|n| n > 0)
-                    {
-                        inserted_root = true;
-                    }
+                    let _ = stmt.execute(params![r.to_string_lossy().as_ref()]);
                 }
                 all.push(r.clone());
             }
         }
-        if inserted_root {
-            let _ = self
-                .conn
-                .execute("UPDATE ingest_cursors SET mtime_ms = 0 WHERE next_seq = 0", []);
-        }
         all
     }
 
-    pub fn load_all_cursors(&self) -> HashMap<String, (u64, i64, i64)> {
-        let mut map = HashMap::new();
-        if let Ok(mut stmt) = self
-            .conn
-            .prepare_cached("SELECT file_path, byte_offset, mtime_ms, next_seq FROM ingest_cursors")
-        {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)? as u64,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            }) {
-                for (path, off, mtime, seq) in rows.flatten() {
-                    map.insert(path, (off, mtime, seq));
-                }
-            }
-        }
-        map
+    pub fn load_all_cursors(&self) -> rusqlite::Result<HashMap<String, Cursor>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT file_path, byte_offset, mtime_ms, next_seq, session_id, fingerprint FROM ingest_cursors",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let cursor = Cursor {
+                offset: r.get(1)?,
+                mtime: r.get(2)?,
+                seq: r.get(3)?,
+                session_id: r.get(4)?,
+                fingerprint: r.get(5)?,
+            };
+            Ok((r.get(0)?, cursor))
+        })?;
+        rows.collect()
     }
 
     pub fn query_read_only(&mut self, sql: &str, max_rows: usize) -> Result<Vec<Value>, String> {
@@ -1511,45 +1512,17 @@ mod tests {
 
     #[test]
     fn ordinary_upserts_preserve_thread_mapping() {
-        let path = env::temp_dir().join(format!("rem-upsert-tid-{}-{}.db", std::process::id(), now_ms()));
-        let store = Store::open(&path).unwrap();
-        let tid = |sid: &str| -> Option<String> {
-            store
-                .conn()
-                .query_row("SELECT thread_id FROM sessions WHERE session_id = ?1", [sid], |r| r.get(0))
-                .unwrap()
+        let store = Store::in_memory();
+        let upsert = |thread, agent| {
+            store.upsert_session("s", Some(thread), agent, None, None, 1, None, false).unwrap();
+            store.conn().query_row("SELECT thread_id FROM sessions", [], |r| r.get::<_, Option<String>>(0)).unwrap()
         };
-
-        // Blank incoming thread_id normalizes to NULL.
-        store.upsert_session("s1", Some("   "), "codex", None, None, 1000, None, false).unwrap();
-        assert_eq!(tid("s1"), None);
-
-        // First nonempty upsert populates NULL.
-        store.upsert_session("s1", Some("initial"), "codex", None, None, 1001, None, false).unwrap();
-        assert_eq!(tid("s1").as_deref(), Some("initial"));
-
-        // Authoritative T3 reconciliation can override.
-        store
-            .conn()
-            .execute("UPDATE sessions SET thread_id = 't3-side' WHERE session_id = 's1'", [])
-            .unwrap();
-        assert_eq!(tid("s1").as_deref(), Some("t3-side"));
-
-        // Subsequent handoff replay or manual append upsert cannot replace an existing mapping.
-        store.upsert_session("s1", Some("parent-handoff"), "codex", None, None, 1002, None, false).unwrap();
-        store.upsert_session("s1", Some("manual-override"), "agent", None, None, 1003, None, false).unwrap();
-        assert_eq!(tid("s1").as_deref(), Some("t3-side"));
-
-        // Empty-string legacy rows can still be filled by an ordinary upsert.
-        store
-            .conn()
-            .execute("UPDATE sessions SET thread_id = '' WHERE session_id = 's1'", [])
-            .unwrap();
-        store.upsert_session("s1", Some("filled-blank"), "codex", None, None, 1004, None, false).unwrap();
-        assert_eq!(tid("s1").as_deref(), Some("filled-blank"));
-
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+        assert_eq!(upsert("   ", "codex"), None);
+        assert_eq!(upsert("initial", "codex").as_deref(), Some("initial"));
+        store.conn().execute("UPDATE sessions SET thread_id = 'side'", []).unwrap();
+        assert_eq!(upsert("handoff", "codex").as_deref(), Some("side"));
+        assert_eq!(upsert("manual", "agent").as_deref(), Some("side"));
+        store.conn().execute("UPDATE sessions SET thread_id = ''", []).unwrap();
+        assert_eq!(upsert("filled", "codex").as_deref(), Some("filled"));
     }
 }

@@ -68,21 +68,14 @@ const PROVIDER_OWNERS: &str = "
     HAVING count(DISTINCT t) = 1";
 
 /// Sessions of adopted threads: their rem `session_id`s and the folders they ran in.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct Adopted {
     pub ids: HashSet<String>,
     pub roots: BTreeSet<PathBuf>,
 }
 
-type T3FileSig = ((i64, u64), Option<(i64, u64)>);
-
-pub(crate) struct ResolvedOwners {
-    sig: T3FileSig,
-    map: HashMap<String, String>,
-}
-
 #[derive(PartialEq)]
-pub(crate) struct SyncStamp {
+struct SyncStamp {
     db: (i64, u64),
     wal: Option<(i64, u64)>,
     data_version: i64,
@@ -91,18 +84,13 @@ pub(crate) struct SyncStamp {
 }
 
 pub(crate) struct T3Cache {
-    pub(crate) stamp: SyncStamp,
-    pub(crate) adopted: Adopted,
-}
-
-fn t3_file_sig(path: &Path) -> Option<T3FileSig> {
-    let db = file_mtime_and_len(path)?;
-    let wal = file_mtime_and_len(Path::new(&format!("{}-wal", path.display())));
-    Some((db, wal))
+    stamp: SyncStamp,
+    adopted: Adopted,
 }
 
 fn sync_stamp(conn: &Connection, path: &Path, known_roots: &[PathBuf]) -> Option<SyncStamp> {
-    let (db, wal) = t3_file_sig(path)?;
+    let db = file_mtime_and_len(path)?;
+    let wal = file_mtime_and_len(Path::new(&format!("{}-wal", path.display())));
     // Same-tick writes can reuse the same WAL pages. Cache only settled snapshots.
     if now_ms() - db.0.max(wal.map_or(0, |w| w.0)) < 2_000 {
         return None;
@@ -118,88 +106,56 @@ fn sync_stamp(conn: &Connection, path: &Path, known_roots: &[PathBuf]) -> Option
     })
 }
 
-/// Resolve adopted sessions once per sync pass, hitting the settled cache on warm no-op syncs
-/// and returning resolved provider ownership for reuse in `fill_and_adopt_with_owners`.
-pub(crate) fn adopted_sessions_for_sync(
+/// Reuse settled ownership on a no-op sync. New local sessions or a changed T3 snapshot
+/// require reconciliation, even when the parent transcript hasn't grown.
+pub(crate) fn sync(
     store: &mut Store,
     path: &Path,
-    known_roots: &[PathBuf],
-) -> (Adopted, Option<ResolvedOwners>, bool) {
-    let stamp = sync_stamp(store.conn(), path, known_roots);
-    if let (Some(stamp), Some(cache)) = (&stamp, &store.last_t3_sync) {
-        if cache.stamp == *stamp {
-            return (cache.adopted.clone(), None, false);
+    roots: &[PathBuf],
+    mut ingest: impl FnMut(&mut Store, &Adopted) -> Result<(), String>,
+) -> Result<(), String> {
+    let stamp = sync_stamp(store.conn(), path, roots);
+    let cached = store.last_t3_sync.take().filter(|c| Some(&c.stamp) == stamp.as_ref());
+    if let Some(cache) = &cached {
+        ingest(store, &cache.adopted)?;
+        if store.conn().total_changes() == cache.stamp.writes {
+            store.last_t3_sync = cached;
+            return Ok(());
         }
     }
-    let Some(threads) = load_adopted_threads(store) else {
-        store.last_t3_sync = None;
-        return (Adopted::default(), None, false);
-    };
-    if threads.is_empty() {
-        return (Adopted::default(), None, false);
-    }
-    let Some(sig) = t3_file_sig(path) else {
-        store.last_t3_sync = None;
-        return (Adopted::default(), None, false);
-    };
-    let Some(t3) = open_foreign(path) else {
-        store.last_t3_sync = None;
-        return (Adopted::default(), None, false);
-    };
-    let Some(owners) = resolve_provider_owners(&t3) else {
-        store.last_t3_sync = None;
-        return (Adopted::default(), None, false);
-    };
-    let adopted = adopted_from_threads(&threads, &owners);
-    let newly_visible = has_unseen_adopted_session(store, &adopted.ids);
-    store.seen_adopted_ids.extend(adopted.ids.iter().cloned());
-    (adopted, Some(ResolvedOwners { sig, map: owners }), newly_visible)
-}
 
-/// Reconcile session IDs and return whether we adopted new threads outside `known_roots`.
-#[cfg(test)]
-pub(crate) fn fill_and_adopt(store: &mut Store, path: &Path, known_roots: &[PathBuf]) -> bool {
-    fill_and_adopt_with_owners(store, path, known_roots, None)
-}
-
-pub(crate) fn fill_and_adopt_with_owners(
-    store: &mut Store,
-    path: &Path,
-    known_roots: &[PathBuf],
-    cached_owners: Option<ResolvedOwners>,
-) -> bool {
-    let stamp = sync_stamp(store.conn(), path, known_roots);
-    if let (Some(stamp), Some(cache)) = (&stamp, &store.last_t3_sync) {
-        if cache.stamp == *stamp {
-            return false;
+    let snapshot = open_foreign(path).and_then(|db| resolve_provider_owners(&db).map(|map| (db, map)));
+    let Some((db, owners)) = snapshot else {
+        if cached.is_none() {
+            ingest(store, &Adopted::default())?;
         }
-    }
-    store.last_t3_sync = None;
-    let Some(sig) = t3_file_sig(path) else { return false };
-    let Some(t3) = open_foreign(path) else { return false };
-    let owners = match cached_owners {
-        Some(o) if o.sig == sig => o.map,
-        _ => match resolve_provider_owners(&t3) {
-            Some(map) => map,
-            None => return false,
-        },
+        return Ok(());
     };
-    let Some(_) = try_fill_with_owners(store, &owners) else { return false };
-    let Some(adopted_count) = try_adopt(store, &t3, known_roots) else { return false };
-    if adopted_count == 0 {
-        if let Some(s) = stamp {
-            if let Some(threads) = load_adopted_threads(store) {
-                let adopted = adopted_from_threads(&threads, &owners);
-                // Keep the pre-scan external versions so a concurrent commit invalidates the next read.
-                store.last_t3_sync = Some(T3Cache {
-                    stamp: SyncStamp { writes: store.conn().total_changes(), ..s },
-                    adopted,
-                });
-            }
+    let mut adopted = match cached {
+        Some(cache) => cache.adopted,
+        None => {
+            let Some(current) = adopted_sessions(store, &owners) else {
+                return ingest(store, &Adopted::default());
+            };
+            ingest(store, &current)?;
+            current
         }
-        return false;
+    };
+    // An additional pass is needed only when new threads became eligible.
+    while let Some(changed) = try_fill(store, &owners).and_then(|_| try_adopt(store, &db, roots)) {
+        if changed == 0 {
+            // Keep pre-scan external versions so a concurrent commit invalidates the cache.
+            store.last_t3_sync = stamp.map(|s| T3Cache {
+                stamp: SyncStamp { writes: store.conn().total_changes(), ..s },
+                adopted,
+            });
+            break;
+        }
+        let Some(next) = adopted_sessions(store, &owners) else { break };
+        adopted = next;
+        ingest(store, &adopted)?;
     }
-    true
+    Ok(())
 }
 
 pub(crate) fn userdata(home: &Path) -> PathBuf {
@@ -241,74 +197,40 @@ fn resolve_provider_owners(t3: &Connection) -> Option<HashMap<String, String>> {
         .ok()
 }
 
-fn load_adopted_threads(store: &Store) -> Option<Vec<(String, String)>> {
-    store
-        .conn()
-        .prepare_cached("SELECT thread_id, origin_root FROM adopted_threads")
-        .ok()?
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .ok()?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .ok()
-}
-
-fn adopted_from_threads(
-    threads: &[(String, String)],
-    owners: &HashMap<String, String>,
-) -> Adopted {
+fn adopted_sessions(store: &Store, owners: &HashMap<String, String>) -> Option<Adopted> {
+    let mut stmt = store.conn().prepare_cached("SELECT thread_id, origin_root FROM adopted_threads").ok()?;
+    let mut rows = stmt.query([]).ok()?;
+    let mut threads = HashSet::<String>::new();
     let mut adopted = Adopted::default();
-    let mut thread_set = HashSet::with_capacity(threads.len());
-    for (thread, root) in threads {
-        thread_set.insert(thread.as_str());
-        adopted.roots.insert(PathBuf::from(root));
+    while let Some(row) = rows.next().ok()? {
+        threads.insert(row.get(0).ok()?);
+        adopted.roots.insert(PathBuf::from(row.get::<_, String>(1).ok()?));
     }
-    for (native_id, thread_id) in owners {
-        if thread_set.contains(thread_id.as_str()) {
-            adopted.ids.insert(native_id.clone());
+    if !threads.is_empty() {
+        for (id, thread) in owners {
+            if threads.contains(thread) {
+                adopted.ids.insert(id.clone());
+            }
         }
     }
-    adopted
-}
-
-fn has_unseen_adopted_session(store: &Store, ids: &HashSet<String>) -> bool {
-    let Ok(mut stmt) = store
-        .conn()
-        .prepare_cached("SELECT 1 FROM sessions WHERE session_id = ?1 LIMIT 1")
-    else {
-        return false;
-    };
-    ids.iter().any(|id| {
-        !store.seen_adopted_ids.contains(id)
-            && matches!(stmt.query_row([id], |_| Ok(())), Err(rusqlite::Error::QueryReturnedNoRows))
-    })
+    Some(adopted)
 }
 
 /// Set each session's `thread_id` from T3's own session map. It beats the `Context handoff` block,
 /// which forks and side chats replay from their parent.
-#[cfg(test)]
-fn try_fill(store: &mut Store, t3: &Connection) -> Option<usize> {
-    let owners = resolve_provider_owners(t3)?;
-    try_fill_with_owners(store, &owners)
-}
-
-fn try_fill_with_owners(store: &mut Store, owners: &HashMap<String, String>) -> Option<usize> {
-    let current: HashMap<String, Option<String>> = store
-        .conn()
-        .prepare_cached("SELECT session_id, thread_id FROM sessions")
-        .ok()?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .ok()?
-        .collect::<rusqlite::Result<HashMap<_, _>>>()
-        .ok()?;
-    if current.is_empty() {
-        return Some(0);
+fn try_fill(store: &mut Store, owners: &HashMap<String, String>) -> Option<usize> {
+    let mut pairs = Vec::new();
+    {
+        let mut stmt = store.conn().prepare_cached("SELECT session_id, thread_id FROM sessions").ok()?;
+        let mut rows = stmt.query([]).ok()?;
+        while let Some(row) = rows.next().ok()? {
+            let id = row.get_ref(0).ok()?.as_str().ok()?;
+            let Some(thread) = owners.get(id) else { continue };
+            if row.get_ref(1).ok()?.as_str().ok() != Some(thread.as_str()) {
+                pairs.push((id.to_owned(), thread.clone()));
+            }
+        }
     }
-
-    let pairs: Vec<(String, String)> = owners
-        .iter()
-        .filter(|(n, t)| current.get(*n).is_some_and(|cur| cur.as_deref() != Some(t.as_str())))
-        .map(|(n, t)| (n.clone(), t.clone()))
-        .collect();
     write_pairs(store, "UPDATE sessions SET thread_id = ?2 WHERE session_id = ?1", &pairs)
 }
 
@@ -327,7 +249,7 @@ fn try_adopt(store: &mut Store, t3: &Connection, known_roots: &[PathBuf]) -> Opt
     }
 
     let mut cache = HashMap::new();
-    let mut pending = Vec::new();
+    let mut children = HashMap::<String, Vec<(String, String)>>::new();
     let mut stmt = t3.prepare(FIRST_SENDERS).ok()?;
     let mut rows = stmt.query([]).ok()?;
     while let Some(row) = rows.next().ok()? {
@@ -341,43 +263,29 @@ fn try_adopt(store: &mut Store, t3: &Connection, known_roots: &[PathBuf]) -> Opt
         if claimed.contains(thread) && path_matches_project_cached(root, known_roots, &mut cache) {
             ours.insert(thread.to_string());
         } else if let Some(sender) = text(1) {
-            pending.push((thread.to_string(), sender.to_string(), root.to_string()));
+            children.entry(sender.into()).or_default().push((thread.into(), root.into()));
         }
     }
 
+    // Visit each reachable edge once, including local hops between two foreign threads.
+    let mut pending: Vec<_> = ours.iter().cloned().collect();
     let mut new = Vec::new();
-    while let Some(i) = pending.iter().position(|(_, sender, _)| ours.contains(sender)) {
-        let (thread, _, root) = pending.swap_remove(i);
-        if !ours.insert(thread.clone()) {
-            continue;
-        }
-        if !path_matches_project_cached(&root, known_roots, &mut cache) {
-            new.push((thread, root));
+    while let Some(parent) = pending.pop() {
+        let Some(edges) = children.remove(&parent) else { continue };
+        for (thread, root) in edges {
+            if ours.insert(thread.clone()) {
+                pending.push(thread.clone());
+                if !path_matches_project_cached(&root, known_roots, &mut cache) {
+                    new.push((thread, root));
+                }
+            }
         }
     }
-
-    let changed = write_pairs(
+    write_pairs(
         store,
         "INSERT OR IGNORE INTO adopted_threads (thread_id, origin_root) VALUES (?1, ?2)",
         &new,
-    )?;
-    if changed > 0 {
-        let _ = store
-            .conn()
-            .execute("UPDATE ingest_cursors SET mtime_ms = 0 WHERE next_seq = 0", []);
-    }
-    Some(changed)
-}
-
-#[cfg(test)]
-fn try_adopted_sessions(store: &Store, state_db: &Path) -> Option<Adopted> {
-    let threads = load_adopted_threads(store)?;
-    if threads.is_empty() {
-        return Some(Adopted::default());
-    }
-    let conn = open_foreign(state_db)?;
-    let owners = resolve_provider_owners(&conn)?;
-    Some(adopted_from_threads(&threads, &owners))
+    )
 }
 
 /// Run a two-parameter write for each pair in one transaction; returns rows changed.
@@ -468,19 +376,19 @@ mod tests {
             }
         };
         settle();
-        assert!(!fill_and_adopt(&mut store, &state, &[]));
+        sync(&mut store, &state, &[], |_, _| Ok(())).unwrap();
         assert!(store.last_t3_sync.is_some());
         assert!(store.last_t3_sync.as_ref().map(|c| &c.stamp) == sync_stamp(store.conn(), &state, &[]).as_ref());
 
         other.upsert_session("s1", Some("fallback"), "codex", None, None, 2, None, false).unwrap();
         other.upsert_session("s2", None, "codex", None, None, 2, None, false).unwrap();
-        assert!(!fill_and_adopt(&mut store, &state, &[]));
+        sync(&mut store, &state, &[], |_, _| Ok(())).unwrap();
         let count = |store: &Store, id| store.list_sessions(None, None, Some(id), None, 10).unwrap().len();
         assert_eq!(count(&store, "parent"), 1);
         t3.execute_batch(r#"UPDATE orchestration_v2_projection_provider_threads
             SET payload_json = '{"nativeThreadRef":{"nativeId":"s2"}}' WHERE thread_id = 'late';"#).unwrap();
         settle();
-        assert!(!fill_and_adopt(&mut store, &state, &[]));
+        sync(&mut store, &state, &[], |_, _| Ok(())).unwrap();
         assert_eq!(count(&store, "late"), 1);
         drop(t3);
         let _ = fs::remove_dir_all(&base);
@@ -508,7 +416,7 @@ mod tests {
             .execute_batch("CREATE TABLE unrelated (x INTEGER)")
             .unwrap();
         let foreign_conn = open_foreign(&foreign).unwrap();
-        assert_eq!(try_fill(&mut store, &foreign_conn), None);
+        assert!(resolve_provider_owners(&foreign_conn).is_none());
 
         // Synthetic T3 state: two sessions on one thread, T3 overriding `side`, pending, invalid JSON.
         let state = base.join("statev2.sqlite");
@@ -527,7 +435,8 @@ mod tests {
             .unwrap();
 
         let t3 = open_foreign(&state).unwrap();
-        assert_eq!(try_fill(&mut store, &t3), Some(3));
+        let owners = resolve_provider_owners(&t3).unwrap();
+        assert_eq!(try_fill(&mut store, &owners), Some(3));
         let tid = |sid: &str| -> Option<String> {
             store
                 .conn()
@@ -540,7 +449,7 @@ mod tests {
         assert_eq!(tid("cli-only"), None);
 
         // Idempotent second pass.
-        assert_eq!(try_fill(&mut store, &t3), Some(0));
+        assert_eq!(try_fill(&mut store, &owners), Some(0));
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -560,7 +469,7 @@ mod tests {
             .upsert_session("pending", Some("other"), "codex", None, None, 1, None, false)
             .unwrap();
 
-        // Threads elsewhere: started by us (adopt), chained from `launched` (adopt on pass 2),
+        // Threads elsewhere: started by us (adopt), chained from `launched`,
         // typed by the user then messaged by us, started by someone else, one inside our repo, and a
         // side chat forked from `parent` whose first message has no sender.
         let state = base.join("statev2.sqlite");
@@ -601,7 +510,7 @@ mod tests {
         assert_eq!(try_adopt(&mut store, &t3, &roots), Some(3));
         assert_eq!(try_adopt(&mut store, &t3, &roots), Some(0));
 
-        let adopted = try_adopted_sessions(&store, &state).unwrap();
+        let adopted = adopted_sessions(&store, &resolve_provider_owners(&t3).unwrap()).unwrap();
         assert_eq!(
             adopted.ids,
             HashSet::from(["claude-1", "fresh-2", "chain-3", "side-1"].map(String::from))
@@ -613,21 +522,26 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    fn init_t3_schema(db: &Connection) {
+    fn test_db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT);
              CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, project_id TEXT, payload_json TEXT);
              CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT);
-             CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, payload_json TEXT);",
-        )
-        .unwrap();
+             CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, payload_json TEXT);
+             INSERT INTO projection_projects VALUES ('proj', '/project'), ('other', '/elsewhere');",
+        ).unwrap();
+        db
+    }
+
+    fn adopted_ids(store: &Store) -> HashSet<String> {
+        store.conn().prepare("SELECT thread_id FROM adopted_threads").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
     }
 
     #[test]
     fn provider_ownership_is_unique_and_stable() {
-        let base = env::temp_dir().join(format!("rem-t3-uniq-{}-{}", std::process::id(), now_ms()));
-        fs::create_dir_all(&base).unwrap();
-        let mut store = Store::open(&base.join("rem.db")).unwrap();
+        let mut store = Store::in_memory();
         for sid in ["dup-same", "conflict-strong", "conflict-omitted", "strong-vs-weak"] {
             store.upsert_session(sid, None, "codex", None, None, 1, None, false).unwrap();
         }
@@ -638,9 +552,7 @@ mod tests {
             )
             .unwrap();
 
-        let state = base.join("statev2.sqlite");
-        let db = Connection::open(&state).unwrap();
-        init_t3_schema(&db);
+        let db = test_db();
         db.execute_batch(
             r#"INSERT INTO orchestration_v2_projection_provider_threads VALUES
                 ('t-dup', '{"nativeThreadRef":{"nativeId":"dup-same","strength":"strong"}}'),
@@ -653,13 +565,11 @@ mod tests {
                 ('t-b', '{"nativeThreadRef":{"nativeId":"strong-vs-weak","strength":"weak"}}');"#,
         )
         .unwrap();
-        drop(db);
-
-        let t3 = open_foreign(&state).unwrap();
-        assert_eq!(try_fill(&mut store, &t3), Some(2));
+        let owners = resolve_provider_owners(&db).unwrap();
+        assert_eq!(try_fill(&mut store, &owners), Some(2));
         let writes_after_first = store.conn().total_changes();
         // Repeated fill (even bypassing sync_stamp cache) performs zero writes and never oscillates.
-        assert_eq!(try_fill(&mut store, &t3), Some(0));
+        assert_eq!(try_fill(&mut store, &owners), Some(0));
         assert_eq!(store.conn().total_changes(), writes_after_first);
 
         let tid = |sid: &str| -> Option<String> {
@@ -673,21 +583,16 @@ mod tests {
         assert_eq!(tid("conflict-strong"), None);
         assert_eq!(tid("conflict-omitted"), None);
 
-        let adopted = try_adopted_sessions(&store, &state).unwrap();
+        let adopted = adopted_sessions(&store, &owners).unwrap();
         assert_eq!(
             adopted.ids,
             HashSet::from(["dup-same", "strong-vs-weak"].map(String::from))
         );
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn provider_strength_and_invalid_rows() {
-        let base = env::temp_dir().join(format!("rem-t3-str-{}-{}", std::process::id(), now_ms()));
-        fs::create_dir_all(&base).unwrap();
-        let state = base.join("statev2.sqlite");
-        let db = Connection::open(&state).unwrap();
-        init_t3_schema(&db);
+        let db = test_db();
         db.execute_batch(
             r#"INSERT INTO orchestration_v2_projection_provider_threads VALUES
                 ('t-strong', '{"nativeThreadRef":{"nativeId":"ok-strong","strength":"strong"}}'),
@@ -702,10 +607,7 @@ mod tests {
                 ('t-badjson', 'not-json');"#,
         )
         .unwrap();
-        drop(db);
-
-        let t3 = open_foreign(&state).unwrap();
-        let owners = resolve_provider_owners(&t3).unwrap();
+        let owners = resolve_provider_owners(&db).unwrap();
         assert_eq!(
             owners,
             HashMap::from([
@@ -713,7 +615,6 @@ mod tests {
                 ("ok-omitted".to_string(), "t-omitted".to_string()),
             ])
         );
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -752,32 +653,24 @@ mod tests {
         let roots = vec![PathBuf::from(&proj_str)];
 
         // Injected query failure must neither adopt nor cache a sync stamp.
-        assert!(!fill_and_adopt(&mut store, &state, &roots));
+        sync(&mut store, &state, &roots, |_, _| Ok(())).unwrap();
         assert!(store.last_t3_sync.is_none());
-        let adopted_count: i64 = store
-            .conn()
-            .query_row("SELECT COUNT(*) FROM adopted_threads", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(adopted_count, 0);
+        assert!(adopted_ids(&store).is_empty());
 
         // Once the fault clears (even keeping the same settled mtime), recovery succeeds.
         db.execute("UPDATE fail_flag SET fail = 0", []).unwrap();
         settle();
-        assert!(fill_and_adopt(&mut store, &state, &roots));
-        assert!(!fill_and_adopt(&mut store, &state, &roots));
+        sync(&mut store, &state, &roots, |_, _| Ok(())).unwrap();
         assert!(store.last_t3_sync.is_some());
+        assert_eq!(adopted_ids(&store), HashSet::from(["child".into()]));
         drop(db);
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn unverified_claims_cannot_seed_adoption() {
-        let base = env::temp_dir().join(format!("rem-t3-unver-{}-{}", std::process::id(), now_ms()));
-        let proj = base.join("proj");
-        fs::create_dir_all(&proj).unwrap();
-        let proj_str = fs::canonicalize(&proj).unwrap().to_string_lossy().to_string();
-
-        let mut store = Store::open(&base.join("rem.db")).unwrap();
+        let mut store = Store::in_memory();
+        let roots = [PathBuf::from("/project")];
         for (sid, tid) in [
             ("s-absent", "absent-parent"),
             ("s-unresolved", "null-root-parent"),
@@ -788,178 +681,97 @@ mod tests {
             store.upsert_session(sid, Some(tid), "codex", None, None, 1, None, false).unwrap();
         }
 
-        let state = base.join("statev2.sqlite");
-        let db = Connection::open(&state).unwrap();
-        init_t3_schema(&db);
-        db.execute_batch(&format!(
-            "INSERT INTO projection_projects VALUES ('proj', '{proj_str}'), ('other', '/elsewhere');
+        let t3 = test_db();
+        t3.execute_batch(r#"
              INSERT INTO orchestration_v2_projection_threads VALUES
-                ('null-root-parent', 'missing-proj', '{{}}'),
+                ('null-root-parent', 'missing-proj', '{}'),
                 ('bad-json-parent', 'proj', 'not-json'),
-                ('foreign-parent', 'other', '{{}}'),
-                ('c-absent', 'other', '{{}}'),
-                ('c-unresolved', 'other', '{{}}'),
-                ('c-invalid', 'other', '{{}}'),
-                ('c-foreign', 'other', '{{}}'),
-                ('c-manual', 'other', '{{}}');
+                ('foreign-parent', 'other', '{}'),
+                ('c-absent', 'other', '{}'),
+                ('c-unresolved', 'other', '{}'),
+                ('c-invalid', 'other', '{}'),
+                ('c-foreign', 'other', '{}'),
+                ('c-manual', 'other', '{}');
              INSERT INTO orchestration_v2_projection_messages VALUES
-                ('c-absent', 'user', '1', '{{\"senderThreadId\":\"absent-parent\"}}'),
-                ('c-unresolved', 'user', '1', '{{\"senderThreadId\":\"null-root-parent\"}}'),
-                ('c-invalid', 'user', '1', '{{\"senderThreadId\":\"bad-json-parent\"}}'),
-                ('c-foreign', 'user', '1', '{{\"senderThreadId\":\"foreign-parent\"}}'),
-                ('c-manual', 'user', '1', '{{\"senderThreadId\":\"manual-absent\"}}');"
-        ))
-        .unwrap();
-        drop(db);
-
-        let t3 = open_foreign(&state).unwrap();
-        let roots = vec![PathBuf::from(&proj_str)];
+                ('c-absent', 'user', '1', '{"senderThreadId":"absent-parent"}'),
+                ('c-unresolved', 'user', '1', '{"senderThreadId":"null-root-parent"}'),
+                ('c-invalid', 'user', '1', '{"senderThreadId":"bad-json-parent"}'),
+                ('c-foreign', 'user', '1', '{"senderThreadId":"foreign-parent"}'),
+                ('c-manual', 'user', '1', '{"senderThreadId":"manual-absent"}');
+        "#).unwrap();
         assert_eq!(try_adopt(&mut store, &t3, &roots), Some(0));
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn local_claim_can_seed_adoption() {
-        let base = env::temp_dir().join(format!("rem-t3-local-{}-{}", std::process::id(), now_ms()));
-        let proj = base.join("proj");
-        fs::create_dir_all(&proj).unwrap();
-        let proj_str = fs::canonicalize(&proj).unwrap().to_string_lossy().to_string();
-
-        let mut store = Store::open(&base.join("rem.db")).unwrap();
-        store.upsert_session("s1", Some("local-p"), "codex", None, None, 1, None, false).unwrap();
-
-        let state = base.join("statev2.sqlite");
-        let db = Connection::open(&state).unwrap();
-        init_t3_schema(&db);
-        db.execute_batch(&format!(
-            "INSERT INTO projection_projects VALUES ('proj', '{proj_str}'), ('other', '/elsewhere');
-             INSERT INTO orchestration_v2_projection_threads VALUES
-                ('local-p', 'proj', '{{}}'),
-                ('child', 'other', '{{}}');
-             INSERT INTO orchestration_v2_projection_messages VALUES
-                ('child', 'user', '1', '{{\"senderThreadId\":\"local-p\"}}');"
-        ))
-        .unwrap();
-        drop(db);
-
-        let t3 = open_foreign(&state).unwrap();
-        let roots = vec![PathBuf::from(&proj_str)];
-        assert_eq!(try_adopt(&mut store, &t3, &roots), Some(1));
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn adoption_closure_is_order_independent() {
-        let base = env::temp_dir().join(format!("rem-t3-chain-{}-{}", std::process::id(), now_ms()));
-        let proj = base.join("proj");
-        fs::create_dir_all(&proj).unwrap();
-        let proj_str = fs::canonicalize(&proj).unwrap().to_string_lossy().to_string();
-
-        let mut store = Store::open(&base.join("rem.db")).unwrap();
+        let mut store = Store::in_memory();
+        let roots = [PathBuf::from("/project")];
         store.upsert_session("s1", Some("p0"), "codex", None, None, 1, None, false).unwrap();
 
         // 5-hop reverse-order chain (including a local hop p3 that propagates without being recorded as foreign)
         // plus an unreachable cycle cyc1 <-> cyc2 and a malformed NULL thread_id row.
-        let state = base.join("statev2.sqlite");
-        let db = Connection::open(&state).unwrap();
-        init_t3_schema(&db);
-        db.execute_batch(&format!(
-            "INSERT INTO projection_projects VALUES ('proj', '{proj_str}'), ('other', '/elsewhere');
+        let t3 = test_db();
+        t3.execute_batch(r#"
              INSERT INTO orchestration_v2_projection_threads VALUES
-                (NULL, 'other', '{{}}'),
-                ('c5', 'other', '{{}}'),
-                ('c4', 'other', '{{}}'),
-                ('local-mid', 'proj', '{{}}'),
-                ('c2', 'other', '{{}}'),
-                ('c1', 'other', '{{}}'),
-                ('p0', 'proj', '{{}}'),
-                ('cyc1', 'other', '{{}}'),
-                ('cyc2', 'other', '{{}}');
+                (NULL, 'other', '{}'),
+                ('c5', 'other', '{}'),
+                ('c4', 'other', '{}'),
+                ('local-mid', 'proj', '{}'),
+                ('c2', 'other', '{}'),
+                ('c1', 'other', '{}'),
+                ('p0', 'proj', '{}'),
+                ('cyc1', 'other', '{}'),
+                ('cyc2', 'other', '{}');
              INSERT INTO orchestration_v2_projection_messages VALUES
-                ('c5', 'user', '1', '{{\"senderThreadId\":\"c4\"}}'),
-                ('c4', 'user', '1', '{{\"senderThreadId\":\"local-mid\"}}'),
-                ('local-mid', 'user', '1', '{{\"senderThreadId\":\"c2\"}}'),
-                ('c2', 'user', '1', '{{\"senderThreadId\":\"c1\"}}'),
-                ('c1', 'user', '1', '{{\"senderThreadId\":\"p0\"}}'),
-                ('cyc1', 'user', '1', '{{\"senderThreadId\":\"cyc2\"}}'),
-                ('cyc2', 'user', '1', '{{\"senderThreadId\":\"cyc1\"}}');"
-        ))
-        .unwrap();
-        drop(db);
-
-        let t3 = open_foreign(&state).unwrap();
-        let roots = vec![PathBuf::from(&proj_str)];
+                ('c5', 'user', '1', '{"senderThreadId":"c4"}'),
+                ('c4', 'user', '1', '{"senderThreadId":"local-mid"}'),
+                ('local-mid', 'user', '1', '{"senderThreadId":"c2"}'),
+                ('c2', 'user', '1', '{"senderThreadId":"c1"}'),
+                ('c1', 'user', '1', '{"senderThreadId":"p0"}'),
+                ('cyc1', 'user', '1', '{"senderThreadId":"cyc2"}'),
+                ('cyc2', 'user', '1', '{"senderThreadId":"cyc1"}');
+        "#).unwrap();
         // All 4 foreign hops settle in one pass; local-mid propagates without entering adopted_threads; cycles excluded.
         assert_eq!(try_adopt(&mut store, &t3, &roots), Some(4));
         assert_eq!(try_adopt(&mut store, &t3, &roots), Some(0));
-        let adopted: HashSet<String> = store
-            .conn()
-            .prepare("SELECT thread_id FROM adopted_threads")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(adopted, HashSet::from(["c1", "c2", "c4", "c5"].map(String::from)));
-        let _ = fs::remove_dir_all(&base);
+        assert_eq!(adopted_ids(&store), HashSet::from(["c1", "c2", "c4", "c5"].map(String::from)));
     }
 
     #[test]
     fn first_user_message_controls_adoption() {
-        let base = env::temp_dir().join(format!("rem-t3-firstmsg-{}-{}", std::process::id(), now_ms()));
-        let proj = base.join("proj");
-        fs::create_dir_all(&proj).unwrap();
-        let proj_str = fs::canonicalize(&proj).unwrap().to_string_lossy().to_string();
-
-        let mut store = Store::open(&base.join("rem.db")).unwrap();
+        let mut store = Store::in_memory();
+        let roots = [PathBuf::from("/project")];
         store.upsert_session("s1", Some("parent"), "codex", None, None, 1, None, false).unwrap();
 
-        let state = base.join("statev2.sqlite");
-        let db = Connection::open(&state).unwrap();
-        init_t3_schema(&db);
-        db.execute_batch(&format!(
-            "INSERT INTO projection_projects VALUES ('proj', '{proj_str}'), ('other', '/elsewhere');
+        let t3 = test_db();
+        t3.execute_batch(r#"
              INSERT INTO orchestration_v2_projection_threads VALUES
-                ('parent', 'proj', '{{}}'),
-                ('bad-first', 'other', '{{\"lineage\":{{\"parentThreadId\":\"parent\"}}}}'),
-                ('later-sender', 'other', '{{}}'),
-                ('tied-bad-first', 'other', '{{}}'),
-                ('tied-good-first', 'other', '{{}}'),
-                ('no-msg-fork', 'other', '{{\"lineage\":{{\"parentThreadId\":\"parent\"}}}}'),
-                ('valid-fork', 'other', '{{\"lineage\":{{\"parentThreadId\":\"parent\"}}}}');
+                ('parent', 'proj', '{}'),
+                ('bad-first', 'other', '{"lineage":{"parentThreadId":"parent"}}'),
+                ('later-sender', 'other', '{}'),
+                ('tied-bad-first', 'other', '{}'),
+                ('tied-good-first', 'other', '{}'),
+                ('no-msg-fork', 'other', '{"lineage":{"parentThreadId":"parent"}}'),
+                ('valid-fork', 'other', '{"lineage":{"parentThreadId":"parent"}}');
              INSERT INTO orchestration_v2_projection_messages VALUES
                 -- Invalid first user message followed by a valid project-sent message must NOT adopt.
                 ('bad-first', 'user', '1', 'not-json'),
-                ('bad-first', 'user', '2', '{{\"senderThreadId\":\"parent\"}}'),
+                ('bad-first', 'user', '2', '{"senderThreadId":"parent"}'),
                 -- Valid first message without sender followed by later sender must NOT adopt.
-                ('later-sender', 'user', '1', '{{}}'),
-                ('later-sender', 'user', '2', '{{\"senderThreadId\":\"parent\"}}'),
+                ('later-sender', 'user', '1', '{}'),
+                ('later-sender', 'user', '2', '{"senderThreadId":"parent"}'),
                 -- Tied created_at timestamps: earlier rowid wins.
-                ('tied-bad-first', 'user', '1', '{{}}'),
-                ('tied-bad-first', 'user', '1', '{{\"senderThreadId\":\"parent\"}}'),
-                ('tied-good-first', 'user', '1', '{{\"senderThreadId\":\"parent\"}}'),
-                ('tied-good-first', 'user', '1', '{{}}'),
+                ('tied-bad-first', 'user', '1', '{}'),
+                ('tied-bad-first', 'user', '1', '{"senderThreadId":"parent"}'),
+                ('tied-good-first', 'user', '1', '{"senderThreadId":"parent"}'),
+                ('tied-good-first', 'user', '1', '{}'),
                 -- Valid fork with valid user message and empty sender falls back to lineage.parentThreadId.
-                ('valid-fork', 'user', '1', '{{\"senderThreadId\":\"\"}}');"
-        ))
-        .unwrap();
-        drop(db);
-
-        let t3 = open_foreign(&state).unwrap();
-        let roots = vec![PathBuf::from(&proj_str)];
+                ('valid-fork', 'user', '1', '{"senderThreadId":""}');
+        "#).unwrap();
         assert_eq!(try_adopt(&mut store, &t3, &roots), Some(2));
-        let adopted: HashSet<String> = store
-            .conn()
-            .prepare("SELECT thread_id FROM adopted_threads")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
         assert_eq!(
-            adopted,
+            adopted_ids(&store),
             HashSet::from(["tied-good-first", "valid-fork"].map(String::from))
         );
-        let _ = fs::remove_dir_all(&base);
     }
 }

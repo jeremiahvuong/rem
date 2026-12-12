@@ -1,4 +1,5 @@
-use rusqlite::{params, types::ValueRef, Connection, OpenFlags};
+use crate::project::ProjectContext;
+use rusqlite::{params, types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -219,10 +220,6 @@ impl Store {
                     next_seq    INTEGER NOT NULL DEFAULT 0
                 );
 
-                CREATE TABLE IF NOT EXISTS known_roots (
-                    root TEXT PRIMARY KEY
-                );
-
                 CREATE TABLE IF NOT EXISTS adopted_threads (
                     thread_id   TEXT PRIMARY KEY,
                     origin_root TEXT NOT NULL
@@ -249,16 +246,6 @@ impl Store {
             .conn
             .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"));
         Ok(())
-    }
-
-    pub fn bind_owner(&self, owner_key: &str) -> Result<(), String> {
-        self.conn
-            .execute(
-                "INSERT OR IGNORE INTO db_meta (key, value) VALUES ('owner', ?1)",
-                params![owner_key],
-            )
-            .map_err(|e| format!("failed to bind db owner: {e}"))?;
-        verify_owner_conn(&self.conn, &self.db_path, owner_key)
     }
 
     pub fn load_all_cursors(&self) -> HashMap<String, (u64, i64, i64)> {
@@ -678,88 +665,81 @@ fn collect_events(
         .map_err(|e| format!("read row error: {e}"))
 }
 
-fn not_initialized_err(ctx: &crate::project::ProjectContext) -> String {
-    format!(
+fn require_initialized(ctx: &ProjectContext) -> Result<(), String> {
+    if ctx.db_path.exists() {
+        return Ok(());
+    }
+    Err(format!(
         "rem is not initialized for {} (no db at {}). Run `rem init` in this project to enable shared memory.",
-        ctx.canonical_root.display(),
-        ctx.db_path.display()
-    )
+        ctx.canonical_root.display(), ctx.db_path.display()
+    ))
 }
 
-fn read_owner_meta(conn: &Connection) -> Result<Option<String>, String> {
-    match conn.query_row(
-        "SELECT value FROM db_meta WHERE key = 'owner'",
-        [],
-        |r| r.get::<_, String>(0),
-    ) {
-        Ok(val) => Ok(Some(val)),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
-            if msg.contains("no such table") =>
-        {
-            Ok(None)
-        }
-        Err(e) => Err(format!("failed to read db owner metadata: {e}")),
+// Overrides must be checked before any schema migration. Only explicit init can claim a legacy DB.
+fn verify_owner(
+    conn: &Connection,
+    ctx: &ProjectContext,
+    allow_unbound: bool,
+) -> Result<(), String> {
+    let has_meta: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='db_meta')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let actual: Option<String> = if has_meta {
+        conn.query_row("SELECT value FROM db_meta WHERE key='owner'", [], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(|e| e.to_string())?
+    } else {
+        None
+    };
+    let path = ctx.db_path.display();
+    match actual {
+        Some(owner) if owner == ctx.owner_key() => Ok(()),
+        Some(owner) => Err(format!("override db {path} belongs to a different project ({owner})")),
+        None if allow_unbound => Ok(()),
+        None => Err(format!("override db {path} is not bound to a project. Run `rem init` in this project to bind it.")),
     }
 }
 
-fn verify_owner_conn(conn: &Connection, db_path: &Path, expected: &str) -> Result<(), String> {
-    match read_owner_meta(conn)? {
-        Some(ref actual) if actual == expected => Ok(()),
-        Some(actual) => Err(format!(
-            "override db {} belongs to a different project ({actual}), not {expected}",
-            db_path.display()
-        )),
-        None => Err(format!(
-            "override db {} is not bound to a project. Run `rem init` in this project to bind it.",
-            db_path.display()
-        )),
-    }
-}
-
-/// Open or create a project DB, binding `REM_DB_PATH` overrides atomically to `ctx.owner_key()`.
-pub fn open_or_init_verified(ctx: &crate::project::ProjectContext) -> Result<Store, String> {
+pub fn open_or_init_verified(ctx: &ProjectContext) -> Result<Store, String> {
     if ctx.db_is_override && ctx.db_path.exists() {
-        // Reject already-bound foreign override DBs before opening writable or migrating schema.
-        if let Ok(ro) = open_read_only_conn(&ctx.db_path) {
-            let owner = ctx.owner_key();
-            if let Some(actual) = read_owner_meta(&ro)? {
-                if actual != owner {
-                    return Err(format!(
-                        "override db {} belongs to a different project ({actual}), not {owner}",
-                        ctx.db_path.display()
-                    ));
-                }
-            }
-        }
+        verify_owner(&open_read_only_conn(&ctx.db_path)?, ctx, true)?;
     }
     let store = Store::open(&ctx.db_path)?;
+    // A default DB can later be selected through REM_DB_PATH.
+    store
+        .conn
+        .execute(
+            "INSERT OR IGNORE INTO db_meta (key, value) VALUES ('owner', ?1)",
+            [ctx.owner_key()],
+        )
+        .map_err(|e| format!("failed to bind db owner: {e}"))?;
     if ctx.db_is_override {
-        store.bind_owner(&ctx.owner_key())?;
+        // Another process may have won the first insert.
+        verify_owner(&store.conn, ctx, false)?;
     }
     Ok(store)
 }
 
-/// Open an already-initialized project DB, verifying `REM_DB_PATH` ownership read-only first.
-pub fn open_existing_verified(ctx: &crate::project::ProjectContext) -> Result<Store, String> {
-    if !ctx.db_path.exists() {
-        return Err(not_initialized_err(ctx));
-    }
+pub fn open_existing_verified(ctx: &ProjectContext) -> Result<Store, String> {
     if ctx.db_is_override {
-        let ro = open_read_only_conn(&ctx.db_path)?;
-        verify_owner_conn(&ro, &ctx.db_path, &ctx.owner_key())?;
+        open_read_only_verified(ctx)?;
+    } else {
+        require_initialized(ctx)?;
     }
     Store::open(&ctx.db_path)
 }
 
-/// Open an already-initialized project DB strictly read-only, verifying `REM_DB_PATH` ownership.
-pub fn open_read_only_verified(ctx: &crate::project::ProjectContext) -> Result<Connection, String> {
-    if !ctx.db_path.exists() {
-        return Err(not_initialized_err(ctx));
-    }
+pub fn open_read_only_verified(ctx: &ProjectContext) -> Result<Connection, String> {
+    require_initialized(ctx)?;
     let conn = open_read_only_conn(&ctx.db_path)?;
     if ctx.db_is_override {
-        verify_owner_conn(&conn, &ctx.db_path, &ctx.owner_key())?;
+        verify_owner(&conn, ctx, false)?;
     }
     Ok(conn)
 }

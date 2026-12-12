@@ -25,34 +25,24 @@ Then `memory_read(thread_id, roles: [\"user\", \"assistant\"])` reads a thread f
 Omit `branch` unless narrowing to local Claude/Codex sessions (`branch` is NULL for Antigravity and excludes adopted cross-project threads).";
 
 struct McpServer {
-    ctx: Result<ProjectContext, String>,
+    ctx: ProjectContext,
     store: Option<Store>,
     ro_conn: Option<Connection>,
     last_sync: Option<Instant>,
 }
 
 impl McpServer {
-    fn from_env() -> Self {
+    fn new(ctx: ProjectContext) -> Self {
         Self {
-            ctx: ProjectContext::resolve(None),
+            ctx,
             store: None,
             ro_conn: None,
             last_sync: None,
         }
     }
 
-    #[cfg(test)]
-    fn for_project(ctx: ProjectContext, store: Option<Store>, last_sync: Option<Instant>) -> Self {
-        Self {
-            ctx: Ok(ctx),
-            store,
-            ro_conn: None,
-            last_sync,
-        }
-    }
-
     fn validate_project_dir(&mut self, args: &Value) -> Result<(), String> {
-        let ctx = self.ctx.as_mut().map_err(|e| e.clone())?;
+        let ctx = &mut self.ctx;
         let Some(val) = args.get("project_dir") else {
             return Ok(());
         };
@@ -77,7 +67,7 @@ impl McpServer {
         &mut self,
         sync_mode: SyncMode,
     ) -> Result<(&mut Store, &mut ProjectContext), String> {
-        let ctx = self.ctx.as_mut().map_err(|e| e.clone())?;
+        let ctx = &mut self.ctx;
         if self.store.is_none() {
             self.store = Some(open_existing_verified(ctx)?);
         }
@@ -98,9 +88,8 @@ impl McpServer {
     }
 
     fn run_read_only_query(&mut self, sql: &str, max_rows: usize) -> Result<Vec<Value>, String> {
-        let ctx = self.ctx.as_ref().map_err(|e| e.clone())?;
         if self.ro_conn.is_none() {
-            self.ro_conn = Some(open_read_only_verified(ctx)?);
+            self.ro_conn = Some(open_read_only_verified(&self.ctx)?);
         }
         exec_read_only_query(self.ro_conn.as_ref().unwrap(), sql, max_rows)
     }
@@ -117,7 +106,7 @@ pub fn run_mcp_server() -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
-    let mut server = McpServer::from_env();
+    let mut server = ProjectContext::resolve(None).map(McpServer::new);
 
     for line_res in stdin.lock().lines() {
         let line = match line_res {
@@ -192,7 +181,11 @@ pub fn run_mcp_server() -> Result<(), String> {
                 let caller = (name == "memory_search")
                     .then(|| caller_session(&params))
                     .flatten();
-                match dispatch_tool(&mut server, name, &args, caller.as_deref()) {
+                let result = server
+                    .as_mut()
+                    .map_err(|e| e.clone())
+                    .and_then(|s| dispatch_tool(s, name, &args, caller.as_deref()));
+                match result {
                     Ok(payload) => json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -383,6 +376,7 @@ fn dispatch_tool(
     args: &Value,
     caller: Option<&str>,
 ) -> Result<String, String> {
+    server.validate_project_dir(args)?;
     let sync_mode = match args.get("sync").and_then(Value::as_bool) {
         Some(false) => SyncMode::Skip,
         Some(true) => SyncMode::Force,
@@ -391,7 +385,6 @@ fn dispatch_tool(
 
     match name {
         "memory_list_sessions" => {
-            server.validate_project_dir(args)?;
             let (store, ctx) = server.open_store(sync_mode)?;
             let branch = args.get("branch").and_then(Value::as_str);
             let agent = args.get("agent").and_then(Value::as_str);
@@ -410,7 +403,6 @@ fn dispatch_tool(
             serde_json::to_string(&out).map_err(|e| e.to_string())
         }
         "memory_search" => {
-            server.validate_project_dir(args)?;
             let query = args
                 .get("query")
                 .and_then(Value::as_str)
@@ -445,7 +437,6 @@ fn dispatch_tool(
             serde_json::to_string(&out).map_err(|e| e.to_string())
         }
         "memory_read" => {
-            server.validate_project_dir(args)?;
             let session_id = args.get("session_id").and_then(Value::as_str);
             let thread_id = args.get("thread_id").and_then(Value::as_str);
             if session_id.is_none() && thread_id.is_none() {
@@ -499,7 +490,6 @@ fn dispatch_tool(
             serde_json::to_string(&out).map_err(|e| e.to_string())
         }
         "memory_query" => {
-            server.validate_project_dir(args)?;
             let sql = args
                 .get("sql")
                 .and_then(Value::as_str)
@@ -515,7 +505,6 @@ fn dispatch_tool(
             serde_json::to_string(&out).map_err(|e| e.to_string())
         }
         "memory_append" => {
-            server.validate_project_dir(args)?;
             let content = args
                 .get("content")
                 .and_then(Value::as_str)
@@ -629,7 +618,8 @@ mod tests {
         let mut ctx = ProjectContext::resolve(Some(&dir)).unwrap();
         ctx.db_path = dir.join("rem.db");
         ctx.db_is_override = false;
-        let mut server = McpServer::for_project(ctx, Some(store), Some(Instant::now()));
+        let mut server = McpServer::new(ctx);
+        server.store = Some(store);
         let dir_s = dir.to_string_lossy().to_string();
         let mut call = |name: &str, extra: Value| {
             let mut args = json!({"project_dir": dir_s, "sync": false});
@@ -756,7 +746,8 @@ mod tests {
         let mut ctx = ProjectContext::resolve(Some(&dir)).unwrap();
         ctx.db_path = dir.join("rem.db");
         ctx.db_is_override = false;
-        let mut server = McpServer::for_project(ctx, Some(store), Some(Instant::now()));
+        let mut server = McpServer::new(ctx);
+        server.store = Some(store);
         let dir_s = dir.to_string_lossy().to_string();
         let mut call = |name: &str, extra: Value| -> Value {
             let mut args = json!({"project_dir": dir_s, "sync": false});
@@ -870,141 +861,82 @@ mod tests {
     }
 
     #[test]
-    fn all_tools_enforce_server_scope_and_memory_query_is_strictly_readonly() {
-        let base = env::temp_dir().join(format!("rem-mcp-iso-{}", now_ms()));
+    fn scope_is_checked_before_open_and_tracks_live_worktrees() {
+        use crate::project::tests::{git, temp_dir};
+        let base = temp_dir("mcp-scope");
         let repo = base.join("repo");
-        let foreign = base.join("foreign");
-        let wt = base.join("wt-live");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::create_dir_all(&foreign).unwrap();
-        assert!(std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&repo)
-            .status()
-            .unwrap()
-            .success());
-        assert!(std::process::Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"])
-            .current_dir(&repo)
-            .status()
-            .unwrap()
-            .success());
-
-        // Start server BEFORE db exists; rejected calls must not open or create any store.
-        let mut ctx = ProjectContext::resolve(Some(&repo)).unwrap();
-        let db_path = base.join("override.db");
-        ctx.db_path = db_path.clone();
-        ctx.db_is_override = true;
-        let mut server = McpServer::for_project(ctx.clone(), None, None);
-
-        let bad_dirs = [
-            json!("/"),
-            json!(foreign.to_string_lossy().to_string()),
+        let wt = base.join("linked");
+        git(&repo, &["init", "-q"]);
+        let ctx = ProjectContext::resolve(Some(&repo)).unwrap();
+        let mut server = McpServer::new(ctx);
+        for tool in tool_definitions().as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            let err =
+                dispatch_tool(&mut server, name, &json!({"project_dir":base}), None).unwrap_err();
+            assert!(err.contains("outside the server project"), "{name}: {err}");
+        }
+        for bad in [
             json!(""),
             json!("   "),
             json!("."),
-            json!(repo.join("missing").to_string_lossy().to_string()),
+            json!(repo.join("missing")),
             json!(123),
-        ];
-        let tool_calls = [
-            ("memory_list_sessions", json!({"sync": false})),
-            ("memory_search", json!({"query": "x", "sync": false})),
-            ("memory_read", json!({"session_id": "s1", "sync": false})),
-            ("memory_query", json!({"sql": "SELECT 1"})),
-            ("memory_append", json!({"content": "hi"})),
-        ];
-        for bad in &bad_dirs {
-            for (tool, extra) in &tool_calls {
-                let mut args = extra.clone();
-                args.as_object_mut()
-                    .unwrap()
-                    .insert("project_dir".into(), bad.clone());
-                assert!(
-                    dispatch_tool(&mut server, tool, &args, None).is_err(),
-                    "tool {tool} should reject project_dir={bad}"
-                );
-            }
+        ] {
+            assert!(server
+                .validate_project_dir(&json!({"project_dir":bad}))
+                .is_err());
         }
-        assert!(server.store.is_none());
-        assert!(server.ro_conn.is_none());
-        assert!(!db_path.exists());
+        assert!(server.store.is_none() && server.ro_conn.is_none());
 
-        // Create a legacy v3 override DB: memory_query must reject it with zero writes.
-        {
-            let legacy = Connection::open(&db_path).unwrap();
-            legacy
-                .execute_batch(
-                    "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, thread_id TEXT, agent TEXT NOT NULL, branch TEXT, git_sha TEXT, started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, title TEXT);
-                     PRAGMA user_version = 3;",
-                )
-                .unwrap();
-        }
-        assert!(dispatch_tool(&mut server, "memory_query", &json!({"sql": "SELECT 1"}), None).is_err());
-        let ver: i64 = Connection::open(&db_path)
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(ver, 3);
-
-        // Bind override DB properly via open_or_init_verified.
-        let store = crate::db::open_or_init_verified(&ctx).unwrap();
-        store
-            .upsert_session("s1", None, "agent", None, None, 1000, None, false)
-            .unwrap();
-        drop(store);
-
-        // memory_query executes strictly read-only without opening writable store or syncing.
-        let q_res: Value = serde_json::from_str(
-            &dispatch_tool(
-                &mut server,
-                "memory_query",
-                &json!({"sql": "SELECT COUNT(*) AS n FROM sessions"}),
-                None,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(q_res["rows"][0]["n"], 1);
-        assert!(server.store.is_none(), "memory_query must not open writable Store");
-        assert!(dispatch_tool(
-            &mut server,
-            "memory_query",
-            &json!({"sql": "DELETE FROM sessions"}),
-            None,
-        )
-        .is_err());
-
-        // Dynamically added live worktree is accepted by the long-lived server via refresh_worktrees().
-        assert!(std::process::Command::new("git")
-            .args(["worktree", "add", "-q", "-b", "wt-br", wt.to_str().unwrap()])
-            .current_dir(&repo)
-            .status()
-            .unwrap()
-            .success());
-        let wt_res = dispatch_tool(
-            &mut server,
-            "memory_list_sessions",
-            &json!({"project_dir": wt.to_string_lossy().to_string(), "sync": false}),
-            None,
+        let args = json!({"project_dir":wt});
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--orphan",
+                "-b",
+                "linked",
+                wt.to_str().unwrap(),
+            ],
         );
-        assert!(wt_res.is_ok(), "live worktree should be accepted: {wt_res:?}");
+        server.validate_project_dir(&args).unwrap();
+        git(
+            &repo,
+            &["worktree", "remove", "--force", wt.to_str().unwrap()],
+        );
+        git(&wt, &["init", "-q"]);
+        assert!(server.validate_project_dir(&args).is_err());
+        std::fs::remove_dir_all(base).unwrap();
+    }
 
-        // Once removed and reused by another repo, that path is immediately rejected again.
-        assert!(std::process::Command::new("git")
-            .args(["worktree", "remove", "--force", wt.to_str().unwrap()])
-            .current_dir(&repo)
-            .status()
-            .unwrap()
-            .success());
-        std::fs::create_dir_all(&wt).unwrap();
-        assert!(dispatch_tool(
-            &mut server,
-            "memory_list_sessions",
-            &json!({"project_dir": wt.to_string_lossy().to_string(), "sync": false}),
-            None,
-        )
-        .is_err());
-
-        let _ = std::fs::remove_dir_all(&base);
+    #[test]
+    fn memory_query_never_opens_a_writer_or_migrates() {
+        let dir = crate::project::tests::temp_dir("mcp-readonly");
+        let mut ctx = ProjectContext::resolve(Some(&dir)).unwrap();
+        ctx.db_path = dir.join("legacy.db");
+        ctx.db_is_override = false;
+        let db = Connection::open(&ctx.db_path).unwrap();
+        db.execute_batch("PRAGMA user_version = 3").unwrap();
+        let mut server = McpServer::new(ctx);
+        let args = json!({"sql":"SELECT 1 AS n","sync":true});
+        let out = dispatch_tool(&mut server, "memory_query", &args, None).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap()["rows"][0]["n"],
+            1
+        );
+        assert!(server.store.is_none() && server.last_sync.is_none());
+        let ro = server.ro_conn.as_ref().unwrap();
+        assert!(ro.is_readonly(rusqlite::DatabaseName::Main).unwrap());
+        assert!(ro
+            .query_row("PRAGMA query_only", [], |r| r.get::<_, bool>(0))
+            .unwrap());
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

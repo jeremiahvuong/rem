@@ -130,7 +130,7 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
     println!("initialized  : true");
     println!("db_path      : {}", ctx.db_path.display());
     println!("project_root : {}", ctx.canonical_root.display());
-    println!("is_git       : {}", ctx.is_git);
+    println!("is_git       : {}", ctx.is_git());
     println!("branch       : {}", ctx.branch.as_deref().unwrap_or("-"));
     println!("size_bytes   : {size_bytes}");
     println!("sessions     : {}", stats.sessions);

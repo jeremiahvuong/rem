@@ -1,22 +1,43 @@
 use rusqlite::Connection;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+fn rem(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rem"));
+    cmd.env("HOME", home)
+        .env("T3CODE_HOME", home.join(".t3"))
+        .env("REM_DB_PATH", home.join("rem.db"))
+        .env("REM_PROJECT_DIR", home.join("project"));
+    cmd
+}
 
 fn sync(home: &Path, cmd: &str) -> Connection {
-    let db = home.join("rem.db");
-    let output = Command::new(env!("CARGO_BIN_EXE_rem"))
-        .env("HOME", home)
-        .env("T3CODE_HOME", home.join(".t3"))
-        .env("REM_DB_PATH", &db)
+    let output = rem(home)
         .arg(cmd)
         .arg(home.join("project"))
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    Connection::open(db).unwrap()
+    Connection::open(home.join("rem.db")).unwrap()
+}
+
+fn call(home: &Path, caller: &str, name: &str, args: Value) -> Value {
+    let mut child = rem(home)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let req = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+        "params":{"name":name, "_meta":{"threadId":caller}, "arguments":args}});
+    writeln!(child.stdin.take().unwrap(), "{req}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
 fn rollout(home: &Path, id: &str, folder: &str, turns: &[(&str, &str)]) {
@@ -44,6 +65,88 @@ fn rollout(home: &Path, id: &str, folder: &str, turns: &[(&str, &str)]) {
 }
 
 const HEADER: &str = "Context handoff (full_thread_summary):\nProvider context handoff. Thread: parent. Covered app runs: 1-2.";
+
+#[test]
+fn first_thread_read_includes_notes_written_before_sync() {
+    let home = std::env::temp_dir().join(format!("rem-early-{}", std::process::id()));
+    fs::create_dir_all(home.join("project")).unwrap();
+    drop(sync(&home, "init"));
+    let sid = "early:%3A~";
+    let note = call(
+        &home,
+        sid,
+        "memory_append",
+        json!({"content":"before sync"}),
+    );
+    assert!(note.get("thread_id").is_none());
+    rollout(
+        &home,
+        sid,
+        "project",
+        &[("user", HEADER), ("user", "prompt")],
+    );
+    let page = call(
+        &home,
+        sid,
+        "memory_read",
+        json!({"thread_id":"parent","roles":["handoff"]}),
+    );
+    assert_eq!(page["events"][0]["content"], "before sync");
+    assert_eq!(page["events"][0]["session_id"], note["session_id"]);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn upgrade_keeps_legacy_notes_and_the_next_provider_turns_on_replay() {
+    let home = std::env::temp_dir().join(format!("rem-upgrade-{}", std::process::id()));
+    fs::create_dir_all(home.join("project")).unwrap();
+    rollout(&home, "one", "project", &[("user", "first")]);
+    let db = sync(&home, "init");
+    // Old memory_append used the provider's next slots without moving its file cursor.
+    db.execute_batch(
+        "INSERT INTO events (session_id, seq, ts, role, content) VALUES
+            ('one', 1, 1, 'note', 'old note'),
+            ('one', 2, 2, 'handoff', 'old handoff'),
+            ('one', 3, 3, 'decision', 'old decision');",
+    )
+    .unwrap();
+    rollout(&home, "one", "project", &[("assistant", "second")]);
+    drop(sync(&home, "sync"));
+    let next_seq = || {
+        db.query_row("SELECT next_seq FROM ingest_cursors", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(next_seq(), 5);
+    rollout(&home, "one", "project", &[("user", "third")]);
+    drop(sync(&home, "sync"));
+    assert_eq!(next_seq(), 6);
+
+    db.execute("DELETE FROM ingest_cursors", []).unwrap();
+    drop(sync(&home, "sync"));
+    assert_eq!(next_seq(), 6);
+    let contents = db
+        .prepare("SELECT content FROM events WHERE session_id = 'one' ORDER BY seq")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        contents,
+        [
+            "first",
+            "old note",
+            "old handoff",
+            "old decision",
+            "second",
+            "third"
+        ]
+    );
+    drop(db);
+    fs::remove_dir_all(home).unwrap();
+}
 
 #[test]
 fn codex_keeps_handoff_id_across_syncs_and_skips_only_replay_items() {
@@ -90,6 +193,12 @@ fn adopts_a_new_side_chat_while_the_parent_is_idle() {
     let t3 = home.join(".t3/userdata");
     fs::create_dir_all(&t3).unwrap();
     let id = "01a1ae2c-eb40-7780-a3ad-3e5d1cba3b4c";
+    let note = call(
+        &home,
+        id,
+        "memory_append",
+        json!({"content":"early side note"}),
+    );
     Connection::open(t3.join("statev2.sqlite")).unwrap().execute_batch(&format!(r#"
         CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT);
         CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, project_id TEXT, payload_json TEXT);
@@ -125,6 +234,15 @@ fn adopts_a_new_side_chat_while_the_parent_is_idle() {
         .unwrap();
     assert_eq!(thread, "side");
     assert_eq!(title, "Side question");
+    // Use T3's final thread, even when the handoff named the parent.
+    let owner: String = db
+        .query_row(
+            "SELECT thread_id FROM sessions WHERE session_id = ?1",
+            [note["session_id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(owner, "side");
     drop(db);
     fs::remove_dir_all(home).unwrap();
 }

@@ -16,6 +16,37 @@ pub fn is_manual_session_id(session_id: &str) -> bool {
     session_id.starts_with(MANUAL_SESSION_PREFIX)
 }
 
+pub(crate) fn escape_manual_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            ':' => out.push_str("%3A"),
+            '~' => out.push_str("%7E"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub(crate) fn unescape_manual_component(s: &str) -> Option<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        out.push(match ch {
+            ':' | '~' => return None,
+            '%' => match (chars.next()?, chars.next()?) {
+                ('2', '5') => '%',
+                ('3', 'A') => ':',
+                ('7', 'E') => '~',
+                _ => return None,
+            },
+            _ => ch,
+        });
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -359,6 +390,38 @@ impl Store {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(format!("session_thread_id failed: {e}")),
         }
+    }
+
+    /// A note can arrive before its provider session. Recheck ownership on
+    /// update in case a concurrent append assigned a thread during the scan.
+    pub(crate) fn fill_manual_threads(&self) -> Result<(), String> {
+        // Unary + keeps SQLite on the session_id prefix index instead of scanning
+        // every unthreaded transcript through idx_sessions_thread.
+        let pending = self
+            .conn
+            .prepare_cached(
+                "SELECT session_id FROM sessions
+                 WHERE session_id GLOB 'rem~s~*' AND +thread_id IS NULL",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|e| format!("listing unowned notes failed: {e}"))?;
+        for sid in pending {
+            let Some(parent) = sid.strip_prefix("rem~s~").and_then(unescape_manual_component) else {
+                continue;
+            };
+            if let Some(thread) = self.session_thread_id(&parent)? {
+                self.conn
+                    .prepare_cached(
+                        "UPDATE sessions SET thread_id = ?2 WHERE session_id = ?1 AND thread_id IS NULL",
+                    )
+                    .and_then(|mut stmt| stmt.execute(params![sid, thread]))
+                    .map_err(|e| format!("linking note to thread failed: {e}"))?;
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1623,14 +1686,13 @@ mod tests {
     #[test]
     fn concurrent_manual_appends_allocate_distinct_seqs() {
         let path = env::temp_dir().join(format!("rem-concurrent-manual-{}.db", now_ms()));
-        let _init = Store::open(&path).unwrap();
-
-        let p1 = path.clone();
-        let p2 = path.clone();
-        let worker = |db_path: PathBuf, tag: &'static str| {
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let worker = |tag: &'static str| {
+            let store = Store::open(&path).unwrap();
+            let start = start.clone();
             std::thread::spawn(move || {
-                let store = Store::open(&db_path).unwrap();
                 let mut seqs = Vec::new();
+                start.wait();
                 for i in 0..10 {
                     let (seq, tid) = store
                         .append_manual_event(
@@ -1655,8 +1717,10 @@ mod tests {
             })
         };
 
-        let mut all_seqs = worker(p1, "a").join().unwrap();
-        all_seqs.extend(worker(p2, "b").join().unwrap());
+        let a = worker("a");
+        let b = worker("b");
+        let mut all_seqs = a.join().unwrap();
+        all_seqs.extend(b.join().unwrap());
         all_seqs.sort_unstable();
         assert_eq!(all_seqs, (0..20).collect::<Vec<_>>());
 
@@ -1666,6 +1730,7 @@ mod tests {
             .unwrap()
             .events;
         assert_eq!(events.len(), 20);
+        drop(store);
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

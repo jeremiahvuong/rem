@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 pub(crate) type CursorMap = HashMap<String, (u64, i64, i64)>;
+pub(crate) type ExtractedEvent = (String, Option<String>, String, Option<String>);
 
 #[derive(Debug, Default, Serialize)]
 pub struct SyncStats {
@@ -62,6 +63,8 @@ pub fn sync_project_transcripts(
         }
     }
 
+    // T3 can correct a replayed parent handoff to the side chat's own thread.
+    store.fill_manual_threads()?;
     Ok(stats)
 }
 
@@ -97,6 +100,37 @@ pub(crate) fn save_cursor(
     stmt.execute(params![file_path, byte_offset as i64, mtime_ms, next_seq])
         .map_err(|e| format!("save_cursor failed: {e}"))?;
     Ok(())
+}
+
+/// Older memory_append calls could occupy transcript slots without advancing the
+/// file cursor. Step over those notes even on replay so subsequent turns line up.
+pub(crate) fn ingest_event(
+    store: &Store,
+    sid: &str,
+    next_seq: &mut i64,
+    ts: i64,
+    (role, tool, text, files): ExtractedEvent,
+) -> Result<usize, String> {
+    loop {
+        let seq = *next_seq;
+        let inserted =
+            store.insert_event(sid, seq, ts, &role, tool.as_deref(), &text, files.as_deref())?;
+        *next_seq += 1;
+        if inserted {
+            return Ok(1);
+        }
+        let legacy_note: bool = store
+            .conn()
+            .prepare_cached(
+                "SELECT role IN ('handoff', 'decision', 'note') FROM events
+                 WHERE session_id = ?1 AND seq = ?2",
+            )
+            .and_then(|mut stmt| stmt.query_row(params![sid, seq], |r| r.get(0)))
+            .map_err(|e| format!("checking transcript slot failed: {e}"))?;
+        if !legacy_note {
+            return Ok(0);
+        }
+    }
 }
 
 /// Claude Code encodes project paths by replacing any non-alphanumeric char (other than `-`) with `-`.
@@ -367,19 +401,8 @@ fn ingest_claude_file(
                 );
             }
 
-            for (ev_role, tool_name, text, files) in cleaned {
-                if store.insert_event(
-                    &sid,
-                    next_seq,
-                    ts,
-                    &ev_role,
-                    tool_name.as_deref(),
-                    &text,
-                    files.as_deref(),
-                )? {
-                    added_here += 1;
-                }
-                next_seq += 1;
+            for event in cleaned {
+                added_here += ingest_event(store, &sid, &mut next_seq, ts, event)?;
             }
         }
 
@@ -421,8 +444,6 @@ fn ingest_claude_file(
         }
     }
 }
-
-type ExtractedEvent = (String, Option<String>, String, Option<String>);
 
 /// Splits a Claude message into events. User text is cleaned (T3 wrappers, handoff replay) *before*
 /// attachment markers are added, so markers are never stripped and never lead a title. Markers trail
@@ -755,7 +776,7 @@ fn ingest_codex_file(
 
             let mut thread_id: Option<String> = None;
             let ptype = p.get("type").and_then(Value::as_str).unwrap_or("");
-            let parsed: Option<(String, Option<String>, String, Option<String>)> = match ptype {
+            let parsed: Option<ExtractedEvent> = match ptype {
                 "message" => {
                     let role = p.get("role").and_then(Value::as_str).unwrap_or("");
                     if role == "user" || role == "assistant" {
@@ -864,19 +885,8 @@ fn ingest_codex_file(
                     }
                 }
             }
-            if let Some((ev_role, tool_name, text, files)) = parsed {
-                if store.insert_event(
-                    &sid,
-                    next_seq,
-                    ts,
-                    &ev_role,
-                    tool_name.as_deref(),
-                    &text,
-                    files.as_deref(),
-                )? {
-                    added_here += 1;
-                }
-                next_seq += 1;
+            if let Some(event) = parsed {
+                added_here += ingest_event(store, &sid, &mut next_seq, ts, event)?;
             }
         }
 
@@ -1850,14 +1860,19 @@ mod tests {
         ingest_claude_file(&mut store, &claude_log, &mut cursors, &mut stats_trunc).unwrap();
         assert_eq!((stats_trunc.files_ingested, stats_trunc.events_added), (0, 0));
 
-        // Cursor reset with identical prefix + 1 new line: counts only the 1 new insert.
+        // A legacy note in the provider session does not consume the next turn on replay.
+        store
+            .append_event("c-rep", 1002, "decision", None, "legacy decision", None)
+            .unwrap();
         let l3 = r#"{"type":"user","sessionId":"c-rep","sentAtMs":1002,"message":{"role":"user","content":"gamma"}}"#;
         fs::write(&claude_log, format!("{l1}\n{l2}\n{l3}\n")).unwrap();
         cursors.clear();
         let mut stats_reset = SyncStats::default();
         ingest_claude_file(&mut store, &claude_log, &mut cursors, &mut stats_reset).unwrap();
         assert_eq!((stats_reset.files_ingested, stats_reset.events_added), (1, 1));
-        assert_eq!(store.read_session("c-rep", 0, Some(10), 4096, &[]).unwrap().events.len(), 3);
+        let events = store.read_session("c-rep", 0, Some(10), 4096, &[]).unwrap().events;
+        let contents: Vec<_> = events.iter().map(|e| e.content.as_str()).collect();
+        assert_eq!(contents, ["alpha", "beta", "legacy decision", "gamma"]);
 
         // Codex: cursor reset replays without duplicates and reports 0 added.
         let proj_str = base.to_string_lossy().to_string();

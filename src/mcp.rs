@@ -1,4 +1,4 @@
-use crate::db::{now_ms, truncate_utf8, Store};
+use crate::db::{escape_manual_component, now_ms, truncate_utf8, unescape_manual_component, Store};
 use crate::project::ProjectContext;
 use crate::sync::sync_project_transcripts;
 use serde_json::{json, Value};
@@ -359,45 +359,6 @@ fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-}
-
-fn escape_manual_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '%' => out.push_str("%25"),
-            ':' => out.push_str("%3A"),
-            '~' => out.push_str("%7E"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn unescape_manual_component(s: &str) -> Option<String> {
-    let mut out = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b':' | b'~' => return None,
-            b'%' => {
-                match s.get(i + 1..i + 3)? {
-                    "25" => out.push('%'),
-                    "3A" => out.push(':'),
-                    "7E" => out.push('~'),
-                    _ => return None,
-                }
-                i += 3;
-            }
-            _ => {
-                let ch = s[i..].chars().next()?;
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    (!out.is_empty()).then_some(out)
 }
 
 enum CanonicalManualId {
@@ -1130,8 +1091,7 @@ mod tests {
         assert_eq!(t2_read["events"].as_array().unwrap().len(), 1);
         assert_eq!(t2_read["events"][0]["content"], "thread two decision");
 
-        // Two Codex callers on a shared server get separate manual sessions; codex-a inherits its thread,
-        // while unsynced codex-b starts unthreaded and fills thread_id on a later append after sync.
+        // Codex callers on a shared server get separate manual sessions. Only A has synced.
         let caller_a = CallerIdentity { session_id: Some("codex-a".into()), thread_id: None };
         let caller_b = CallerIdentity { session_id: Some("codex-b".into()), thread_id: None };
         let ra = call_with(
@@ -1172,13 +1132,16 @@ mod tests {
         .unwrap();
         assert_eq!(codex_a_thread["events"].as_array().unwrap().len(), 2);
 
-        // Once codex-b is synced with a thread_id, a subsequent append fills the NULL thread_id.
-        cache
-            .get_mut(&dir)
-            .unwrap()
-            .store
-            .upsert_session("codex-b", Some("t-codex-b"), "codex", Some("main"), None, 1002, None, false)
-            .unwrap();
+        // Resolve B's missing thread while preserving A's existing ownership.
+        let store = &cache[&dir].store;
+        for (sid, tid) in [("codex-a", "other"), ("codex-b", "t-codex-b")] {
+            store
+                .upsert_session(sid, Some(tid), "codex", Some("main"), None, 1002, None, false)
+                .unwrap();
+        }
+        store.fill_manual_threads().unwrap();
+        let early = store.read_thread("t-codex-b", 0, None, 0, &[]).unwrap();
+        assert_eq!(early.events[0].content, "early note from codex-b");
         let rb1 = call_with(
             &mut cache,
             "memory_append",

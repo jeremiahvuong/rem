@@ -11,7 +11,7 @@
 use crate::db::{is_manual_session_id, now_ms, open_foreign, Store};
 use crate::sync::{
     clean_user_prompt, extract_file_paths_from_json, file_mtime_and_len, first_line_title,
-    path_matches_project_cached, save_cursor, CursorMap, SyncStats,
+    ingest_event, path_matches_project_cached, save_cursor, CursorMap, ExtractedEvent, SyncStats,
 };
 use rusqlite::Connection;
 use serde_json::Value;
@@ -24,8 +24,6 @@ const STEP_MODEL: i64 = 15;
 const STEP_TOOL: i64 = 132;
 /// Steps below this status are still running; 3 is done and higher values are errors/cancels.
 const STATUS_DONE: i64 = 3;
-
-type Event = (String, Option<String>, String, Option<String>); // (role, tool_name, text, files)
 
 #[cfg(test)]
 pub fn sync_antigravity(
@@ -207,19 +205,8 @@ fn ingest_conversation(
                     session_dirty = true;
                 }
             }
-            for (role, tool_name, text, files) in events {
-                if store.insert_event(
-                    id,
-                    next_seq,
-                    ts,
-                    &role,
-                    tool_name.as_deref(),
-                    &text,
-                    files.as_deref(),
-                )? {
-                    added += 1;
-                }
-                next_seq += 1;
+            for event in events {
+                added += ingest_event(store, id, &mut next_seq, ts, event)?;
             }
         }
         if session_dirty {
@@ -265,14 +252,14 @@ fn ingest_conversation(
 }
 
 #[cfg(test)]
-fn step_events(step_type: i64, p: &[u8]) -> (Vec<Event>, Option<String>) {
+fn step_events(step_type: i64, p: &[u8]) -> (Vec<ExtractedEvent>, Option<String>) {
     let (ev, tid, _) = step_events_and_ts(step_type, p);
     (ev, tid)
 }
 
 /// Single-pass extraction of both timestamp (5.1.1) and step-type payload without intermediate Vecs.
-fn step_events_and_ts(step_type: i64, p: &[u8]) -> (Vec<Event>, Option<String>, Option<u64>) {
-    let mut out: Vec<Event> = Vec::new();
+fn step_events_and_ts(step_type: i64, p: &[u8]) -> (Vec<ExtractedEvent>, Option<String>, Option<u64>) {
+    let mut out: Vec<ExtractedEvent> = Vec::new();
     let mut thread_id: Option<String> = None;
     let mut created_secs: Option<u64> = None;
     let mut user_seen = false;
@@ -673,7 +660,10 @@ mod tests {
         sync_antigravity(&mut store, &roots, &home, &mut stats).unwrap();
         assert_eq!((stats.files_ingested, stats.events_added), (1, 1));
 
-        // Reset cursor and add step 1: step 0 is deduped, only step 1 counts as added.
+        // A legacy note at seq 1 must survive the replay without hiding step 1.
+        store
+            .append_event("conv-live", 1001, "note", None, "legacy note", None)
+            .unwrap();
         store.conn().execute("DELETE FROM ingest_cursors", []).unwrap();
         conv.execute(
             "INSERT INTO steps VALUES (1, ?1, 3, ?2)",
@@ -691,7 +681,8 @@ mod tests {
         assert_eq!((stats3.files_ingested, stats3.events_added), (0, 0));
 
         let evs = store.read_session("conv-live", 0, Some(10), 4096, &[]).unwrap().events;
-        assert_eq!(evs.len(), 2);
+        let contents: Vec<_> = evs.iter().map(|e| e.content.as_str()).collect();
+        assert_eq!(contents, ["turn zero", "legacy note", "turn one"]);
         let ag_sessions = store.list_sessions(None, Some("antigravity"), None, None, 10).unwrap();
         assert_eq!(ag_sessions.len(), 1);
         assert_eq!(ag_sessions[0].session_id, "conv-live");

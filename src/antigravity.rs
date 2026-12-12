@@ -10,8 +10,8 @@
 
 use crate::db::{now_ms, open_foreign, Store};
 use crate::sync::{
-    clean_user_prompt, extract_file_paths_from_json, file_mtime_and_len, first_line_title,
-    path_matches_project_cached, save_cursor, CursorMap, SyncStats,
+    clean_user_prompt, extract_file_paths_from_json, file_mtime_and_len, path_matches_project_cached,
+    save_cursor, user_title, CursorMap, ExtractedEvent, SyncStats,
 };
 use rusqlite::Connection;
 use serde_json::Value;
@@ -24,8 +24,6 @@ const STEP_MODEL: i64 = 15;
 const STEP_TOOL: i64 = 132;
 /// Steps below this status are still running; 3 is done and higher values are errors/cancels.
 const STATUS_DONE: i64 = 3;
-
-type Event = (String, Option<String>, String, Option<String>); // (role, tool_name, text, files)
 
 #[cfg(test)]
 pub fn sync_antigravity(
@@ -169,25 +167,18 @@ fn ingest_conversation(
                 continue;
             }
             let ts = created_secs.map_or(mtime, |s| s as i64 * 1000);
-            let auto_title = if title.is_none() && session_auto_title.is_none() {
-                events
-                    .iter()
-                    .find(|(r, _, _, _)| r == "user")
-                    .map(|(_, _, text, _)| first_line_title(text))
-                    .filter(|t| !t.is_empty())
-            } else {
-                None
-            };
+            if title.is_none() && session_auto_title.is_none() {
+                session_auto_title = user_title(&events);
+                session_dirty |= session_ensured && session_auto_title.is_some();
+            }
             if !session_ensured {
-                let (sess_title, overwrite) = match title {
-                    Some(t) => (Some(t), true),
-                    None => (auto_title.as_deref(), false),
-                };
-                store.upsert_session(id, thread_id.as_deref(), "antigravity", None, None, ts, sess_title, overwrite)?;
+                store.upsert_session(
+                    id, thread_id.as_deref(), "antigravity", None, None, ts,
+                    title.or(session_auto_title.as_deref()), title.is_some(),
+                )?;
                 session_ensured = true;
                 session_max_ts = ts;
                 session_thread_id = thread_id;
-                session_auto_title = auto_title;
             } else {
                 if ts > session_max_ts {
                     session_max_ts = ts;
@@ -198,10 +189,6 @@ fn ingest_conversation(
                         session_thread_id = Some(tid);
                         session_dirty = true;
                     }
-                }
-                if session_auto_title.is_none() && auto_title.is_some() {
-                    session_auto_title = auto_title;
-                    session_dirty = true;
                 }
             }
             for (role, tool_name, text, files) in events {
@@ -219,10 +206,6 @@ fn ingest_conversation(
             }
         }
         if session_dirty {
-            let (sess_title, overwrite) = match title {
-                Some(t) => (Some(t), true),
-                None => (session_auto_title.as_deref(), false),
-            };
             store.upsert_session(
                 id,
                 session_thread_id.as_deref(),
@@ -230,8 +213,8 @@ fn ingest_conversation(
                 None,
                 None,
                 session_max_ts,
-                sess_title,
-                overwrite,
+                title.or(session_auto_title.as_deref()),
+                title.is_some(),
             )?;
         }
         // When stopped on a running step, save mtime=0 so the next sync re-checks even within the same ms.
@@ -261,14 +244,14 @@ fn ingest_conversation(
 }
 
 #[cfg(test)]
-fn step_events(step_type: i64, p: &[u8]) -> (Vec<Event>, Option<String>) {
+fn step_events(step_type: i64, p: &[u8]) -> (Vec<ExtractedEvent>, Option<String>) {
     let (ev, tid, _) = step_events_and_ts(step_type, p);
     (ev, tid)
 }
 
 /// Single-pass extraction of both timestamp (5.1.1) and step-type payload without intermediate Vecs.
-fn step_events_and_ts(step_type: i64, p: &[u8]) -> (Vec<Event>, Option<String>, Option<u64>) {
-    let mut out: Vec<Event> = Vec::new();
+fn step_events_and_ts(step_type: i64, p: &[u8]) -> (Vec<ExtractedEvent>, Option<String>, Option<u64>) {
+    let mut out = Vec::new();
     let mut thread_id: Option<String> = None;
     let mut created_secs: Option<u64> = None;
     let mut user_seen = false;

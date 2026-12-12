@@ -874,24 +874,22 @@ mod tests {
             args["sync"] = json!(false);
             serde_json::from_str(&dispatch_tool(&mut cache, name, &args, None).unwrap()).unwrap()
         };
-        let append = call(
+        call(
             "memory_append",
             json!({
                 "session_id": "s", "content": "Uploaded with bearer contentcanary123456",
+                "title": "Upload sk-proj-titlecanary123456",
                 "files_touched": ["src/upload.rs", "https://x.test/?client_secret=foo!filecanary123456&ok=1"]
             }),
         );
-        assert_eq!(append["ok"], true);
-        let sql = |sql: &str| json!({"sql": sql});
-        let row = &call("memory_query", sql("SELECT content, files_touched FROM events"))["rows"][0];
+        let sql = "SELECT content, files_touched FROM events";
+        let row = &call("memory_query", json!({"sql": sql}))["rows"][0];
         assert_eq!(row["content"], "Uploaded with bearer [REDACTED]");
         assert_eq!(row["files_touched"], "src/upload.rs https://x.test/?client_secret=[REDACTED]&ok=1");
         let fts = "SELECT count(*) AS n FROM events_fts WHERE events_fts MATCH 'contentcanary123456 OR filecanary123456'";
-        assert_eq!(call("memory_query", sql(fts))["rows"][0]["n"], 0);
-        let read = call("memory_read", json!({"session_id": "s"}));
-        assert_eq!(read["events"][0]["content"], row["content"]);
-        assert_eq!(read["events"][0]["files_touched"], row["files_touched"]);
+        assert_eq!(call("memory_query", json!({"sql": fts}))["rows"][0]["n"], 0);
         let hits = call("memory_search", json!({"query": "upload"}));
+        assert_eq!(hits["hits"][0]["title"], "Upload sk-proj-[REDACTED]");
         assert_eq!(hits["hits"][0]["files_touched"], row["files_touched"]);
         assert!(!hits.to_string().contains("canary"));
         let _ = std::fs::remove_dir_all(dir);

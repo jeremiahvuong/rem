@@ -312,13 +312,6 @@ fn ingest_claude_file(
                 continue;
             }
 
-            // Only derive an automatic title from actual user text, never from tool_result blocks.
-            let auto_title = cleaned
-                .iter()
-                .find(|(r, _, _, _)| r == "user")
-                .map(|(_, _, text, _)| first_line_title(text))
-                .filter(|t| !t.is_empty());
-
             if let Some(ps) = sessions.get_mut(&sid) {
                 if ts > ps.max_ts {
                     ps.max_ts = ts;
@@ -336,11 +329,12 @@ fn ingest_claude_file(
                         ps.dirty = true;
                     }
                 }
-                if ps.title.is_none() && auto_title.is_some() {
-                    ps.title = auto_title;
-                    ps.dirty = true;
+                if ps.title.is_none() {
+                    ps.title = user_title(&cleaned);
+                    ps.dirty |= ps.title.is_some();
                 }
             } else {
+                let auto_title = user_title(&cleaned);
                 store.upsert_session(
                     &sid,
                     thread_id.as_deref(),
@@ -418,7 +412,7 @@ fn ingest_claude_file(
     }
 }
 
-type ExtractedEvent = (String, Option<String>, String, Option<String>);
+pub(crate) type ExtractedEvent = (String, Option<String>, String, Option<String>); // role, tool, text, files
 
 /// Splits a Claude message into events. User text is cleaned (T3 wrappers, handoff replay) *before*
 /// attachment markers are added, so markers are never stripped and never lead a title. Markers trail
@@ -748,7 +742,7 @@ fn ingest_codex_file(
 
             let mut thread_id: Option<String> = None;
             let ptype = p.get("type").and_then(Value::as_str).unwrap_or("");
-            let parsed: Option<(String, Option<String>, String, Option<String>)> = match ptype {
+            let parsed: Option<ExtractedEvent> = match ptype {
                 "message" => {
                     let role = p.get("role").and_then(Value::as_str).unwrap_or("");
                     if role == "user" || role == "assistant" {
@@ -820,11 +814,10 @@ fn ingest_codex_file(
 
             // A bare handoff carries session metadata even if the next turn arrives in a later sync.
             if parsed.is_some() || thread_id.is_some() {
-                let auto_title = parsed
-                    .as_ref()
-                    .filter(|(role, ..)| role == "user" && session_title.is_none())
-                    .map(|(_, _, text, _)| first_line_title(text))
-                    .filter(|t| !t.is_empty());
+                if session_title.is_none() {
+                    session_title = user_title(parsed.as_slice());
+                    session_dirty |= session_ensured && session_title.is_some();
+                }
                 if !session_ensured {
                     store.upsert_session(
                         &sid,
@@ -833,13 +826,12 @@ fn ingest_codex_file(
                         branch.as_deref(),
                         git_sha.as_deref(),
                         ts,
-                        auto_title.as_deref(),
+                        session_title.as_deref(),
                         false,
                     )?;
                     session_ensured = true;
                     session_max_ts = ts;
                     session_thread_id = thread_id;
-                    session_title = auto_title;
                 } else {
                     if ts > session_max_ts {
                         session_max_ts = ts;
@@ -850,10 +842,6 @@ fn ingest_codex_file(
                             session_thread_id = Some(tid);
                             session_dirty = true;
                         }
-                    }
-                    if session_title.is_none() && auto_title.is_some() {
-                        session_title = auto_title;
-                        session_dirty = true;
                     }
                 }
             }
@@ -1126,13 +1114,20 @@ pub(crate) fn clean_user_prompt(text: &str) -> (String, Option<String>) {
     (inner.to_string(), thread_id)
 }
 
-pub(crate) fn first_line_title(s: &str) -> String {
+// Only user text can supply an automatic title, never a tool result.
+pub(crate) fn user_title(events: &[ExtractedEvent]) -> Option<String> {
+    let (_, _, text, _) = events.iter().find(|(role, ..)| role == "user")?;
+    let title = first_line_title(text);
+    (!title.is_empty()).then_some(title)
+}
+
+fn first_line_title(s: &str) -> String {
     let line = s
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty() && !l.starts_with('<'))
         .unwrap_or("");
-    let redacted = crate::db::redact_secrets_cow(line);
+    let redacted = crate::db::redact_secrets(line);
     let mut chars = redacted.chars();
     let mut short: String = chars.by_ref().take(100).collect();
     if chars.next().is_some() {

@@ -878,7 +878,7 @@ fn secret_value_range(s: &[u8], start: usize, end: usize, min_len: usize) -> Opt
     while trimmed > start && matches!(s[trimmed - 1], b'.' | b',' | b';' | b')' | b'\'') {
         trimmed -= 1;
     }
-    if &s[start..trimmed] == b"[REDACTED]" {
+    if (trimmed == start && min_len == 1) || &s[start..trimmed] == b"[REDACTED]" {
         return None;
     }
     Some((start, if trimmed - start >= min_len { trimmed } else { end }))
@@ -929,6 +929,12 @@ fn token_range(s: &[u8]) -> Option<(usize, usize)> {
     })
 }
 
+fn closes_literal(s: &[u8], next: usize) -> bool {
+    let i = scan(s, next, |b| b.is_ascii_whitespace());
+    matches!(s.get(i), None | Some(b',' | b')' | b']' | b'}' | b';' | b':'))
+        || matches!(s.get(i..i + 2), Some(b"+'" | b"+\""))
+}
+
 fn query_range(s: &[u8], mut start: usize) -> Option<(usize, usize)> {
     if s.get(start..start + 4).is_some_and(|p| p.eq_ignore_ascii_case(b"amp;")) {
         start += 4;
@@ -959,31 +965,51 @@ fn query_range(s: &[u8], mut start: usize) -> Option<(usize, usize)> {
     if s[start..].starts_with(PEM_BEGIN) || s[start..].starts_with(PEM_MARKER.as_bytes()) {
         return None;
     }
-    let end = scan(s, start, |b| {
-        !b.is_ascii_whitespace() && !matches!(b, b'&' | b'#' | b'"' | b'\\' | b'<' | b'>' | b'`')
-    });
+    let mut end = start;
+    while let Some((b, next)) = next_unescaped_byte(s, end) {
+        if b.is_ascii_whitespace() || matches!(b, b'&' | b'#' | b'"' | b'\\' | b'<' | b'>' | b'`')
+            || b == b'\'' && closes_literal(s, next)
+        {
+            break;
+        }
+        end = next;
+    }
     secret_value_range(s, start, end, min_len)
 }
 
-fn pem_line_start(s: &[u8], i: usize) -> usize {
-    let whitespace = |b: u8| b.is_ascii_whitespace();
-    let mut pos = scan(s, i, whitespace);
-    if let Some((quote @ (b'"' | b'\''), next)) = next_unescaped_byte(s, pos) {
-        let j = scan(s, next, |b| whitespace(b) || b == b'+');
-        if let Some((_, next)) = next_unescaped_byte(s, j).filter(|&(q, _)| q == quote) {
-            pos = scan(s, next, whitespace);
+fn skip_line_numbers(s: &[u8], mut i: usize) -> usize {
+    loop {
+        let pos = scan(s, i, |b| b.is_ascii_whitespace());
+        let digits = scan(s, pos, |b| b.is_ascii_digit());
+        if !(1..=9).contains(&(digits - pos)) {
+            return pos;
+        }
+        let sep = scan(s, digits, horizontal);
+        let marker = ["→", r"\u2192", "|", ":"].into_iter().find(|m| s[sep..].starts_with(m.as_bytes()));
+        i = sep + marker.map_or(0, str::len);
+        if i == digits {
+            return pos;
         }
     }
-    let digits = scan(s, pos, |b| b.is_ascii_digit());
-    if (1..=9).contains(&(digits - pos)) {
-        for arrow in ["→", r"\u2192"] {
-            if s[digits..].starts_with(arrow.as_bytes()) {
-                return scan(s, digits + arrow.len(), horizontal);
+}
+
+fn pem_line_start(s: &[u8], i: usize) -> usize {
+    let mut pos = skip_line_numbers(s, i);
+    while let Some((quote @ (b'"' | b'\''), next)) = next_unescaped_byte(s, pos) {
+        let join = scan(s, next, |b| b.is_ascii_whitespace() || matches!(b, b'+' | b','));
+        let open = skip_line_numbers(s, join);
+        let Some((_, start)) = next_unescaped_byte(s, open).filter(|&(q, _)| q == quote) else {
+            break;
+        };
+        if s[next..join].contains(&b',') {
+            let close = scan(s, start, |b| b != quote);
+            if let Some((_, end)) = next_unescaped_byte(s, close) {
+                if s.get(scan(s, end, |b| b.is_ascii_whitespace())) == Some(&b':') {
+                    break;
+                }
             }
         }
-        if let Some((b'\t' | b' ' | b'|', next)) = next_unescaped_byte(s, digits) {
-            return scan(s, next, horizontal);
-        }
+        pos = skip_line_numbers(s, start);
     }
     pos
 }
@@ -1012,9 +1038,19 @@ fn pem_end(s: &[u8]) -> Option<usize> {
     let mut end = header;
     let mut pos = pem_line_start(s, start);
     while HEADERS.iter().any(|h| s[pos..].get(..h.len()).is_some_and(|v| v.eq_ignore_ascii_case(h))) {
+        let mut quote = None;
         while let Some((b, next)) = next_unescaped_byte(s, pos) {
-            if matches!(b, b'\n' | b'\r') || (s[pos] == b'"' && (inline || s[start] == b'\\')) {
+            if matches!(b, b'\n' | b'\r') {
                 break;
+            }
+            if matches!(b, b'"' | b'\'') {
+                if quote == Some(b) {
+                    quote = None;
+                } else if closes_literal(s, next) {
+                    break;
+                } else if !is_word_byte(s[pos - 1]) {
+                    quote = Some(b);
+                }
             }
             pos = next;
         }
@@ -1024,7 +1060,7 @@ fn pem_end(s: &[u8]) -> Option<usize> {
 
     for i in pos..s.len() {
         match s[i] {
-            b'"' => break,
+            b'"' | b'\'' => break,
             b'\r' | b'\n' if inline => break,
             b'-' if s[i..].starts_with(PEM_END) => {
                 if s[i + PEM_END.len()..].starts_with(marker) {
@@ -1055,10 +1091,11 @@ fn partial_pem_end(s: &[u8], mut end: usize, mut pos: usize, marker: &[u8]) -> u
         let after = next_unescaped_byte(s, tail).map(|(b, _)| b);
         let quoted = matches!(after, Some(b'"' | b'\''));
         let complete = quoted || matches!(after, None | Some(b'\n' | b'\r'));
-        let key_prefix = s[pos..].starts_with(b"MII") || matches!(s[pos - 1], b'"' | b'\'');
-        let fragment = len >= 4 && (padded > data || key_prefix) || pos != body_start && complete;
+        let key_prefix = s[pos..].starts_with(b"MII");
+        let fragment = len >= 4 && (padded > data || key_prefix);
+        let short_tail = pos != body_start && complete && !matches!(s[pos - 1], b'"' | b'\'');
         let prose = tail > padded && after.is_some_and(|b| b.is_ascii_alphabetic());
-        if !fragment && (len < 16 || prose) {
+        if !fragment && !short_tail && (len < 16 || prose) {
             break;
         }
         end = padded;
@@ -1643,6 +1680,8 @@ mod tests {
             (r"Bearer\u0020abc\u002bdefghijklmnop\u003d", r"Bearer\u0020[REDACTED]"),
             (r"Authorization:\u0020B\u0065arer abcdefghijklmnop", r"Authorization:\u0020B\u0065arer [REDACTED]"),
             ("[link](?client_secret=ab'cd), next", "[link](?client_secret=[REDACTED]), next"),
+            ("fetch('?client_secret=ab'cd').then(ok)", "fetch('?client_secret=[REDACTED]').then(ok)"),
+            ("['?client_secret=abc','keep']", "['?client_secret=[REDACTED]','keep']"),
             (r"bearer\tabc\/defghijklmnop==", r"bearer\t[REDACTED]"),
             (r"ok\nglpat-1234567890abcdef", r"ok\nglpat-[REDACTED]"),
             (r"?sig=abcd%2Bef==\u0026X-Amz-Signature=abc#ok", r"?sig=[REDACTED]\u0026X-Amz-Signature=[REDACTED]#ok"),
@@ -1657,6 +1696,7 @@ mod tests {
             "forbearer abcdef1234567890 bearer short123",
             "ASIA1234567890ABCDEFG myASIA1234567890ABCDEF ASIA1234567890abcdef",
             "src/auth/token_manager.rs?key=ordinary_cache_key&sig=sha256&token=short12345",
+            "Check (?client_secret=), next",
         ] {
             assert!(matches!(redact_secrets(clean), Cow::Borrowed(_)), "{clean}");
         }
@@ -1669,6 +1709,7 @@ mod tests {
             "\r\n  MIIEpAIBAAKCAQEA1234567890\r\n  QkJC==",
             "\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123\n\nMIIEpAIBAAKCAQEA1234",
             "\n 2→MIIEpAIBAAKCAQEA1234\n 3→QkJC==",
+            "\n 2 | MIIEpAIBAAKCAQEA1234\n 3 | QkJC==",
             "\nMIIE1234567890",
             "",
         ] {
@@ -1678,6 +1719,7 @@ mod tests {
         for body in [
             r"\nAAAA\n-----END PRIVATE KEY-----",
             r"\nMIIEpAIBAAKCAQEA\/1234567890\nQkJC==",
+            r"\nMIIEpAIBAAKCAQEA1234\nQkJDRkVFRHhJ",
             " Comment: test",
         ] {
             let text = format!(
@@ -1703,5 +1745,24 @@ mod tests {
         assert_eq!(redact_secrets(&text), "[PRIVATE KEY REDACTED]\n-----END CERTIFICATE-----");
         let text = format!("{begin}\nkeep this\n{begin}\nAAAA\n-----END RSA PRIVATE KEY-----");
         assert_eq!(redact_secrets(&text), "[PRIVATE KEY REDACTED]\nkeep this\n[PRIVATE KEY REDACTED]");
+    }
+
+    #[test]
+    fn redacts_split_keys_without_consuming_neighboring_literals() {
+        for join in [",\n ", "\n11\t ", ",\n11→ ", ", "] {
+            let text = format!(r#"["-----BEGIN PRIVATE KEY-----\n"{join}"MIIEkeyfixture123456\n", "keep"]"#);
+            assert_eq!(redact_secrets(&text), r#"["[PRIVATE KEY REDACTED]\n", "keep"]"#);
+        }
+        let pgp = "-----BEGIN PGP PRIVATE KEY BLOCK-----";
+        let split = format!(r#""{pgp}\n" "Comment: x\n" "\n" "lQOYBFkeyfixture1234\n" "keep""#);
+        assert_eq!(redact_secrets(&split), r#""[PRIVATE KEY REDACTED]\n" "keep""#);
+        let numbered = format!("1→{pgp}\n2→Version: test\n3→\n4→lQOYBFkeyfixture1234\n5→Next step");
+        assert_eq!(redact_secrets(&numbered), "1→[PRIVATE KEY REDACTED]\n5→Next step");
+        let quoted = format!(r#"'{pgp}\nComment: "test", 2025\n\npgpdummykeyfixture\n-----END PGP PRIVATE KEY BLOCK-----';"#);
+        assert_eq!(redact_secrets(&quoted), "'[PRIVATE KEY REDACTED]';");
+        for suffix in [" + \"hello world\"", ",\n\"anotherSecretLookingFieldName\" : 1}", " \"keep\""] {
+            let text = format!("\"{pgp}\\n\"{suffix}");
+            assert_eq!(redact_secrets(&text), format!("\"[PRIVATE KEY REDACTED]\\n\"{suffix}"));
+        }
     }
 }

@@ -1221,7 +1221,11 @@ mod tests {
         let log_path = base.join("rollout.jsonl");
 
         let proj_str = base.to_string_lossy().to_string();
-        let args = r#"{"path":"https://x.test/\u003fcl\u0069ent_secret\u003dab'quotedcanary\u003durlcanary\u0026ok=1","auth":"bearer\u0020abc\u002bbearercanary123456","keep":1}"#;
+        let args = concat!(
+            r#"{"path":"https://x.test/\u003fcl\u0069ent_secret\u003dab'quotedcanary\u003durlcanary\u0026ok=1","#,
+            r#""filename":"\"-----BEGIN PRIVATE KEY-----\\n\",\n11\t\"MIIEcodexfixture1234567\\n\", \"keep\"","#,
+            r#""auth":"bearer\u0020abc\u002bbearercanary123456","keep":1}"#
+        );
         let lines = [
             format!(r#"{{"type":"session_meta","payload":{{"id":"codex-1","cwd":"{proj_str}","git":{{"branch":"feat/parser","commit_hash":"deadbeef1234"}}}}}}"#),
             r##"{"type":"response_item","timestamp":"2026-12-05T10:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /repo"}]}}"##.to_string(),
@@ -1271,11 +1275,12 @@ mod tests {
 
         let row = &store.read_session("codex-1", 0, None, 4096, &[]).unwrap().events[3];
         let url = "https://x.test/?client_secret=[REDACTED]&ok=1";
-        assert_eq!(row.files_touched.as_deref(), Some(url));
+        let filename = r#""[PRIVATE KEY REDACTED]\n", "keep""#;
+        assert_eq!(row.files_touched.as_ref().unwrap(), &format!("{url} {filename}"));
         let args: Value = serde_json::from_str(row.content.strip_prefix("fetch: ").unwrap()).unwrap();
-        assert_eq!(args, serde_json::json!({"path":url, "auth":"bearer [REDACTED]", "keep":1}));
+        assert_eq!(args, serde_json::json!({"path":url, "filename":filename, "auth":"bearer [REDACTED]", "keep":1}));
         let sql = "SELECT count(*) FROM events_fts WHERE events_fts MATCH
-                   'quotedcanary OR u003durlcanary OR urlcanary OR u002bbearercanary123456'";
+                   'quotedcanary OR u003durlcanary OR urlcanary OR u002bbearercanary123456 OR MIIEcodexfixture1234567'";
         assert_eq!(store.conn().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap(), 0);
 
         let _ = fs::remove_dir_all(&base);

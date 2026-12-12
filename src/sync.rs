@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -35,7 +35,11 @@ pub fn sync_project_transcripts(
     let mut stats = SyncStats::default();
 
     for _ in 0..4 {
-        let adopted = crate::t3::adopted_sessions(store, &state_db);
+        let (adopted, mut owners, newly_visible_adopted) =
+            crate::t3::adopted_sessions_for_sync(store, &state_db, &known_roots);
+        if newly_visible_adopted {
+            invalidate_skipped_in_memory(&mut cursors);
+        }
         sync_claude_code(store, &known_roots, &adopted, &home, &mut cursors, &mut stats)?;
         sync_codex(
             store,
@@ -57,12 +61,21 @@ pub fn sync_project_transcripts(
         )?;
 
         // A side chat in another project can start without appending to the parent transcript.
-        if !crate::t3::fill_and_adopt(store, &state_db, &known_roots) {
+        if !crate::t3::fill_and_adopt_with_owners(store, &state_db, &known_roots, owners.take()) {
             break;
         }
+        invalidate_skipped_in_memory(&mut cursors);
     }
 
     Ok(stats)
+}
+
+fn invalidate_skipped_in_memory(cursors: &mut CursorMap) {
+    for (_, mtime, seq) in cursors.values_mut() {
+        if *seq == 0 {
+            *mtime = 0;
+        }
+    }
 }
 
 pub(crate) fn file_mtime_and_len(path: &Path) -> Option<(i64, u64)> {
@@ -97,6 +110,77 @@ pub(crate) fn save_cursor(
     stmt.execute(params![file_path, byte_offset as i64, mtime_ms, next_seq])
         .map_err(|e| format!("save_cursor failed: {e}"))?;
     Ok(())
+}
+
+/// Persist a skipped-foreign cursor (`next_seq = 0`) without clobbering a concurrent ingestion
+/// (`next_seq != 0`). Returns whether the row was inserted or updated.
+fn save_skipped_cursor(
+    store: &Store,
+    file_path: &str,
+    byte_offset: u64,
+    mtime_ms: i64,
+) -> Result<bool, String> {
+    let mut stmt = store
+        .conn()
+        .prepare_cached(
+            "INSERT INTO ingest_cursors (file_path, byte_offset, mtime_ms, next_seq)
+             VALUES (?1, ?2, ?3, 0)
+             ON CONFLICT(file_path) DO UPDATE SET
+               byte_offset = excluded.byte_offset,
+               mtime_ms = excluded.mtime_ms,
+               next_seq = 0
+             WHERE ingest_cursors.next_seq = 0",
+        )
+        .map_err(|e| format!("save_skipped_cursor prepare failed: {e}"))?;
+    let changed = stmt
+        .execute(params![file_path, byte_offset as i64, mtime_ms])
+        .map_err(|e| format!("save_skipped_cursor failed: {e}"))?;
+    Ok(changed > 0)
+}
+
+enum Resume {
+    At(u64, i64),
+    ProbeError,
+}
+
+/// Verify JSONL line-boundary continuity before resuming a saved cursor.
+/// Leaves `reader` positioned at the returned offset (filling the 64 KB buffer on probe).
+fn prepare_resume<R: Read + Seek>(
+    reader: &mut BufReader<R>,
+    min_offset: u64,
+    len: u64,
+    mtime_ms: i64,
+    start_offset: u64,
+    prev_mtime: i64,
+    prev_seq: i64,
+) -> Resume {
+    if start_offset == 0
+        || len < start_offset
+        || start_offset < min_offset
+        || (len == start_offset && prev_mtime != mtime_ms)
+    {
+        return Resume::At(min_offset, 0);
+    }
+    if reader.seek(SeekFrom::Start(start_offset - 1)).is_err() {
+        return Resume::ProbeError;
+    }
+    let mut prev_byte = [0u8; 1];
+    match reader.read_exact(&mut prev_byte) {
+        Ok(()) if prev_byte[0] == b'\n' => Resume::At(start_offset, prev_seq),
+        Ok(()) => {
+            if reader.seek(SeekFrom::Start(min_offset)).is_err() {
+                return Resume::ProbeError;
+            }
+            Resume::At(min_offset, 0)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            if reader.seek(SeekFrom::Start(min_offset)).is_err() {
+                return Resume::ProbeError;
+            }
+            Resume::At(min_offset, 0)
+        }
+        Err(_) => Resume::ProbeError,
+    }
 }
 
 /// Claude Code encodes project paths by replacing any non-alphanumeric char (other than `-`) with `-`.
@@ -180,53 +264,84 @@ fn ingest_claude_file(
     };
     let key = path.to_string_lossy().to_string();
     let (start_offset, prev_mtime, prev_seq) = cursors.get(&key).copied().unwrap_or((0, 0, 0));
-    if start_offset == len && prev_mtime == mtime_ms {
+    if start_offset == len && prev_mtime == mtime_ms && prev_mtime != 0 {
         return Ok(());
     }
-    let (seek_to, mut next_seq) = if len < start_offset {
-        (0, 0)
-    } else {
-        (start_offset, prev_seq)
-    };
-
-    let Ok(mut file) = File::open(path) else {
+    let Ok(file) = File::open(path) else {
         return Ok(());
     };
-    if file.seek(SeekFrom::Start(seek_to)).is_err() {
-        return Ok(());
-    }
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-
     let fallback_sid = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("claude-session")
         .to_string();
+    ingest_claude_reader(
+        store,
+        &key,
+        &fallback_sid,
+        BufReader::with_capacity(64 * 1024, file),
+        len,
+        mtime_ms,
+        start_offset,
+        prev_mtime,
+        prev_seq,
+        cursors,
+        stats,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_claude_reader<R: Read + Seek>(
+    store: &mut Store,
+    key: &str,
+    fallback_sid: &str,
+    mut reader: BufReader<R>,
+    len: u64,
+    mtime_ms: i64,
+    start_offset: u64,
+    prev_mtime: i64,
+    prev_seq: i64,
+    cursors: &mut CursorMap,
+    stats: &mut SyncStats,
+) -> Result<(), String> {
+    let Resume::At(seek_to, mut next_seq) =
+        prepare_resume(&mut reader, 0, len, mtime_ms, start_offset, prev_mtime, prev_seq)
+    else {
+        return Ok(());
+    };
 
     store
         .conn()
         .execute_batch("BEGIN")
         .map_err(|e| format!("begin tx failed: {e}"))?;
 
-    let result: Result<(u64, usize), String> = (|| {
-        let mut line = String::new();
+    let result: Result<(u64, i64, i64, usize), String> = (|| {
+        let mut buf = Vec::new();
         let mut offset = seek_to;
         let mut added_here = 0usize;
+        let mut read_error = false;
         let mut sessions: HashMap<String, PendingSession> = HashMap::new();
 
         loop {
-            line.clear();
-            let Ok(n) = reader.read_line(&mut line) else {
-                break;
+            buf.clear();
+            let n = match reader.read_until(b'\n', &mut buf) {
+                Ok(n) => n,
+                Err(_) => {
+                    read_error = true;
+                    break;
+                }
             };
             if n == 0 {
                 break;
             }
             // Don't consume a half-written trailing line; wait until the writer flushes '\n'.
-            if !line.ends_with('\n') {
+            if buf.last() != Some(&b'\n') {
                 break;
             }
             offset += n as u64;
+            let Ok(line) = std::str::from_utf8(&buf) else {
+                continue;
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -250,7 +365,7 @@ fn ingest_claude_file(
             let base_sid = val
                 .get("sessionId")
                 .and_then(Value::as_str)
-                .unwrap_or(&fallback_sid);
+                .unwrap_or(fallback_sid);
             // Subagent files share their parent's sessionId; namespace with agentId to avoid seq collisions.
             let sid = match val.get("agentId").and_then(Value::as_str) {
                 Some(aid) if !aid.is_empty() => format!("{base_sid}:subagent:{aid}"),
@@ -394,17 +509,18 @@ fn ingest_claude_file(
             }
         }
 
-        save_cursor(store, &key, offset, mtime_ms, next_seq)?;
-        cursors.insert(key, (offset, mtime_ms, next_seq));
-        Ok((offset, added_here))
+        let cursor_mtime = if read_error { 0 } else { mtime_ms };
+        save_cursor(store, key, offset, cursor_mtime, next_seq)?;
+        Ok((offset, cursor_mtime, next_seq, added_here))
     })();
 
     match result {
-        Ok((_, added_here)) => {
+        Ok((offset, cursor_mtime, next_seq, added_here)) => {
             if let Err(e) = store.conn().execute_batch("COMMIT") {
                 let _ = store.conn().execute_batch("ROLLBACK");
                 return Err(format!("commit tx failed: {e}"));
             }
+            cursors.insert(key.to_string(), (offset, cursor_mtime, next_seq));
             if added_here > 0 {
                 stats.files_ingested += 1;
                 stats.events_added += added_here;
@@ -522,7 +638,7 @@ fn sync_codex(
     collect_jsonl_recursive(&sessions_root, &mut files);
 
     // Batch non-matching cursor updates into a single transaction (flushing even if a later file fails).
-    let mut skipped_cursors: Vec<(String, u64, i64, i64)> = Vec::new();
+    let mut skipped_cursors: Vec<(String, u64, i64)> = Vec::new();
     let mut first_err: Option<String> = None;
 
     for path in files {
@@ -547,18 +663,23 @@ fn sync_codex(
             .conn()
             .execute_batch("BEGIN")
             .map_err(|e| format!("begin tx failed: {e}"))?;
-        let res = (|| -> Result<(), String> {
-            for (key, offset, mtime_ms, seq) in skipped_cursors {
-                save_cursor(store, &key, offset, mtime_ms, seq)?;
-                cursors.insert(key, (offset, mtime_ms, seq));
+        let res = (|| -> Result<Vec<(String, u64, i64)>, String> {
+            let mut written = Vec::with_capacity(skipped_cursors.len());
+            for (key, offset, mtime_ms) in skipped_cursors {
+                if save_skipped_cursor(store, &key, offset, mtime_ms)? {
+                    written.push((key, offset, mtime_ms));
+                }
             }
-            Ok(())
+            Ok(written)
         })();
         match res {
-            Ok(()) => {
+            Ok(written) => {
                 if let Err(e) = store.conn().execute_batch("COMMIT") {
                     let _ = store.conn().execute_batch("ROLLBACK");
                     return Err(format!("commit tx failed: {e}"));
+                }
+                for (key, offset, mtime_ms) in written {
+                    cursors.insert(key, (offset, mtime_ms, 0));
                 }
             }
             Err(e) => {
@@ -606,6 +727,8 @@ pub(crate) fn path_matches_project_cached(
     matched
 }
 
+const EMPTY_INGESTED: i64 = -1;
+
 #[allow(clippy::too_many_arguments)]
 fn ingest_codex_file(
     store: &mut Store,
@@ -614,58 +737,118 @@ fn ingest_codex_file(
     path: &Path,
     cursors: &mut CursorMap,
     path_match_cache: &mut HashMap<String, bool>,
-    skipped_cursors: &mut Vec<(String, u64, i64, i64)>,
+    skipped_cursors: &mut Vec<(String, u64, i64)>,
     stats: &mut SyncStats,
 ) -> Result<(), String> {
     let Some((mtime_ms, len)) = file_mtime_and_len(path) else {
         return Ok(());
     };
     let key = path.to_string_lossy().to_string();
-    // `rollout-<timestamp>-<session id>.jsonl`; the id is what T3 records for adopted threads.
-    let adopted_id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .and_then(|s| s.get(s.len().saturating_sub(36)..))
-        .filter(|id| adopted.contains(*id));
-    // Older skipped rollouts have seq 0 at EOF. Mark an adopted, parsed but empty rollout
-    // separately so we don't replay its handoff on every sync. Its first event is still seq 0.
-    const EMPTY_ADOPTED: i64 = -1;
-    let (start_offset, prev_mtime, prev_seq) = match cursors.get(&key) {
-        Some(&(off, mtime, EMPTY_ADOPTED)) => (off, mtime, 0),
-        Some(&c) if adopted_id.is_none() || c.2 > 0 => c,
-        _ => (0, 0, 0),
-    };
-    if start_offset == len && prev_mtime == mtime_ms {
-        return Ok(());
+    let stem = path.file_stem().and_then(|s| s.to_str());
+    // Filename suffix is a discovery optimization; `session_meta` ID determines eligibility when present.
+    let filename_adopted = stem.is_some_and(|s| {
+        adopted.contains(s)
+            || s.strip_prefix("rollout-").is_some_and(|id| adopted.contains(id))
+            || s.get(s.len().saturating_sub(36)..).is_some_and(|id| adopted.contains(id))
+    });
+    let orig_cursor = cursors.get(&key).copied();
+    if let Some((off, prev_mtime, orig_seq)) = orig_cursor {
+        if off == len
+            && prev_mtime == mtime_ms
+            && prev_mtime != 0
+            && !(orig_seq == 0 && filename_adopted)
+        {
+            return Ok(());
+        }
     }
 
     let Ok(file) = File::open(path) else {
         return Ok(());
     };
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let fallback_sid = stem.unwrap_or("codex-session").to_string();
+    ingest_codex_reader(
+        store,
+        known_roots,
+        adopted,
+        &key,
+        &fallback_sid,
+        filename_adopted,
+        BufReader::with_capacity(64 * 1024, file),
+        len,
+        mtime_ms,
+        orig_cursor,
+        cursors,
+        path_match_cache,
+        skipped_cursors,
+        stats,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ingest_codex_reader<R: Read + Seek>(
+    store: &mut Store,
+    known_roots: &[PathBuf],
+    adopted: &HashSet<String>,
+    key: &str,
+    fallback_sid: &str,
+    filename_adopted: bool,
+    mut reader: BufReader<R>,
+    len: u64,
+    mtime_ms: i64,
+    orig_cursor: Option<(u64, i64, i64)>,
+    cursors: &mut CursorMap,
+    path_match_cache: &mut HashMap<String, bool>,
+    skipped_cursors: &mut Vec<(String, u64, i64)>,
+    stats: &mut SyncStats,
+) -> Result<(), String> {
+    let was_ingested = orig_cursor.is_some_and(|c| c.2 != 0);
 
     // Always peek line 0 for session_meta to verify this file belongs to our project.
-    let mut first_line = String::new();
-    let Ok(first_n) = reader.read_line(&mut first_line) else {
+    let mut first_buf = Vec::new();
+    let Ok(first_n) = reader.read_until(b'\n', &mut first_buf) else {
         return Ok(());
     };
-    if first_n == 0 || !first_line.ends_with('\n') {
+    if first_n == 0 || first_buf.last() != Some(&b'\n') {
         return Ok(());
     }
-    let Ok(meta) = serde_json::from_str::<Value>(first_line.trim()) else {
-        skipped_cursors.push((key, len, mtime_ms, prev_seq));
+    let meta = std::str::from_utf8(&first_buf)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok());
+    let payload = meta.as_ref().and_then(|m| {
+        (m.get("type").and_then(Value::as_str) == Some("session_meta"))
+            .then(|| m.get("payload").filter(|p| p.is_object()))
+            .flatten()
+    });
+    let Some(payload) = payload else {
+        if !was_ingested && orig_cursor != Some((len, mtime_ms, 0)) {
+            skipped_cursors.push((key.to_string(), len, mtime_ms));
+        }
         return Ok(());
     };
-    let payload = meta.get("payload");
-    let cwd = payload.and_then(|p| p.get("cwd")).and_then(Value::as_str);
-    let matches = adopted_id.is_some()
+
+    let meta_id = payload
+        .get("id")
+        .or_else(|| payload.get("session_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sid = meta_id.unwrap_or(fallback_sid).to_string();
+    let is_adopted = match meta_id {
+        Some(id) => adopted.contains(id),
+        None => filename_adopted,
+    };
+    let cwd = payload.get("cwd").and_then(Value::as_str);
+    let matches = is_adopted
         || cwd.is_some_and(|c| path_matches_project_cached(c, known_roots, path_match_cache));
     if !matches {
-        skipped_cursors.push((key, len, mtime_ms, prev_seq));
+        // Never advance or overwrite a previously ingested cursor when ownership cannot be established.
+        if !was_ingested && orig_cursor != Some((len, mtime_ms, 0)) {
+            skipped_cursors.push((key.to_string(), len, mtime_ms));
+        }
         return Ok(());
     }
 
-    let git_meta = payload.and_then(|p| p.get("git"));
+    let git_meta = payload.get("git");
     let branch = git_meta
         .and_then(|g| g.get("branch"))
         .and_then(Value::as_str)
@@ -675,37 +858,33 @@ fn ingest_codex_file(
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    let sid = payload
-        .and_then(|p| p.get("id").or_else(|| p.get("session_id")))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("codex-session")
-                .to_string()
-        });
-
-    let (seek_to, mut next_seq) = if len < start_offset {
-        (first_n as u64, 0)
-    } else if start_offset < first_n as u64 {
-        (first_n as u64, prev_seq)
-    } else {
-        (start_offset, prev_seq)
+    let (start_offset, prev_mtime, prev_seq) = match orig_cursor {
+        Some((off, mtime, EMPTY_INGESTED)) => (off, mtime, 0),
+        Some((off, mtime, seq)) if seq > 0 => (off, mtime, seq),
+        _ => (0, 0, 0),
     };
-    if seek_to > first_n as u64 && reader.seek(SeekFrom::Start(seek_to)).is_err() {
+    let Resume::At(seek_to, mut next_seq) = prepare_resume(
+        &mut reader,
+        first_n as u64,
+        len,
+        mtime_ms,
+        start_offset,
+        prev_mtime,
+        prev_seq,
+    ) else {
         return Ok(());
-    }
+    };
 
     store
         .conn()
         .execute_batch("BEGIN")
         .map_err(|e| format!("begin tx failed: {e}"))?;
 
-    let result: Result<usize, String> = (|| {
+    let result: Result<(u64, i64, i64, usize), String> = (|| {
         let mut offset = seek_to;
-        let mut line = String::new();
+        let mut buf = Vec::new();
         let mut added_here = 0usize;
+        let mut read_error = false;
         let mut session_ensured = false;
         let mut session_max_ts = 0i64;
         let mut session_thread_id: Option<String> = None;
@@ -713,18 +892,25 @@ fn ingest_codex_file(
         let mut session_dirty = false;
 
         loop {
-            line.clear();
-            let Ok(n) = reader.read_line(&mut line) else {
-                break;
+            buf.clear();
+            let n = match reader.read_until(b'\n', &mut buf) {
+                Ok(n) => n,
+                Err(_) => {
+                    read_error = true;
+                    break;
+                }
             };
             if n == 0 {
                 break;
             }
             // Don't consume a half-written trailing line; wait until '\n' arrives.
-            if !line.ends_with('\n') {
+            if buf.last() != Some(&b'\n') {
                 break;
             }
             offset += n as u64;
+            let Ok(line) = std::str::from_utf8(&buf) else {
+                continue;
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -885,18 +1071,19 @@ fn ingest_codex_file(
             )?;
         }
 
-        let seq = if adopted_id.is_some() && next_seq == 0 { EMPTY_ADOPTED } else { next_seq };
-        save_cursor(store, &key, offset, mtime_ms, seq)?;
-        cursors.insert(key, (offset, mtime_ms, seq));
-        Ok(added_here)
+        let seq = if next_seq == 0 { EMPTY_INGESTED } else { next_seq };
+        let cursor_mtime = if read_error { 0 } else { mtime_ms };
+        save_cursor(store, key, offset, cursor_mtime, seq)?;
+        Ok((offset, cursor_mtime, seq, added_here))
     })();
 
     match result {
-        Ok(added_here) => {
+        Ok((offset, cursor_mtime, seq, added_here)) => {
             if let Err(e) = store.conn().execute_batch("COMMIT") {
                 let _ = store.conn().execute_batch("ROLLBACK");
                 return Err(format!("commit tx failed: {e}"));
             }
+            cursors.insert(key.to_string(), (offset, cursor_mtime, seq));
             if added_here > 0 {
                 stats.files_ingested += 1;
                 stats.events_added += added_here;
@@ -1299,8 +1486,8 @@ mod tests {
         let mut ingest = |store: &mut Store, adopted: &HashSet<String>, cursors: &mut CursorMap| {
             let mut skipped = Vec::new();
             ingest_codex_file(store, &roots, adopted, &log, cursors, &mut cache, &mut skipped, &mut stats).unwrap();
-            for (k, off, mtime, seq) in skipped {
-                cursors.insert(k, (off, mtime, seq));
+            for (k, off, mtime) in skipped {
+                cursors.insert(k, (off, mtime, 0));
             }
         };
 
@@ -1331,7 +1518,10 @@ mod tests {
                 &mut cursors, &mut HashMap::new(), &mut Vec::new(), &mut SyncStats::default()).unwrap();
         };
         ingest(&mut store);
-        store.upsert_session(id, Some("side"), "codex", None, None, 1, None, false).unwrap();
+        store
+            .conn()
+            .execute("UPDATE sessions SET thread_id = 'side' WHERE session_id = ?1", [id])
+            .unwrap();
         let writes = store.conn().total_changes();
         ingest(&mut store);
         assert_eq!(store.conn().total_changes(), writes);
@@ -1678,5 +1868,534 @@ mod tests {
         let joined = append_markers(cleaned, markers);
         assert_eq!(joined, format!("ship it\n{m}"));
         assert_eq!(first_line_title(&joined), "ship it");
+    }
+
+    fn bump_mtime(path: &Path, delta_secs: u64) {
+        let cur = fs::metadata(path).unwrap().modified().unwrap();
+        fs::File::open(path)
+            .unwrap()
+            .set_modified(cur + std::time::Duration::from_secs(delta_secs))
+            .unwrap();
+    }
+
+    fn codex_meta(id: &str, cwd: &Path) -> String {
+        serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":cwd}}).to_string()
+    }
+
+    fn codex_msg(role: &str, text: &str) -> String {
+        let kind = if role == "user" { "input_text" } else { "output_text" };
+        serde_json::json!({
+            "type": "response_item",
+            "payload": {"type": "message", "role": role, "content": [{"type": kind, "text": text}]}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn empty_adopted_cursor_survives_outage() {
+        let base = env::temp_dir().join(format!("rem-empty-outage-{}-{}", std::process::id(), now_ms()));
+        let (proj, other) = (base.join("proj"), base.join("other"));
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let id = "01a1ae2c-eb40-7780-a3ad-3e5d1cba3b4c";
+        let log = base.join(format!("rollout-{id}.jsonl"));
+        let header = codex_msg(
+            "user",
+            "Context handoff (full_thread_summary):\nProvider context handoff. Thread: parent.",
+        );
+        fs::write(&log, format!("{}\n{header}\n", codex_meta(id, &other))).unwrap();
+
+        let mut store = Store::open(&base.join("rem.db")).unwrap();
+        let roots = vec![fs::canonicalize(&proj).unwrap()];
+        let adopted = HashSet::from([id.to_string()]);
+        let mut cursors = store.load_all_cursors();
+        let mut cache = HashMap::new();
+        let mut skipped = Vec::new();
+        ingest_codex_file(&mut store, &roots, &adopted, &log, &mut cursors, &mut cache, &mut skipped, &mut SyncStats::default()).unwrap();
+        store
+            .conn()
+            .execute("UPDATE sessions SET thread_id = 'side' WHERE session_id = ?1", [id])
+            .unwrap();
+        let key = log.to_string_lossy().to_string();
+        let cursor_before = cursors[&key];
+        assert_eq!(cursor_before.2, EMPTY_INGESTED);
+
+        // Append a real turn while T3 is unavailable (`adopted` empty).
+        let mut f = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        writeln!(f, "{}", codex_msg("user", "Outage turn")).unwrap();
+        drop(f);
+        bump_mtime(&log, 2);
+
+        skipped.clear();
+        ingest_codex_file(&mut store, &roots, &HashSet::new(), &log, &mut cursors, &mut cache, &mut skipped, &mut SyncStats::default()).unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(store.load_all_cursors()[&key], cursor_before);
+
+        // On recovery, the real turn lands at seq 0 and keeps the side thread mapping.
+        ingest_codex_file(&mut store, &roots, &adopted, &log, &mut cursors, &mut cache, &mut skipped, &mut SyncStats::default()).unwrap();
+        let page = store.read_thread("side", 0, Some(5), 4096, &[]).unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].seq, 0);
+        assert_eq!(page.events[0].content, "Outage turn");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unmatched_changed_rollout_preserves_ingested_cursor() {
+        let base = env::temp_dir().join(format!("rem-unmatched-keep-{}-{}", std::process::id(), now_ms()));
+        let (proj, other) = (base.join("proj"), base.join("other"));
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let log = base.join("rollout-local.jsonl");
+        fs::write(&log, format!("{}\n{}\n", codex_meta("local-1", &proj), codex_msg("user", "Local turn"))).unwrap();
+
+        let mut store = Store::open(&base.join("rem.db")).unwrap();
+        let roots = vec![fs::canonicalize(&proj).unwrap()];
+        let mut cursors = CursorMap::new();
+        let mut cache = HashMap::new();
+        let mut skipped = Vec::new();
+        ingest_codex_file(&mut store, &roots, &HashSet::new(), &log, &mut cursors, &mut cache, &mut skipped, &mut SyncStats::default()).unwrap();
+        let key = log.to_string_lossy().to_string();
+        let saved = cursors[&key];
+        assert_eq!(saved.2, 1);
+
+        // Replace with a foreign rollout at the same path.
+        fs::write(&log, format!("{}\n{}\n{}\n", codex_meta("foreign-1", &other), codex_msg("user", "Foreign 1"), codex_msg("user", "Foreign 2"))).unwrap();
+        bump_mtime(&log, 2);
+        skipped.clear();
+        ingest_codex_file(&mut store, &roots, &HashSet::new(), &log, &mut cursors, &mut cache, &mut skipped, &mut SyncStats::default()).unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(store.load_all_cursors()[&key], saved);
+        assert!(store.read_session("foreign-1", 0, Some(5), 4096, &[]).unwrap().events.is_empty());
+
+        // Replace with malformed metadata.
+        fs::write(&log, "not-json\nmore-bytes-here\n").unwrap();
+        bump_mtime(&log, 4);
+        skipped.clear();
+        ingest_codex_file(&mut store, &roots, &HashSet::new(), &log, &mut cursors, &mut cache, &mut skipped, &mut SyncStats::default()).unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(store.load_all_cursors()[&key], saved);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stale_skip_cannot_overwrite_ingested_cursor() {
+        let base = env::temp_dir().join(format!("rem-stale-skip-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir_all(&base).unwrap();
+        let db = base.join("rem.db");
+        let s1 = Store::open(&db).unwrap();
+        let s2 = Store::open(&db).unwrap();
+
+        save_cursor(&s1, "/pos.jsonl", 100, 1000, 3).unwrap();
+        save_cursor(&s1, "/empty.jsonl", 50, 1000, EMPTY_INGESTED).unwrap();
+        save_cursor(&s1, "/skip.jsonl", 40, 1000, 0).unwrap();
+
+        assert!(!save_skipped_cursor(&s2, "/pos.jsonl", 200, 2000).unwrap());
+        assert!(!save_skipped_cursor(&s2, "/empty.jsonl", 200, 2000).unwrap());
+        assert!(save_skipped_cursor(&s2, "/skip.jsonl", 200, 2000).unwrap());
+        assert!(save_skipped_cursor(&s2, "/fresh.jsonl", 80, 2000).unwrap());
+
+        let cur = s1.load_all_cursors();
+        assert_eq!(cur["/pos.jsonl"], (100, 1000, 3));
+        assert_eq!(cur["/empty.jsonl"], (50, 1000, EMPTY_INGESTED));
+        assert_eq!(cur["/skip.jsonl"], (200, 2000, 0));
+        assert_eq!(cur["/fresh.jsonl"], (80, 2000, 0));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn codex_metadata_controls_adoption() {
+        let base = env::temp_dir().join(format!("rem-meta-adopt-{}-{}", std::process::id(), now_ms()));
+        let (proj, other) = (base.join("proj"), base.join("other"));
+        let codex_dir = base.join(".codex/sessions");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::create_dir_all(&codex_dir).unwrap();
+
+        let adopted_id = "01a1ae2c-eb40-7780-a3ad-3e5d1cba3b4c";
+        let fallback_id = "02b2bf3d-fc51-8891-b4be-4f6e2dcb4c5d";
+        // 1) Nonstandard filename with payload.id = adopted_id.
+        let nonstd = codex_dir.join("arbitrary.jsonl");
+        fs::write(&nonstd, format!("{}\n{}\n", codex_meta(adopted_id, &other), codex_msg("user", "Nonstandard file"))).unwrap();
+        // 2) Conflicting filename suffix matching adopted_id, but payload.id is unrelated.
+        let conflict = codex_dir.join(format!("rollout-2026-12-07T10-00-00-{adopted_id}.jsonl"));
+        fs::write(&conflict, format!("{}\n{}\n", codex_meta("different-id", &other), codex_msg("user", "Wrong owner"))).unwrap();
+        // 3) payload.session_id fallback (no payload.id).
+        let sess_id_file = codex_dir.join("legacy-name.jsonl");
+        let legacy_meta = serde_json::json!({"type":"session_meta","payload":{"session_id":fallback_id,"cwd":other}}).to_string();
+        fs::write(&sess_id_file, format!("{legacy_meta}\n{}\n", codex_msg("user", "Session ID fallback"))).unwrap();
+
+        let mut store = Store::open(&base.join("rem.db")).unwrap();
+        let roots = vec![fs::canonicalize(&proj).unwrap()];
+        let mut cursors = CursorMap::new();
+        let mut cache = HashMap::new();
+        let mut stats = SyncStats::default();
+
+        // First sync with no adoptions skips all three unchanged files.
+        sync_codex(&mut store, &roots, &HashSet::new(), &base, &mut cursors, &mut cache, &mut stats).unwrap();
+        assert_eq!(stats.events_added, 0);
+
+        // Adopt both IDs and invalidate skipped cursors (as sync_project_transcripts does).
+        invalidate_skipped_in_memory(&mut cursors);
+        let adopted = HashSet::from([adopted_id.to_string(), fallback_id.to_string()]);
+        sync_codex(&mut store, &roots, &adopted, &base, &mut cursors, &mut cache, &mut stats).unwrap();
+
+        assert_eq!(store.read_session(adopted_id, 0, Some(5), 4096, &[]).unwrap().events.len(), 1);
+        assert_eq!(store.read_session(fallback_id, 0, Some(5), 4096, &[]).unwrap().events.len(), 1);
+        assert!(store.read_session("different-id", 0, Some(5), 4096, &[]).unwrap().events.is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn new_known_root_rechecks_skipped_rollout() {
+        let base = env::temp_dir().join(format!("rem-new-root-{}-{}", std::process::id(), now_ms()));
+        let (proj, wt2) = (base.join("proj"), base.join("wt2"));
+        let codex_dir = base.join(".codex/sessions");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&wt2).unwrap();
+        fs::create_dir_all(&codex_dir).unwrap();
+        let proj_c = fs::canonicalize(&proj).unwrap();
+        let wt2_c = fs::canonicalize(&wt2).unwrap();
+
+        let log = codex_dir.join("rollout-wt2.jsonl");
+        fs::write(&log, format!("{}\n{}\n", codex_meta("wt2-sess", &wt2_c), codex_msg("user", "From new worktree"))).unwrap();
+
+        let mut store = Store::open(&base.join("rem.db")).unwrap();
+        let roots1 = store.record_and_load_roots(std::slice::from_ref(&proj_c));
+        let mut cursors = store.load_all_cursors();
+        let mut cache = HashMap::new();
+        sync_codex(&mut store, &roots1, &HashSet::new(), &base, &mut cursors, &mut cache, &mut SyncStats::default()).unwrap();
+        assert!(store.read_session("wt2-sess", 0, Some(5), 4096, &[]).unwrap().events.is_empty());
+
+        // Register wt2 without touching the rollout file; skipped cursor is invalidated and rechecked.
+        let roots2 = store.record_and_load_roots(&[proj_c, wt2_c]);
+        let mut cursors2 = store.load_all_cursors();
+        sync_codex(&mut store, &roots2, &HashSet::new(), &base, &mut cursors2, &mut HashMap::new(), &mut SyncStats::default()).unwrap();
+        let evs = store.read_session("wt2-sess", 0, Some(5), 4096, &[]).unwrap().events;
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].content, "From new worktree");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn jsonl_resume_boundary() {
+        let base = env::temp_dir().join(format!("rem-boundary-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir_all(&base).unwrap();
+        let proj = fs::canonicalize(&base).unwrap();
+        let mut store = Store::open(&base.join("rem.db")).unwrap();
+        let mut cursors = CursorMap::new();
+
+        // --- Claude: truncation, shifted boundary, changed same-size ---
+        let claude_log = base.join("claude.jsonl");
+        let c_line = |txt: &str| {
+            serde_json::json!({"type":"user","sessionId":"c1","sentAtMs":1000,"message":{"role":"user","content":txt}}).to_string()
+        };
+        let initial = format!("{}\n{}\n", c_line("alpha"), c_line("bravo"));
+        fs::write(&claude_log, &initial).unwrap();
+        ingest_claude_file(&mut store, &claude_log, &mut cursors, &mut SyncStats::default()).unwrap();
+        assert_eq!(store.read_session("c1", 0, Some(10), 4096, &[]).unwrap().events.len(), 2);
+
+        // Changed same-size file (existing seqs stay immutable; restarts from 0 cleanly).
+        let same_size = format!("{}\n{}\n", c_line("ALPHA"), c_line("BRAVO"));
+        assert_eq!(same_size.len(), initial.len());
+        fs::write(&claude_log, &same_size).unwrap();
+        bump_mtime(&claude_log, 2);
+        ingest_claude_file(&mut store, &claude_log, &mut cursors, &mut SyncStats::default()).unwrap();
+        let evs = store.read_session("c1", 0, Some(10), 4096, &[]).unwrap().events;
+        assert_eq!(evs[0].content, "alpha"); // append-only preserved
+
+        // Shifted boundary (longer file where saved offset lands mid-line): restarts and adds seq 2.
+        let shifted = format!("{}\n{}\n{}\n", c_line("alpha-shifted-longer"), c_line("bravo"), c_line("charlie"));
+        assert_ne!(shifted.as_bytes()[initial.len() - 1], b'\n');
+        fs::write(&claude_log, &shifted).unwrap();
+        bump_mtime(&claude_log, 4);
+        ingest_claude_file(&mut store, &claude_log, &mut cursors, &mut SyncStats::default()).unwrap();
+        let evs = store.read_session("c1", 0, Some(10), 4096, &[]).unwrap().events;
+        assert_eq!(evs.len(), 3);
+        assert_eq!(evs[2].content, "charlie");
+
+        // Truncation (shorter file): restarts at 0 without breaking existing events.
+        fs::write(&claude_log, format!("{}\n", c_line("short"))).unwrap();
+        bump_mtime(&claude_log, 6);
+        ingest_claude_file(&mut store, &claude_log, &mut cursors, &mut SyncStats::default()).unwrap();
+        assert_eq!(cursors[&claude_log.to_string_lossy().to_string()].2, 1);
+
+        // --- Codex: shifted boundary + longer metadata line ---
+        let codex_log = base.join("rollout-c.jsonl");
+        let m_short = codex_meta("x1", &proj);
+        let init_codex = format!("{m_short}\n{}\n", codex_msg("user", "t0"));
+        fs::write(&codex_log, &init_codex).unwrap();
+        let mut cache = HashMap::new();
+        let mut skipped = Vec::new();
+        ingest_codex_file(&mut store, std::slice::from_ref(&proj), &HashSet::new(), &codex_log, &mut cursors, &mut cache, &mut skipped, &mut SyncStats::default()).unwrap();
+        assert_eq!(store.read_session("x1", 0, Some(10), 4096, &[]).unwrap().events.len(), 1);
+
+        // Longer metadata line so saved offset falls INSIDE line 0.
+        let m_long = serde_json::json!({
+            "type": "session_meta",
+            "payload": {"id": "x1", "cwd": proj, "extra": "x".repeat(init_codex.len() + 32)}
+        })
+        .to_string();
+        fs::write(&codex_log, format!("{m_long}\n{}\n{}\n", codex_msg("user", "t0"), codex_msg("user", "t1"))).unwrap();
+        bump_mtime(&codex_log, 2);
+        ingest_codex_file(&mut store, std::slice::from_ref(&proj), &HashSet::new(), &codex_log, &mut cursors, &mut cache, &mut skipped, &mut SyncStats::default()).unwrap();
+        let evs = store.read_session("x1", 0, Some(10), 4096, &[]).unwrap().events;
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0].content, "t0");
+        assert_eq!(evs[1].content, "t1");
+
+        // Shifted Codex boundary on larger replacement.
+        let prev_off = cursors[&codex_log.to_string_lossy().to_string()].0 as usize;
+        let shifted_codex = format!(
+            "{m_long}\n{}\n{}\n{}\n",
+            codex_msg("user", "t0-shifted"),
+            codex_msg("user", "t1-also-shifted"),
+            codex_msg("user", "t2-new")
+        );
+        assert!(shifted_codex.len() > prev_off);
+        assert_ne!(shifted_codex.as_bytes()[prev_off - 1], b'\n');
+        fs::write(&codex_log, &shifted_codex).unwrap();
+        bump_mtime(&codex_log, 4);
+        ingest_codex_file(&mut store, &[proj], &HashSet::new(), &codex_log, &mut cursors, &mut cache, &mut skipped, &mut SyncStats::default()).unwrap();
+        let evs = store.read_session("x1", 0, Some(10), 4096, &[]).unwrap().events;
+        assert_eq!(evs.len(), 3);
+        assert_eq!(evs[2].content, "t2-new");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn jsonl_invalid_utf8_and_partial_tail() {
+        let base = env::temp_dir().join(format!("rem-utf8-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir_all(&base).unwrap();
+        let proj = fs::canonicalize(&base).unwrap();
+        let mut store = Store::open(&base.join("rem.db")).unwrap();
+        let mut cursors = CursorMap::new();
+
+        // Claude file: valid line 1, invalid UTF-8 line, malformed JSON line, valid line 2, partial tail.
+        let c_log = base.join("c.jsonl");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(br#"{"type":"user","sessionId":"u1","sentAtMs":1000,"message":{"role":"user","content":"one"}}"#);
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&[0xff, 0xfe, b'b', b'a', b'd', b'\n']);
+        bytes.extend_from_slice(b"{not-json}\n");
+        bytes.extend_from_slice(br#"{"type":"user","sessionId":"u1","sentAtMs":1001,"message":{"role":"user","content":"two"}}"#);
+        bytes.push(b'\n');
+        bytes.extend_from_slice(br#"{"type":"user","sessionId":"u1","sentAtMs":1002,"message":{"role":"user","content":"thr"#);
+        fs::write(&c_log, &bytes).unwrap();
+
+        ingest_claude_file(&mut store, &c_log, &mut cursors, &mut SyncStats::default()).unwrap();
+        let evs = store.read_session("u1", 0, Some(10), 4096, &[]).unwrap().events;
+        assert_eq!(evs.iter().map(|e| e.content.as_str()).collect::<Vec<_>>(), ["one", "two"]);
+
+        let mut f = fs::OpenOptions::new().append(true).open(&c_log).unwrap();
+        f.write_all(b"ee\"}}\n").unwrap();
+        drop(f);
+        ingest_claude_file(&mut store, &c_log, &mut cursors, &mut SyncStats::default()).unwrap();
+        let evs = store.read_session("u1", 0, Some(10), 4096, &[]).unwrap().events;
+        assert_eq!(evs.iter().map(|e| e.content.as_str()).collect::<Vec<_>>(), ["one", "two", "three"]);
+
+        // Codex file: same invalid UTF-8 + partial tail.
+        let x_log = base.join("rollout-u2.jsonl");
+        let mut xbytes = Vec::new();
+        xbytes.extend_from_slice(codex_meta("u2", &proj).as_bytes());
+        xbytes.push(b'\n');
+        xbytes.extend_from_slice(codex_msg("user", "c1").as_bytes());
+        xbytes.push(b'\n');
+        xbytes.extend_from_slice(&[0xff, 0x80, b'\n']);
+        xbytes.extend_from_slice(codex_msg("user", "c2").as_bytes());
+        xbytes.push(b'\n');
+        let full_c3 = codex_msg("user", "c3");
+        let split = full_c3.len() - 5;
+        xbytes.extend_from_slice(&full_c3.as_bytes()[..split]);
+        fs::write(&x_log, &xbytes).unwrap();
+
+        let mut cache = HashMap::new();
+        let mut skipped = Vec::new();
+        ingest_codex_file(&mut store, std::slice::from_ref(&proj), &HashSet::new(), &x_log, &mut cursors, &mut cache, &mut skipped, &mut SyncStats::default()).unwrap();
+        let evs = store.read_session("u2", 0, Some(10), 4096, &[]).unwrap().events;
+        assert_eq!(evs.iter().map(|e| e.content.as_str()).collect::<Vec<_>>(), ["c1", "c2"]);
+
+        let mut f = fs::OpenOptions::new().append(true).open(&x_log).unwrap();
+        f.write_all(&full_c3.as_bytes()[split..]).unwrap();
+        f.write_all(b"\n").unwrap();
+        drop(f);
+        ingest_codex_file(&mut store, &[proj], &HashSet::new(), &x_log, &mut cursors, &mut cache, &mut skipped, &mut SyncStats::default()).unwrap();
+        let evs = store.read_session("u2", 0, Some(10), 4096, &[]).unwrap().events;
+        assert_eq!(evs.iter().map(|e| e.content.as_str()).collect::<Vec<_>>(), ["c1", "c2", "c3"]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    struct FailAtReader {
+        data: Vec<u8>,
+        pos: usize,
+        fail_at: Option<usize>,
+    }
+
+    impl Read for FailAtReader {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(limit) = self.fail_at {
+                if self.pos >= limit {
+                    return Err(std::io::Error::other("injected io error"));
+                }
+                let avail = (limit - self.pos).min(out.len());
+                out[..avail].copy_from_slice(&self.data[self.pos..self.pos + avail]);
+                self.pos += avail;
+                return Ok(avail);
+            }
+            let avail = (self.data.len() - self.pos).min(out.len());
+            out[..avail].copy_from_slice(&self.data[self.pos..self.pos + avail]);
+            self.pos += avail;
+            Ok(avail)
+        }
+    }
+
+    impl Seek for FailAtReader {
+        fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+            let next = match style {
+                SeekFrom::Start(n) => n as i64,
+                SeekFrom::End(d) => self.data.len() as i64 + d,
+                SeekFrom::Current(d) => self.pos as i64 + d,
+            };
+            if next < 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "negative seek"));
+            }
+            self.pos = next as usize;
+            Ok(self.pos as u64)
+        }
+    }
+
+    #[test]
+    fn jsonl_io_error_retries() {
+        let base = env::temp_dir().join(format!("rem-ioerr-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir_all(&base).unwrap();
+        let proj = fs::canonicalize(&base).unwrap();
+        let mut store = Store::open(&base.join("rem.db")).unwrap();
+        let mut cursors = CursorMap::new();
+
+        // Claude injected I/O error mid-stream.
+        let l1 = "{\"type\":\"user\",\"sessionId\":\"io-c\",\"sentAtMs\":1000,\"message\":{\"role\":\"user\",\"content\":\"first\"}}\n";
+        let l2 = "{\"type\":\"user\",\"sessionId\":\"io-c\",\"sentAtMs\":1001,\"message\":{\"role\":\"user\",\"content\":\"second\"}}\n";
+        let data = format!("{l1}{l2}").into_bytes();
+        let r_fail = BufReader::with_capacity(8, FailAtReader { data: data.clone(), pos: 0, fail_at: Some(l1.len() + 4) });
+        ingest_claude_reader(&mut store, "/io-c.jsonl", "io-c", r_fail, data.len() as u64, 5000, 0, 0, 0, &mut cursors, &mut SyncStats::default()).unwrap();
+        assert_eq!(cursors["/io-c.jsonl"], (l1.len() as u64, 0, 1));
+        assert_eq!(store.read_session("io-c", 0, Some(10), 4096, &[]).unwrap().events.len(), 1);
+
+        let (off, pm, ps) = cursors["/io-c.jsonl"];
+        let r_ok = BufReader::with_capacity(8, FailAtReader { data: data.clone(), pos: 0, fail_at: None });
+        ingest_claude_reader(&mut store, "/io-c.jsonl", "io-c", r_ok, data.len() as u64, 5000, off, pm, ps, &mut cursors, &mut SyncStats::default()).unwrap();
+        let evs = store.read_session("io-c", 0, Some(10), 4096, &[]).unwrap().events;
+        assert_eq!(evs.iter().map(|e| e.content.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+        assert_eq!(cursors["/io-c.jsonl"], (data.len() as u64, 5000, 2));
+
+        // Codex injected I/O error mid-stream.
+        let x0 = format!("{}\n", codex_meta("io-x", &proj));
+        let x1 = format!("{}\n", codex_msg("user", "x-first"));
+        let x2 = format!("{}\n", codex_msg("user", "x-second"));
+        let xdata = format!("{x0}{x1}{x2}").into_bytes();
+        let mut cache = HashMap::new();
+        let mut skipped = Vec::new();
+        let xr_fail = BufReader::with_capacity(8, FailAtReader { data: xdata.clone(), pos: 0, fail_at: Some(x0.len() + x1.len() + 4) });
+        ingest_codex_reader(&mut store, std::slice::from_ref(&proj), &HashSet::new(), "/io-x.jsonl", "io-x", false, xr_fail, xdata.len() as u64, 5000, None, &mut cursors, &mut cache, &mut skipped, &mut SyncStats::default()).unwrap();
+        assert_eq!(cursors["/io-x.jsonl"], ((x0.len() + x1.len()) as u64, 0, 1));
+
+        let orig = cursors.get("/io-x.jsonl").copied();
+        let xr_ok = BufReader::with_capacity(8, FailAtReader { data: xdata.clone(), pos: 0, fail_at: None });
+        ingest_codex_reader(&mut store, &[proj], &HashSet::new(), "/io-x.jsonl", "io-x", false, xr_ok, xdata.len() as u64, 5000, orig, &mut cursors, &mut cache, &mut skipped, &mut SyncStats::default()).unwrap();
+        let evs = store.read_session("io-x", 0, Some(10), 4096, &[]).unwrap().events;
+        assert_eq!(evs.iter().map(|e| e.content.as_str()).collect::<Vec<_>>(), ["x-first", "x-second"]);
+        assert_eq!(cursors["/io-x.jsonl"], (xdata.len() as u64, 5000, 2));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn warm_sync_is_idempotent() {
+        let base = env::temp_dir().join(format!("rem-warm-{}-{}", std::process::id(), now_ms()));
+        let proj = base.join("proj");
+        let codex_dir = base.join(".codex/sessions");
+        let t3_dir = base.join("t3");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::create_dir_all(&t3_dir).unwrap();
+        let proj_c = fs::canonicalize(&proj).unwrap();
+        let proj_str = proj_c.to_string_lossy().to_string();
+
+        let local_log = codex_dir.join("rollout-local-1.jsonl");
+        let foreign_log = codex_dir.join("rollout-foreign-1.jsonl");
+        let adopted_id = "01a1ae2c-eb40-7780-a3ad-3e5d1cba3b4c";
+        let adopted_log = codex_dir.join(format!("rollout-2026-12-07T10-00-00-{adopted_id}.jsonl"));
+        fs::write(&local_log, format!("{}\n{}\n", codex_meta("local-1", &proj_c), codex_msg("user", "Local"))).unwrap();
+        fs::write(&foreign_log, format!("{}\n{}\n", codex_meta("foreign-1", Path::new("/elsewhere/f")), codex_msg("user", "Foreign"))).unwrap();
+        fs::write(&adopted_log, format!("{}\n{}\n", codex_meta(adopted_id, Path::new("/elsewhere/a")), codex_msg("user", "Adopted"))).unwrap();
+
+        let state = t3_dir.join("statev2.sqlite");
+        let db = rusqlite::Connection::open(&state).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT);
+             CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, project_id TEXT, payload_json TEXT);
+             CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT);
+             CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, payload_json TEXT);
+             INSERT INTO projection_projects VALUES ('p', '{proj_str}'), ('a', '/elsewhere/a');
+             INSERT INTO orchestration_v2_projection_threads VALUES ('t-local', 'p', '{{}}'), ('t-adopt', 'a', '{{}}');
+             INSERT INTO orchestration_v2_projection_messages VALUES ('t-adopt', 'user', '1', '{{\"senderThreadId\":\"t-local\"}}');
+             INSERT INTO orchestration_v2_projection_provider_threads VALUES
+                ('t-local', '{{\"nativeThreadRef\":{{\"nativeId\":\"local-1\",\"strength\":\"strong\"}}}}'),
+                ('t-adopt', '{{\"nativeThreadRef\":{{\"nativeId\":\"{adopted_id}\",\"strength\":\"strong\"}}}}');"
+        ))
+        .unwrap();
+        drop(db);
+        let settled = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        fs::File::open(&state).unwrap().set_modified(settled).unwrap();
+
+        let mut store = Store::open(&base.join("rem.db")).unwrap();
+        let known_roots = store.record_and_load_roots(&[proj_c]);
+        let mut cursors = store.load_all_cursors();
+        let mut cache = HashMap::new();
+
+        // Run the full sync loop helper directly using `state` (no global HOME/T3CODE_HOME mutation).
+        let run_once = |store: &mut Store, cursors: &mut CursorMap, cache: &mut HashMap<String, bool>| -> SyncStats {
+            let mut stats = SyncStats::default();
+            for _ in 0..4 {
+                let (adopted, mut owners, newly_visible) =
+                    crate::t3::adopted_sessions_for_sync(store, &state, &known_roots);
+                if newly_visible {
+                    invalidate_skipped_in_memory(cursors);
+                }
+                sync_codex(store, &known_roots, &adopted.ids, &base, cursors, cache, &mut stats).unwrap();
+                if !crate::t3::fill_and_adopt_with_owners(store, &state, &known_roots, owners.take()) {
+                    break;
+                }
+                invalidate_skipped_in_memory(cursors);
+            }
+            stats
+        };
+
+        let s1 = run_once(&mut store, &mut cursors, &mut cache);
+        assert_eq!(s1.events_added, 2);
+        assert!(store.last_t3_sync.is_some());
+
+        // Lock out T3 and transcripts on Unix to prove warm sync does zero opens, zero rereads, and zero T3 scans.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&state, &local_log, &foreign_log, &adopted_log] {
+                fs::set_permissions(p, fs::Permissions::from_mode(0o000)).unwrap();
+            }
+        }
+        let writes_before = store.conn().total_changes();
+        let s2 = run_once(&mut store, &mut cursors, &mut cache);
+        assert_eq!(s2.files_ingested, 0);
+        assert_eq!(s2.events_added, 0);
+        assert_eq!(store.conn().total_changes(), writes_before);
+        assert!(store.last_t3_sync.is_some());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&state, &local_log, &foreign_log, &adopted_log] {
+                let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o644));
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 }

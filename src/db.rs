@@ -2,7 +2,7 @@ use rusqlite::{params, types::ValueRef, Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -43,7 +43,8 @@ pub struct Store {
     conn: Connection,
     db_path: PathBuf,
     ro_conn: Option<Connection>,
-    pub(crate) last_t3_sync: Option<crate::t3::SyncStamp>,
+    pub(crate) last_t3_sync: Option<crate::t3::T3Cache>,
+    pub(crate) seen_adopted_ids: HashSet<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -135,6 +136,7 @@ impl Store {
             db_path: db_path.to_path_buf(),
             ro_conn: None,
             last_t3_sync: None,
+            seen_adopted_ids: HashSet::new(),
         };
         store.init_schema()?;
         Ok(store)
@@ -259,16 +261,27 @@ impl Store {
             }
         }
         // Only acquire a write lock when a genuinely new root appears.
+        let mut inserted_root = false;
         for r in current {
             if !all.contains(r) {
                 if let Ok(mut stmt) = self
                     .conn
                     .prepare_cached("INSERT OR IGNORE INTO known_roots (root) VALUES (?1)")
                 {
-                    let _ = stmt.execute(params![r.to_string_lossy().as_ref()]);
+                    if stmt
+                        .execute(params![r.to_string_lossy().as_ref()])
+                        .is_ok_and(|n| n > 0)
+                    {
+                        inserted_root = true;
+                    }
                 }
                 all.push(r.clone());
             }
+        }
+        if inserted_root {
+            let _ = self
+                .conn
+                .execute("UPDATE ingest_cursors SET mtime_ms = 0 WHERE next_seq = 0", []);
         }
         all
     }
@@ -315,6 +328,7 @@ impl Store {
         title: Option<&str>,
         overwrite_title: bool,
     ) -> Result<(), String> {
+        let thread_id = thread_id.map(str::trim).filter(|s| !s.is_empty());
         let redacted_title = title.map(redact_secrets_cow);
         let mut stmt = self
             .conn
@@ -322,7 +336,7 @@ impl Store {
                 "INSERT INTO sessions (session_id, thread_id, agent, branch, git_sha, started_at, updated_at, title)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)
                  ON CONFLICT(session_id) DO UPDATE SET
-                    thread_id = COALESCE(excluded.thread_id, sessions.thread_id),
+                    thread_id = COALESCE(NULLIF(sessions.thread_id, ''), excluded.thread_id),
                     branch = COALESCE(excluded.branch, sessions.branch),
                     git_sha = COALESCE(excluded.git_sha, sessions.git_sha),
                     updated_at = MAX(sessions.updated_at, excluded.updated_at),
@@ -1489,6 +1503,50 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].role, "decision");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn ordinary_upserts_preserve_thread_mapping() {
+        let path = env::temp_dir().join(format!("rem-upsert-tid-{}-{}.db", std::process::id(), now_ms()));
+        let store = Store::open(&path).unwrap();
+        let tid = |sid: &str| -> Option<String> {
+            store
+                .conn()
+                .query_row("SELECT thread_id FROM sessions WHERE session_id = ?1", [sid], |r| r.get(0))
+                .unwrap()
+        };
+
+        // Blank incoming thread_id normalizes to NULL.
+        store.upsert_session("s1", Some("   "), "codex", None, None, 1000, None, false).unwrap();
+        assert_eq!(tid("s1"), None);
+
+        // First nonempty upsert populates NULL.
+        store.upsert_session("s1", Some("initial"), "codex", None, None, 1001, None, false).unwrap();
+        assert_eq!(tid("s1").as_deref(), Some("initial"));
+
+        // Authoritative T3 reconciliation can override.
+        store
+            .conn()
+            .execute("UPDATE sessions SET thread_id = 't3-side' WHERE session_id = 's1'", [])
+            .unwrap();
+        assert_eq!(tid("s1").as_deref(), Some("t3-side"));
+
+        // Subsequent handoff replay or manual append upsert cannot replace an existing mapping.
+        store.upsert_session("s1", Some("parent-handoff"), "codex", None, None, 1002, None, false).unwrap();
+        store.upsert_session("s1", Some("manual-override"), "agent", None, None, 1003, None, false).unwrap();
+        assert_eq!(tid("s1").as_deref(), Some("t3-side"));
+
+        // Empty-string legacy rows can still be filled by an ordinary upsert.
+        store
+            .conn()
+            .execute("UPDATE sessions SET thread_id = '' WHERE session_id = 's1'", [])
+            .unwrap();
+        store.upsert_session("s1", Some("filled-blank"), "codex", None, None, 1004, None, false).unwrap();
+        assert_eq!(tid("s1").as_deref(), Some("filled-blank"));
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

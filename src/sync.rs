@@ -1790,16 +1790,12 @@ mod tests {
     fn restart_hints_require_matching_cursors_and_intact_bytes() {
         let home = test_home("hints");
         let db = home.join("rem.db");
-        let store = Store::open(&db).unwrap();
+        let mut store = Store::open(&db).unwrap();
         let log = home.join(".codex/sessions/log.jsonl");
         let key = log.to_str().unwrap();
-        let cursor = Cursor {
-            offset: 50, mtime: 71, seq: 1,
-            codex_id_hash: Some(hints::hash("private-session")), fingerprint: Some(123),
-        };
-        cursor.save(store.conn(), key).unwrap();
-        let rows = CursorMap::from([(key.to_owned(), cursor)]);
-        hints::save(store.conn(), 0, &rows).unwrap();
+        let meta = codex_meta("private-session", &home);
+        fs::write(&log, format!("{meta}\n{}\n", codex_msg("user", "first"))).unwrap();
+        sync_at(&mut store, std::slice::from_ref(&home), &home, &home.join("absent")).unwrap();
         drop(store);
 
         let store = Store::open(&db).unwrap();
@@ -1809,13 +1805,20 @@ mod tests {
             hints::restore(store.conn(), 1, &mut saved);
             saved
         };
-        assert_eq!(restored(), rows);
+        let rows = restored();
+        let next = codex_msg("user", "next");
+        writeln!(fs::OpenOptions::new().append(true).open(&log).unwrap(), "{next}").unwrap();
+        let mut input = Jsonl::open(&log, &rows, None).unwrap();
+        input.cursor.codex_id_hash = Some(hints::hash("private-session"));
+        input.resume(&rows[key]).unwrap();
+        assert_eq!(input.cursor.seq, 1);
+        assert_eq!(input.reader.lines().next().unwrap().unwrap(), next);
         let path = home.join("rem.db.hints");
         let mut bytes = fs::read(&path).unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains("private-session"));
         // Corrupt a digit while leaving the JSON valid.
-        let i = bytes.windows(3).rposition(|w| w == b"123").unwrap();
-        bytes[i] = b'4';
+        let digit = bytes.iter_mut().rfind(|b| b.is_ascii_digit()).unwrap();
+        *digit = if *digit == b'1' { b'2' } else { b'1' };
         fs::write(&path, bytes).unwrap();
         assert_eq!(restored(), store.load_all_cursors().unwrap());
         hints::save(store.conn(), 0, &rows).unwrap();

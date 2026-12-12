@@ -287,6 +287,8 @@ impl Store {
                 all.push(r.clone());
             }
         }
+        // SQLite and worktree discovery can return the same set in different orders.
+        all.sort_unstable();
         all
     }
 
@@ -1144,10 +1146,9 @@ mod tests {
         let mut s2 = Store::open(&path).unwrap();
         let r1 = PathBuf::from("/tmp/wt1");
         let r2 = PathBuf::from("/tmp/wt2");
-        assert_eq!(s1.record_and_load_roots(&[r1.clone()]), vec![r1.clone()]);
-        s2.record_and_load_roots(&[r2.clone()]);
-        let loaded = s1.record_and_load_roots(&[r1.clone()]);
-        assert!(loaded.contains(&r1) && loaded.contains(&r2));
+        assert_eq!(s1.record_and_load_roots(std::slice::from_ref(&r2)), vec![r2.clone()]);
+        s2.record_and_load_roots(std::slice::from_ref(&r1));
+        assert_eq!(s1.record_and_load_roots(&[]), vec![r1, r2]);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));

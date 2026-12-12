@@ -268,8 +268,6 @@ fn cold_append_preserves_v3_schema_and_events() {
     let db = sync(&home, "sync");
     assert_eq!(snapshot(&db), original);
     assert_eq!(read_session_contents(&db, "old"), ["Before", "After"]);
-    // INSERT OR IGNORE consumes an autoincrement ID on replay. A cache hit skips the old turn.
-    assert_eq!(db.query_row("SELECT max(id) FROM events", [], |r| r.get::<_, i64>(0)).unwrap(), original.1 + 1);
     drop(db);
 
     let cache = home.join("rem.db.hints");

@@ -102,11 +102,12 @@ pub(super) fn save(conn: &Connection, scope: u64, rows: &CursorMap) -> io::Resul
         opts.mode(0o600);
     }
     let mut f = opts.open(&tmp)?;
-    let result = f
+    let write = f
         .write_all(MAGIC)
         .and_then(|_| f.write_all(&hash(&json[..]).to_le_bytes()))
-        .and_then(|_| f.write_all(&json))
-        .and_then(|_| fs::rename(&tmp, path));
+        .and_then(|_| f.write_all(&json));
+    drop(f);
+    let result = write.and_then(|_| fs::rename(&tmp, path));
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }

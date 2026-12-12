@@ -1,4 +1,4 @@
-use crate::db::{open_existing_verified, Store};
+use crate::db::{open_existing_verified, ReadOptions, Store};
 use crate::project::ProjectContext;
 use crate::sync::sync_project_transcripts;
 use serde_json::json;
@@ -146,9 +146,9 @@ fn handle_connection(
             let start = params.get("start").and_then(|s| s.parse().ok()).unwrap_or(0);
             let end = params.get("end").and_then(|s| s.parse().ok()).unwrap_or(start + 200);
             let res = if let Some(tid) = params.get("thread_id") {
-                store.read_thread(tid, start, Some(end), 16_384, &[])
+                store.read_thread(tid, start, Some(end), ReadOptions::capped(16_384), &[])
             } else if let Some(sid) = params.get("session_id") {
-                store.read_session(sid, start, Some(end), 16_384, &[])
+                store.read_session(sid, start, Some(end), ReadOptions::capped(16_384), &[])
             } else {
                 Err("missing session_id or thread_id".to_string())
             };
@@ -162,14 +162,17 @@ fn handle_connection(
             Err(e) => write_json(&mut stream, "500 Internal Server Error", &json!({ "error": e })),
         },
         ("POST", "/api/sql") => match store.query_read_only(&body, 200) {
-            Ok(rows) => write_json(&mut stream, "200 OK", &json!(rows)),
+            Ok(res) if params.get("meta").is_some_and(|v| v == "1") => {
+                write_json(&mut stream, "200 OK", &res)
+            }
+            Ok(res) => write_json(&mut stream, "200 OK", &res.rows),
             Err(e) => write_json(&mut stream, "400 Bad Request", &json!({ "error": e })),
         },
         _ => write_json(&mut stream, "404 Not Found", &json!({ "error": "not found" })),
     }
 }
 
-fn write_json(stream: &mut TcpStream, status: &str, val: &serde_json::Value) -> Result<(), String> {
+fn write_json(stream: &mut TcpStream, status: &str, val: &impl serde::Serialize) -> Result<(), String> {
     let bytes = serde_json::to_vec(val).map_err(|e| e.to_string())?;
     write_response(stream, status, "application/json; charset=utf-8", &bytes)
 }

@@ -30,17 +30,23 @@ pub fn sync_project_transcripts(
     let home = PathBuf::from(home);
     let state_db = crate::t3::state_db_path(&home);
     ctx.refresh_worktrees();
-    let known_roots = store.record_and_load_roots(&ctx.worktree_roots);
-    sync_at(store, &known_roots, &home, &state_db)
+    sync_at(store, &ctx.worktree_roots, &home, &state_db)
 }
 
 fn sync_at(
     store: &mut Store,
-    known_roots: &[PathBuf],
+    worktree_roots: &[PathBuf],
     home: &Path,
     state_db: &Path,
 ) -> Result<SyncStats, String> {
-    let mut cursors = store.load_all_cursors().map_err(|e| format!("load cursors failed: {e}"))?;
+    // Read before roots and cursors so a concurrent commit invalidates both on the next sync.
+    let version = store.conn().query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+        .map_err(|e| e.to_string())?;
+    let known_roots = &store.record_and_load_roots(worktree_roots);
+    let mut cursors = match store.cursor_cache.take() {
+        Some((v, cursors)) if v == version => cursors,
+        _ => store.load_all_cursors().map_err(|e| format!("load cursors failed: {e}"))?,
+    };
     let mut path_match_cache: HashMap<String, bool> = HashMap::new();
     let mut stats = SyncStats::default();
 
@@ -65,6 +71,7 @@ fn sync_at(
             &mut stats,
         )
     })?;
+    store.cursor_cache = Some((version, cursors));
     Ok(stats)
 }
 
@@ -80,18 +87,22 @@ pub(crate) fn file_mtime_and_len(path: &Path) -> Option<(i64, u64)> {
 }
 
 impl Cursor {
+    fn unchanged(&self, mtime: i64, len: u64) -> bool {
+        self.mtime == mtime && self.offset == len && mtime != 0
+    }
+
     /// A stale skipped rollout must never replace progress committed by another writer.
     fn save(&self, conn: &Connection, key: &str) -> Result<bool, String> {
         let mut stmt = conn.prepare_cached(
-            "INSERT INTO ingest_cursors (file_path, byte_offset, mtime_ms, next_seq, session_id, fingerprint)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO ingest_cursors (file_path, byte_offset, mtime_ms, next_seq)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(file_path) DO UPDATE SET
                byte_offset = excluded.byte_offset, mtime_ms = excluded.mtime_ms,
-               next_seq = excluded.next_seq, session_id = excluded.session_id,
-               fingerprint = excluded.fingerprint
-             WHERE excluded.session_id IS NULL OR excluded.next_seq != 0 OR ingest_cursors.next_seq = 0"
+               next_seq = excluded.next_seq
+             WHERE NOT ?5 OR ingest_cursors.next_seq = 0"
         ).map_err(|e| format!("prepare cursor failed: {e}"))?;
-        stmt.execute(params![key, self.offset, self.mtime, self.seq, self.session_id, self.fingerprint])
+        let skipped = self.session_id.is_some() && self.seq == 0;
+        stmt.execute(params![key, self.offset, self.mtime, self.seq, skipped])
             .map(|n| n > 0)
             .map_err(|e| format!("save cursor failed: {e}"))
     }
@@ -125,12 +136,11 @@ impl Jsonl {
         let (mtime, len) = file_mtime_and_len(path)?;
         let key = path.to_string_lossy();
         if let Some(old) = cursors.get(key.as_ref()) {
-            // A skipped rollout becomes eligible by its actual ID, even after an outage
-            // or a restart. Re-read legacy skipped headers once to learn that ID.
+            // Learn skipped rollout IDs on a cold cache, then recheck only adopted IDs.
             let recheck = old.seq == 0 && adopted.is_some_and(|ids| {
                 old.session_id.as_ref().is_none_or(|id| ids.contains(id))
             });
-            if !recheck && old.offset == len && old.mtime == mtime && mtime != 0 {
+            if !recheck && old.unchanged(mtime, len) {
                 return None;
             }
         }
@@ -143,8 +153,7 @@ impl Jsonl {
     }
 
     // Sample both ends of the consumed prefix. Appends cost a bounded read even for huge logs.
-    // A different hash implementation after an upgrade only causes a safe replay.
-    fn fingerprint(&mut self, offset: u64) -> std::io::Result<i64> {
+    fn fingerprint(&mut self, offset: u64) -> std::io::Result<u64> {
         let mut hash = DefaultHasher::new();
         let mut buf = [0; 4096];
         let n = offset.min(buf.len() as u64) as usize;
@@ -163,12 +172,12 @@ impl Jsonl {
             file.read_exact(&mut buf[..n])?;
             hash.write(&buf[..n]);
         }
-        Ok(hash.finish() as i64)
+        Ok(hash.finish())
     }
 
     fn resume(&mut self, old: &Cursor) -> std::io::Result<()> {
         let start = self.cursor.offset; // after session_meta for Codex
-        // Skipped and pre-v4 cursors have no fingerprint. Replay them from the first record.
+        // After a restart the first change needs a replay. Existing event sequences are unique.
         let Some(saved) = old.fingerprint else { return Ok(()) };
         if old.offset < start || old.offset >= self.len || old.session_id != self.cursor.session_id {
             return Ok(());
@@ -686,10 +695,17 @@ fn ingest_codex_file(
         .is_some_and(|cwd| path_matches_project_cached(cwd, known_roots, path_match_cache)));
     if !eligible {
         // An outage or malformed replacement can't advance a previously ingested file.
-        if cursors.get(&log.key).is_none_or(|old| old.seq == 0) {
-            log.cursor.offset = log.len;
-            skipped_cursors.push((log.key, log.cursor));
+        if let Some(old) = cursors.get_mut(&log.key) {
+            if old.seq != 0 {
+                return Ok(());
+            }
+            if old.unchanged(log.cursor.mtime, log.len) {
+                old.session_id = log.cursor.session_id;
+                return Ok(());
+            }
         }
+        log.cursor.offset = log.len;
+        skipped_cursors.push((log.key, log.cursor));
         return Ok(());
     }
 
@@ -1705,7 +1721,8 @@ mod tests {
         for (key, seq) in [("pos", 3), ("empty", EMPTY_INGESTED), ("skip", 0)] {
             cursor(100, seq).save(s1.conn(), key).unwrap();
             assert_eq!(cursor(200, 0).save(s2.conn(), key).unwrap(), seq == 0);
-            assert_eq!(s1.load_all_cursors().unwrap()[key], cursor(if seq == 0 { 200 } else { 100 }, seq));
+            let saved = &s1.load_all_cursors().unwrap()[key];
+            assert_eq!((saved.offset, saved.seq), (if seq == 0 { 200 } else { 100 }, seq));
         }
         assert!(cursor(80, 0).save(s2.conn(), "fresh").unwrap());
         let _ = fs::remove_dir_all(&base);
@@ -1737,15 +1754,22 @@ mod tests {
     #[test]
     fn new_known_root_rechecks_skipped_rollout() {
         let home = test_home("new-root");
-        let mut store = Store::in_memory();
         let log = home.join(".codex/sessions/rollout.jsonl");
         let meta = codex_meta("session", &home);
         fs::write(log, format!("{meta}\n{}\n", codex_msg("user", "Worktree"))).unwrap();
-        let roots = store.record_and_load_roots(&[home.join("project")]);
-        assert_eq!(sync_rollouts(&mut store, &home, &roots, &[]), 0);
-        let roots = store.record_and_load_roots(std::slice::from_ref(&home));
-        assert_eq!(sync_rollouts(&mut store, &home, &roots, &[]), 1);
-        assert_eq!(contents(&store, "session"), ["Worktree"]);
+        for external in [false, true] {
+            let db = home.join(format!("{external}.db"));
+            let mut store = Store::open(&db).unwrap();
+            let sync = |s: &mut Store| sync_at(s, &[home.join("project")], &home, &home.join("absent")).unwrap().events_added;
+            assert_eq!(sync(&mut store), 0);
+            if external {
+                Store::open(&db).unwrap().record_and_load_roots(std::slice::from_ref(&home));
+            } else {
+                store.record_and_load_roots(std::slice::from_ref(&home));
+            }
+            assert_eq!(sync(&mut store), 1);
+            assert_eq!(contents(&store, "session"), ["Worktree"]);
+        }
         fs::remove_dir_all(home).unwrap();
     }
 
@@ -1759,12 +1783,12 @@ mod tests {
         let mut store = Store::in_memory();
         let path = home.join("claude.jsonl");
         let mut mtime = UNIX_EPOCH;
+        let mut cursors = CursorMap::new();
         let mut write = |store: &mut Store, id: &str, turns: &[&str]| {
             let lines: String = turns.iter().map(|text| claude_msg(id, text) + "\n").collect();
             fs::write(&path, lines).unwrap();
             mtime += std::time::Duration::from_secs(1);
             File::open(&path).unwrap().set_modified(mtime).unwrap();
-            let mut cursors = store.load_all_cursors().unwrap();
             ingest_claude_file(store, &path, &mut cursors, &mut SyncStats::default()).unwrap();
             cursors[path.to_str().unwrap()].seq
         };
@@ -1792,7 +1816,8 @@ mod tests {
                 data.push('\n');
             }
             fs::write(&path, data).unwrap();
-            assert_eq!(sync_rollouts(&mut store, &home, &[], &["x1"]), 1);
+            let stats = sync_at(&mut store, std::slice::from_ref(&home), &home, &home.join("absent")).unwrap();
+            assert_eq!(stats.events_added, 1);
         }
         assert_eq!(contents(&store, "x1"), ["t0", "t1", "t2"]);
         fs::remove_dir_all(home).unwrap();

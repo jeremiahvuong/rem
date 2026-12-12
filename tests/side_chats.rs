@@ -251,23 +251,23 @@ fn replacement_aligned_at_the_old_newline_starts_at_zero() {
 }
 
 #[test]
-fn version_three_cursors_upgrade_without_replacing_events() {
-    let home = std::env::temp_dir().join(format!("rem-upgrade-{}", std::process::id()));
+fn cold_append_preserves_v3_schema_and_events() {
+    let home = std::env::temp_dir().join(format!("rem-v3-{}", std::process::id()));
     fs::create_dir_all(home.join("project")).unwrap();
     rollout(&home, "old", "project", &[("user", "Before")]);
     let db = sync(&home, "init");
-    db.execute_batch("DROP TRIGGER recheck_skipped_rollouts;
-                      ALTER TABLE ingest_cursors DROP COLUMN session_id;
-                      ALTER TABLE ingest_cursors DROP COLUMN fingerprint;
-                      PRAGMA user_version = 3;").unwrap();
-    let id = |db: &Connection| db.query_row("SELECT id FROM events WHERE seq = 0", [], |r| r.get::<_, i64>(0)).unwrap();
-    let original = id(&db);
+    let snapshot = |db: &Connection| {
+        let number = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(number("PRAGMA user_version"), 3);
+        assert_eq!(number("SELECT count(*) FROM pragma_table_info('ingest_cursors')"), 4);
+        (number("PRAGMA schema_version"), number("SELECT id FROM events WHERE seq = 0"))
+    };
+    let original = snapshot(&db);
     drop(db);
     rollout(&home, "old", "project", &[("assistant", "After")]);
     let db = sync(&home, "sync");
-    assert_eq!(id(&db), original);
+    assert_eq!(snapshot(&db), original);
     assert_eq!(read_session_contents(&db, "old"), ["Before", "After"]);
-    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
     drop(db);
     fs::remove_dir_all(home).unwrap();
 }

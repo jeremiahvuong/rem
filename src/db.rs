@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const MAX_EVENT_CHARS: usize = 32_768;
 const DEFAULT_READ_EVENTS: i64 = 21;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 3;
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -44,14 +44,16 @@ pub(crate) struct Cursor {
     pub offset: u64,
     pub mtime: i64,
     pub seq: i64,
-    pub session_id: Option<String>, // Codex, including skipped rollouts
-    pub fingerprint: Option<i64>,   // consumed JSONL bytes
+    // Process-local hints. Only offset, mtime and seq are stored in schema v3.
+    pub session_id: Option<String>,
+    pub fingerprint: Option<u64>,
 }
 
 pub struct Store {
     conn: Connection,
     db_path: PathBuf,
     ro_conn: Option<Connection>,
+    pub(crate) cursor_cache: Option<(i64, HashMap<String, Cursor>)>,
     pub(crate) last_t3_sync: Option<crate::t3::T3Cache>,
 }
 
@@ -148,6 +150,7 @@ impl Store {
             conn,
             db_path: db_path.to_path_buf(),
             ro_conn: None,
+            cursor_cache: None,
             last_t3_sync: None,
         };
         store.init_schema()?;
@@ -163,20 +166,16 @@ impl Store {
     }
 
     fn init_schema(&self) -> Result<(), String> {
-        let version = || {
-            self.conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
-                .map_err(|e| e.to_string())
-        };
-        if version()? >= SCHEMA_VERSION {
+        let ver: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if ver >= SCHEMA_VERSION {
             return Ok(());
         }
-        // Serialize upgrades across MCP and CLI processes. Recheck after acquiring the lock.
-        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| format!("begin schema upgrade failed: {e}"))?;
-        if version()? >= SCHEMA_VERSION {
-            return Ok(());
-        }
-        tx.execute_batch(
+
+        self.conn
+            .execute_batch(
                 "CREATE TABLE IF NOT EXISTS sessions (
                     session_id TEXT PRIMARY KEY,
                     thread_id  TEXT,
@@ -244,25 +243,24 @@ impl Store {
                 CREATE TABLE IF NOT EXISTS adopted_threads (
                     thread_id   TEXT PRIMARY KEY,
                     origin_root TEXT NOT NULL
-                );
-
-                ALTER TABLE ingest_cursors ADD COLUMN session_id TEXT;
-                ALTER TABLE ingest_cursors ADD COLUMN fingerprint INTEGER;
-                CREATE TRIGGER IF NOT EXISTS recheck_skipped_rollouts AFTER INSERT ON known_roots BEGIN
-                    UPDATE ingest_cursors SET mtime_ms = 0 WHERE next_seq = 0 AND session_id IS NOT NULL;
-                END;",
+                );",
             )
             .map_err(|e| format!("failed to initialize schema: {e}"))?;
 
         // Safe migration for DBs created before thread_id existed.
-        let _ = tx.execute("ALTER TABLE sessions ADD COLUMN thread_id TEXT", []);
-        tx.execute(
+        let _ = self
+            .conn
+            .execute("ALTER TABLE sessions ADD COLUMN thread_id TEXT", []);
+        self.conn
+            .execute(
                 "CREATE INDEX IF NOT EXISTS idx_sessions_thread ON sessions(thread_id)",
                 [],
             )
             .map_err(|e| format!("failed to create thread_id index: {e}"))?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| format!("commit schema upgrade failed: {e}"))
+        let _ = self
+            .conn
+            .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"));
+        Ok(())
     }
 
     pub fn record_and_load_roots(&mut self, current: &[PathBuf]) -> Vec<PathBuf> {
@@ -280,6 +278,7 @@ impl Store {
         // Only acquire a write lock when a genuinely new root appears.
         for r in current {
             if !all.contains(r) {
+                self.cursor_cache = None; // A skipped rollout may belong to the new root.
                 if let Ok(mut stmt) = self
                     .conn
                     .prepare_cached("INSERT OR IGNORE INTO known_roots (root) VALUES (?1)")
@@ -294,15 +293,14 @@ impl Store {
 
     pub fn load_all_cursors(&self) -> rusqlite::Result<HashMap<String, Cursor>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT file_path, byte_offset, mtime_ms, next_seq, session_id, fingerprint FROM ingest_cursors",
+            "SELECT file_path, byte_offset, mtime_ms, next_seq FROM ingest_cursors",
         )?;
         let rows = stmt.query_map([], |r| {
             let cursor = Cursor {
                 offset: r.get(1)?,
                 mtime: r.get(2)?,
                 seq: r.get(3)?,
-                session_id: r.get(4)?,
-                fingerprint: r.get(5)?,
+                ..Cursor::default()
             };
             Ok((r.get(0)?, cursor))
         })?;

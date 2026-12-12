@@ -1,4 +1,6 @@
-use crate::db::{now_ms, serialized_json_len, EventRecord, ReadOptions, Store, RESPONSE_BUDGET};
+use crate::db::{
+    now_ms, serialized_json_len, truncate_utf8, EventRecord, ReadOptions, Store, RESPONSE_BUDGET,
+};
 use crate::project::ProjectContext;
 use crate::sync::sync_project_transcripts;
 use serde::Serialize;
@@ -149,7 +151,8 @@ pub fn run_mcp_server() -> Result<(), String> {
                         "id": id,
                         "result": {
                             "isError": true,
-                            "content": [{ "type": "text", "text": msg }]
+                            // Setup errors can echo the caller's project path more than once.
+                            "content": [{ "type": "text", "text": truncate_utf8(&msg, 8192) }]
                         }
                     }),
                 }
@@ -471,10 +474,13 @@ fn dispatch_tool(
                 thread_id,
                 truncated: None,
             };
-            let envelope_bytes = serialized_json_len(&resp)? + READ_TAIL_RESERVE;
+            // Even an empty page echoes the ID. Only nonempty pages need pagination fields.
+            let remaining = RESPONSE_BUDGET
+                .checked_sub(serialized_json_len(&resp)?)
+                .ok_or("memory_read metadata exceeds the 256 KiB response budget")?;
             let opts = ReadOptions {
                 max_chars_per_event: explicit_cap,
-                max_bytes: Some(RESPONSE_BUDGET.saturating_sub(envelope_bytes)),
+                max_bytes: Some(remaining.saturating_sub(READ_TAIL_RESERVE)),
             };
             let page = if let Some(tid) = thread_id {
                 entry.store.read_thread(tid, start_seq, end_seq, opts, &roles)?
@@ -674,6 +680,14 @@ mod tests {
         let sql_err =
             call("memory_query", json!({"sql": "SELECT nope FROM sessions"})).unwrap_err();
         assert!(sql_err.contains("sessions("));
+
+        // SQLite includes the entire invalid path in the error, even for short SQL.
+        let sql = "SELECT json_extract('{}', replace(printf('%.*c', 100000, 'x'), 'x', '🦀'))";
+        let err = call("memory_query", json!({"sql": sql})).unwrap_err();
+        assert!(err.len() <= RESPONSE_BUDGET);
+        assert!(err.starts_with("SQL row error:"));
+        assert!(err.contains("[truncated"));
+        assert!(err.ends_with(SCHEMA_SUMMARY));
 
         // If the only matching session is the caller itself, branch_hid_matches stays quiet.
         let self_only: Value = serde_json::from_str(
@@ -954,6 +968,28 @@ mod tests {
                 .extend(extra.as_object().unwrap().clone());
             dispatch_tool(&mut cache, name, &args, None)
         };
+
+        // Empty pages still echo the ID. Count JSON escaping and allow an exact fit.
+        for key in ["session_id", "thread_id"] {
+            let overhead = call_raw("memory_read", json!({(key): ""})).unwrap().len();
+            let mut id = "x".repeat(RESPONSE_BUDGET - overhead);
+            let exact = call_raw("memory_read", json!({(key): id})).unwrap();
+            assert_eq!(exact.len(), RESPONSE_BUDGET);
+            if key == "thread_id" {
+                // The same metadata leaves no room for even a small matching event.
+                call_raw(
+                    "memory_append",
+                    json!({"session_id": "short", "thread_id": id, "content": "test"}),
+                )
+                .unwrap();
+                let err = call_raw("memory_read", json!({"thread_id": id})).unwrap_err();
+                assert!(err.contains(" 0 bytes available"));
+            }
+            id.pop();
+            id.push('"'); // One extra byte after escaping.
+            let result = call_raw("memory_read", json!({(key): id}));
+            assert!(matches!(result, Err(e) if e.contains("budget") && e.len() <= RESPONSE_BUDGET));
+        }
 
         // 1. Session read with sparse role filter + explicit end_seq hits 256 KiB budget and pages cleanly.
         let mut seen_seqs = Vec::new();

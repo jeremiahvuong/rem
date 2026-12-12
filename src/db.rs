@@ -770,7 +770,7 @@ fn collect_events(
             if next_used > budget {
                 if events.is_empty() {
                     return Err(format!(
-                        "first event ({ev_bytes} bytes) exceeds {RESPONSE_BUDGET}-byte response budget; pass a smaller max_chars_per_event"
+                        "first event needs {ev_bytes} bytes, with {budget} bytes available after reserving response metadata. Try a smaller max_chars_per_event or select specific fields with memory_query"
                     ));
                 }
                 return Ok((events, Some(ev.seq), true));
@@ -916,7 +916,8 @@ fn exec_read_only_query(conn: &Connection, sql: &str, max_rows: usize) -> Result
     })();
 
     conn.progress_handler(0, None::<fn() -> bool>);
-    res
+    // SQLite diagnostics can echo entire computed values. Leave room for the MCP schema hint.
+    res.map_err(|e| truncate_utf8(&e, 4096))
 }
 
 fn escape_fts_query(raw: &str, keep_ops: bool) -> String {
@@ -1552,7 +1553,7 @@ mod tests {
             .query_read_only("SELECT seq, content FROM events ORDER BY seq", 100)
             .unwrap();
         assert!(big.truncated);
-        assert!(big.rows.len() > 0 && big.rows.len() < 45);
+        assert!(!big.rows.is_empty() && big.rows.len() < 45);
         let serialized = serde_json::to_string(&serde_json::json!({
             "row_count": big.rows.len(),
             "rows": big.rows,

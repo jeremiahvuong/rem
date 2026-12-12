@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const MAX_EVENT_CHARS: usize = 32_768;
 const DEFAULT_READ_EVENTS: i64 = 21;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -226,6 +226,11 @@ impl Store {
                 CREATE TABLE IF NOT EXISTS adopted_threads (
                     thread_id   TEXT PRIMARY KEY,
                     origin_root TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS db_meta (
+                    key   TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
                 );",
             )
             .map_err(|e| format!("failed to initialize schema: {e}"))?;
@@ -246,31 +251,14 @@ impl Store {
         Ok(())
     }
 
-    pub fn record_and_load_roots(&mut self, current: &[PathBuf]) -> Vec<PathBuf> {
-        let mut all = Vec::new();
-        if let Ok(mut stmt) = self.conn.prepare_cached("SELECT root FROM known_roots") {
-            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-                for s in rows.flatten() {
-                    let p = PathBuf::from(s);
-                    if !all.contains(&p) {
-                        all.push(p);
-                    }
-                }
-            }
-        }
-        // Only acquire a write lock when a genuinely new root appears.
-        for r in current {
-            if !all.contains(r) {
-                if let Ok(mut stmt) = self
-                    .conn
-                    .prepare_cached("INSERT OR IGNORE INTO known_roots (root) VALUES (?1)")
-                {
-                    let _ = stmt.execute(params![r.to_string_lossy().as_ref()]);
-                }
-                all.push(r.clone());
-            }
-        }
-        all
+    pub fn bind_owner(&self, owner_key: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO db_meta (key, value) VALUES ('owner', ?1)",
+                params![owner_key],
+            )
+            .map_err(|e| format!("failed to bind db owner: {e}"))?;
+        verify_owner_conn(&self.conn, &self.db_path, owner_key)
     }
 
     pub fn load_all_cursors(&self) -> HashMap<String, (u64, i64, i64)> {
@@ -690,6 +678,92 @@ fn collect_events(
         .map_err(|e| format!("read row error: {e}"))
 }
 
+fn not_initialized_err(ctx: &crate::project::ProjectContext) -> String {
+    format!(
+        "rem is not initialized for {} (no db at {}). Run `rem init` in this project to enable shared memory.",
+        ctx.canonical_root.display(),
+        ctx.db_path.display()
+    )
+}
+
+fn read_owner_meta(conn: &Connection) -> Result<Option<String>, String> {
+    match conn.query_row(
+        "SELECT value FROM db_meta WHERE key = 'owner'",
+        [],
+        |r| r.get::<_, String>(0),
+    ) {
+        Ok(val) => Ok(Some(val)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+            if msg.contains("no such table") =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(format!("failed to read db owner metadata: {e}")),
+    }
+}
+
+fn verify_owner_conn(conn: &Connection, db_path: &Path, expected: &str) -> Result<(), String> {
+    match read_owner_meta(conn)? {
+        Some(ref actual) if actual == expected => Ok(()),
+        Some(actual) => Err(format!(
+            "override db {} belongs to a different project ({actual}), not {expected}",
+            db_path.display()
+        )),
+        None => Err(format!(
+            "override db {} is not bound to a project. Run `rem init` in this project to bind it.",
+            db_path.display()
+        )),
+    }
+}
+
+/// Open or create a project DB, binding `REM_DB_PATH` overrides atomically to `ctx.owner_key()`.
+pub fn open_or_init_verified(ctx: &crate::project::ProjectContext) -> Result<Store, String> {
+    if ctx.db_is_override && ctx.db_path.exists() {
+        // Reject already-bound foreign override DBs before opening writable or migrating schema.
+        if let Ok(ro) = open_read_only_conn(&ctx.db_path) {
+            let owner = ctx.owner_key();
+            if let Some(actual) = read_owner_meta(&ro)? {
+                if actual != owner {
+                    return Err(format!(
+                        "override db {} belongs to a different project ({actual}), not {owner}",
+                        ctx.db_path.display()
+                    ));
+                }
+            }
+        }
+    }
+    let store = Store::open(&ctx.db_path)?;
+    if ctx.db_is_override {
+        store.bind_owner(&ctx.owner_key())?;
+    }
+    Ok(store)
+}
+
+/// Open an already-initialized project DB, verifying `REM_DB_PATH` ownership read-only first.
+pub fn open_existing_verified(ctx: &crate::project::ProjectContext) -> Result<Store, String> {
+    if !ctx.db_path.exists() {
+        return Err(not_initialized_err(ctx));
+    }
+    if ctx.db_is_override {
+        let ro = open_read_only_conn(&ctx.db_path)?;
+        verify_owner_conn(&ro, &ctx.db_path, &ctx.owner_key())?;
+    }
+    Store::open(&ctx.db_path)
+}
+
+/// Open an already-initialized project DB strictly read-only, verifying `REM_DB_PATH` ownership.
+pub fn open_read_only_verified(ctx: &crate::project::ProjectContext) -> Result<Connection, String> {
+    if !ctx.db_path.exists() {
+        return Err(not_initialized_err(ctx));
+    }
+    let conn = open_read_only_conn(&ctx.db_path)?;
+    if ctx.db_is_override {
+        verify_owner_conn(&conn, &ctx.db_path, &ctx.owner_key())?;
+    }
+    Ok(conn)
+}
+
 fn open_read_only_conn(db_path: &Path) -> Result<Connection, String> {
     let conn = Connection::open_with_flags(
         db_path,
@@ -713,7 +787,11 @@ pub fn read_only_query(db_path: &Path, sql: &str, max_rows: usize) -> Result<Vec
     exec_read_only_query(&conn, sql, max_rows)
 }
 
-fn exec_read_only_query(conn: &Connection, sql: &str, max_rows: usize) -> Result<Vec<Value>, String> {
+pub(crate) fn exec_read_only_query(
+    conn: &Connection,
+    sql: &str,
+    max_rows: usize,
+) -> Result<Vec<Value>, String> {
     let trimmed = sql.trim();
     let upper = trimmed.to_ascii_uppercase();
     if !(upper.starts_with("SELECT") || upper.starts_with("WITH") || upper.starts_with("EXPLAIN")) {
@@ -1126,19 +1204,51 @@ mod tests {
     }
 
     #[test]
-    fn record_and_load_roots_sees_external_inserts() {
-        let path = env::temp_dir().join(format!("rem-roots-{}.db", now_ms()));
-        let mut s1 = Store::open(&path).unwrap();
-        let mut s2 = Store::open(&path).unwrap();
-        let r1 = PathBuf::from("/tmp/wt1");
-        let r2 = PathBuf::from("/tmp/wt2");
-        assert_eq!(s1.record_and_load_roots(&[r1.clone()]), vec![r1.clone()]);
-        s2.record_and_load_roots(&[r2.clone()]);
-        let loaded = s1.record_and_load_roots(&[r1.clone()]);
-        assert!(loaded.contains(&r1) && loaded.contains(&r2));
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    fn override_db_owner_binding_enforces_project_isolation_and_legacy_init() {
+        let base = env::temp_dir().join(format!("rem-owner-{}", now_ms()));
+        let (proj_a, proj_b) = (base.join("a"), base.join("b"));
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        let override_db = base.join("shared.db");
+
+        let mut ctx_a = crate::project::ProjectContext::resolve(Some(&proj_a)).unwrap();
+        ctx_a.db_path = override_db.clone();
+        ctx_a.db_is_override = true;
+
+        let mut ctx_b = crate::project::ProjectContext::resolve(Some(&proj_b)).unwrap();
+        ctx_b.db_path = override_db.clone();
+        ctx_b.db_is_override = true;
+
+        // Legacy v3 override DB without db_meta must be rejected on non-init opens without writes.
+        {
+            let legacy = Connection::open(&override_db).unwrap();
+            legacy
+                .execute_batch(
+                    "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, thread_id TEXT, agent TEXT NOT NULL, branch TEXT, git_sha TEXT, started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, title TEXT);
+                     PRAGMA user_version = 3;",
+                )
+                .unwrap();
+        }
+        assert!(open_existing_verified(&ctx_a).is_err());
+        assert!(open_read_only_verified(&ctx_a).is_err());
+        // Verify schema was not mutated on rejection.
+        let ver: i64 = Connection::open(&override_db)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 3);
+
+        // Explicit init binds the legacy override DB to project A.
+        let _store_a = open_or_init_verified(&ctx_a).unwrap();
+        assert!(open_existing_verified(&ctx_a).is_ok());
+        assert!(open_read_only_verified(&ctx_a).is_ok());
+
+        // Project B is rejected across init, open, and read-only open.
+        assert!(open_or_init_verified(&ctx_b).is_err());
+        assert!(open_existing_verified(&ctx_b).is_err());
+        assert!(open_read_only_verified(&ctx_b).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

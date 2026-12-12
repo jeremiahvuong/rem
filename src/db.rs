@@ -831,9 +831,7 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-// Match the same delimiters in plain text and JSON tool arguments, without
-// decoding or reserializing the surrounding text. Offsets stay in input bytes.
-fn next_byte(s: &[u8], i: usize) -> Option<(u8, usize)> {
+fn next_unescaped_byte(s: &[u8], i: usize) -> Option<(u8, usize)> {
     let b = *s.get(i)?;
     if b != b'\\' {
         return Some((b, i + 1));
@@ -850,7 +848,7 @@ fn next_byte(s: &[u8], i: usize) -> Option<(u8, usize)> {
 }
 
 fn scan(s: &[u8], mut i: usize, accept: impl Fn(u8) -> bool) -> usize {
-    while let Some((b, next)) = next_byte(s, i) {
+    while let Some((b, next)) = next_unescaped_byte(s, i) {
         if !accept(b) {
             break;
         }
@@ -867,12 +865,11 @@ fn base64_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')
 }
 
-// Leave sentence-ending periods in the surrounding text.
-fn value_range(s: &[u8], start: usize, mut end: usize, min: usize) -> Option<(usize, usize)> {
+fn secret_value_range(s: &[u8], start: usize, mut end: usize, min_len: usize) -> Option<(usize, usize)> {
     while end > start && s[end - 1] == b'.' {
         end -= 1;
     }
-    (end - start >= min && &s[start..end] != b"[REDACTED]").then_some((start, end))
+    (end - start >= min_len && &s[start..end] != b"[REDACTED]").then_some((start, end))
 }
 
 #[inline]
@@ -889,7 +886,7 @@ fn token_range(s: &[u8]) -> Option<(usize, usize)> {
         if body == start {
             return None;
         }
-        return value_range(s, start, scan(s, body, |b| b == b'='), 16);
+        return secret_value_range(s, start, scan(s, body, |b| b == b'='), 16);
     }
     if s.starts_with(b"ASIA") {
         let id = s.get(4..20)?;
@@ -897,7 +894,6 @@ fn token_range(s: &[u8]) -> Option<(usize, usize)> {
             && s.get(20).is_none_or(|&b| !is_word_byte(b)))
         .then_some((4, 20));
     }
-    // Try longer prefixes first, still allowing a short sk-proj- suffix to match sk-.
     let prefixes: &[&[u8]] = match s[0] {
         b's' => &[b"sk-proj-", b"sk-ant-", b"sk_live_", b"sk-"],
         b'g' => &[b"github_pat_", b"glpat-", b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_"],
@@ -922,17 +918,16 @@ fn query_range(s: &[u8]) -> Option<(usize, usize)> {
     if !s.get(key)?.is_ascii_alphabetic() {
         return None;
     }
-    // Normalize only the parameter name. Query values can contain punctuation.
-    let mut name = [0; 32];
-    let eq = key + s[key..].iter().take(name.len() + 1).position(|&b| b == b'=')?;
-    let mut n = 0;
+    let mut normalized = [0; 32];
+    let eq = key + s[key..].iter().take(normalized.len() + 1).position(|&b| b == b'=')?;
+    let mut name_len = 0;
     for &b in &s[key..eq] {
         if !matches!(b, b'-' | b'_') {
-            name[n] = b.to_ascii_lowercase();
-            n += 1;
+            normalized[name_len] = b.to_ascii_lowercase();
+            name_len += 1;
         }
     }
-    let min = match &name[..n] {
+    let min_len = match &normalized[..name_len] {
         b"xamzsignature" | b"xamzsecuritytoken" | b"xamzcredential" | b"xgoogsignature"
         | b"xgoogcredential" | b"clientsecret" | b"apisecret" | b"secretkey" | b"privatekey" => 1,
         b"apikey" | b"accesstoken" | b"refreshtoken" | b"authtoken" | b"sig" | b"signature" => 8,
@@ -941,20 +936,19 @@ fn query_range(s: &[u8]) -> Option<(usize, usize)> {
         _ => return None,
     };
     let start = eq + 1;
-    // Leave the whole PEM header for the key scanner.
     if s[start..].starts_with(PEM_BEGIN) || s[start..].starts_with(PEM_MARKER.as_bytes()) {
         return None;
     }
     let end = scan(s, start, |b| {
         !b.is_ascii_whitespace() && !matches!(b, b'&' | b'#' | b'"' | b'\'' | b'\\' | b'<' | b'>' | b'`')
     });
-    value_range(s, start, end, min)
+    secret_value_range(s, start, end, min_len)
 }
 
 fn newline(s: &[u8], i: usize) -> Option<usize> {
-    match next_byte(s, i)? {
+    match next_unescaped_byte(s, i)? {
         (b'\n', j) => Some(j),
-        (b'\r', j) => match next_byte(s, j) {
+        (b'\r', j) => match next_unescaped_byte(s, j) {
             Some((b'\n', k)) => Some(k),
             _ => Some(j),
         },
@@ -982,7 +976,6 @@ fn pem_end(s: &[u8]) -> Option<usize> {
     let start = scan(s, header, horizontal);
     let inline = newline(s, start).is_none();
 
-    // A matched key can exceed the event cap. Stop at the next block or JSON field.
     for i in start..s.len() {
         match s[i] {
             b'"' => break,
@@ -1000,8 +993,6 @@ fn pem_end(s: &[u8]) -> Option<usize> {
     Some(partial_pem_end(s, header))
 }
 
-// No footer. Consume optional PEM metadata and contiguous base64 lines only.
-// A pasted fragment may end in an ellipsis, a JSON quote or a short final line.
 fn partial_pem_end(s: &[u8], mut end: usize) -> usize {
     const HEADERS: &[&[u8]] =
         &[b"Proc-Type:", b"DEK-Info:", b"Version:", b"Comment:", b"MessageID:", b"Hash:", b"Charset:"];
@@ -1011,7 +1002,7 @@ fn partial_pem_end(s: &[u8], mut end: usize) -> usize {
         pos = scan(s, end, |b| b.is_ascii_whitespace());
     }
 
-    let first = pos;
+    let body_start = pos;
     loop {
         let data = scan(s, pos, base64_byte);
         if data == pos {
@@ -1025,16 +1016,16 @@ fn partial_pem_end(s: &[u8], mut end: usize) -> usize {
         let tail = scan(s, padded, horizontal);
         let next = newline(s, tail);
         let complete_line = next.is_some() || matches!(s.get(tail), None | Some(b'"' | b'\\'));
-        let fragment = (len >= 4 && padded > data) || (pos != first && complete_line);
-        if len < 16 && !fragment {
+        let is_key_fragment = (len >= 4 && padded > data) || (pos != body_start && complete_line);
+        if len < 16 && !is_key_fragment {
             break;
         }
         end = padded;
         let Some(next) = next else { break };
         pos = scan(s, next, horizontal);
-        // An armored PGP key can have a final checksum line.
-        if s.get(pos) == Some(&b'=') && scan(s, pos + 1, base64_byte) == pos + 5 {
-            return pos + 5;
+        let pgp_checksum_end = pos + 5;
+        if s.get(pos) == Some(&b'=') && scan(s, pos + 1, base64_byte) == pgp_checksum_end {
+            return pgp_checksum_end;
         }
         if padded > data || len < 16 {
             break;
@@ -1043,7 +1034,6 @@ fn partial_pem_end(s: &[u8], mut end: usize) -> usize {
     end
 }
 
-/// Borrow clean text and allocate the output only on the first match.
 pub(crate) fn redact_secrets(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
     let mut out = String::new();

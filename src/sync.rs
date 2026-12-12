@@ -412,7 +412,7 @@ fn ingest_claude_file(
     }
 }
 
-pub(crate) type ExtractedEvent = (String, Option<String>, String, Option<String>); // role, tool, text, files
+pub(crate) type ExtractedEvent = (String, Option<String>, String, Option<String>);
 
 /// Splits a Claude message into events. User text is cleaned (T3 wrappers, handoff replay) *before*
 /// attachment markers are added, so markers are never stripped and never lead a title. Markers trail
@@ -1114,7 +1114,6 @@ pub(crate) fn clean_user_prompt(text: &str) -> (String, Option<String>) {
     (inner.to_string(), thread_id)
 }
 
-// Only user text can supply an automatic title, never a tool result.
 pub(crate) fn user_title(events: &[ExtractedEvent]) -> Option<String> {
     let (_, _, text, _) = events.iter().find(|(role, ..)| role == "user")?;
     let title = first_line_title(text);
@@ -1384,7 +1383,7 @@ mod tests {
     }
 
     #[test]
-    fn first_line_title_skips_markup_and_truncates() {
+    fn first_line_title_skips_markup_and_redacts_before_truncating() {
         assert_eq!(first_line_title("\n<system>\n  Hello"), "Hello");
         assert_eq!(first_line_title(&"b".repeat(100)), "b".repeat(100));
         assert_eq!(
@@ -1392,7 +1391,6 @@ mod tests {
             format!("{}...", "a".repeat(100))
         );
         assert_eq!(first_line_title(""), "");
-        // A secret straddling the title limit must be redacted before truncation.
         let prefix = "a".repeat(81);
         let title = first_line_title(&format!("{prefix} sk-proj-ABCDEFGHIJKLMNOPQRSTUV"));
         assert_eq!(title, format!("{prefix} sk-proj-[REDACTED]"));

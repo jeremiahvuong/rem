@@ -3,18 +3,25 @@ use crate::db::{
     Store,
 };
 use crate::project::ProjectContext;
+use crate::remote;
 use crate::sync::sync_project_transcripts;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 const SYNC_DEBOUNCE: Duration = Duration::from_millis(1500);
+const BG_TICK: Duration = Duration::from_secs(45);
+const BG_PULL_INTERVAL: Duration = Duration::from_secs(180);
+const BG_NET_TIMEOUT: Duration = Duration::from_secs(15);
+const BG_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Newest first; an unsupported request gets the newest.
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
-const SCHEMA_SUMMARY: &str = "Tables: sessions(session_id, thread_id, agent, branch, git_sha, started_at, updated_at, title), events(id, session_id, seq, ts, role, tool_name, content, files_touched), events_fts(content, files_touched), adopted_threads(thread_id, origin_root).";
+const SCHEMA_SUMMARY: &str = "Tables: sessions(session_id, thread_id, agent, branch, git_sha, started_at, updated_at, title, machine_id), events(id, session_id, seq, ts, role, tool_name, content, files_touched), events_fts(content, files_touched), adopted_threads(thread_id, origin_root).";
 
 const SERVER_INSTRUCTIONS: &str = "\
 Full-text recall over this project's past sessions: Claude Code, Codex, Antigravity, git worktrees, and T3 threads it launched in other folders. \
@@ -29,6 +36,7 @@ struct McpServer {
     store: Option<Store>,
     ro_conn: Option<Connection>,
     last_sync: Option<Instant>,
+    worker: Option<RemoteWorker>,
 }
 
 impl McpServer {
@@ -38,6 +46,14 @@ impl McpServer {
             store: None,
             ro_conn: None,
             last_sync: None,
+            worker: None,
+        }
+    }
+
+    fn wake(&mut self, msg: WorkerMsg) {
+        if self.ctx.is_git() && (self.worker.is_some() || remote::target().is_some()) {
+            let worker = self.worker.get_or_insert_with(|| RemoteWorker::start(self.ctx.clone()));
+            let _ = worker.tx.send(msg);
         }
     }
 
@@ -100,6 +116,139 @@ enum SyncMode {
     Skip,
     Debounced,
     Force,
+}
+
+enum WorkerMsg {
+    Pull,
+    Push,
+    Shutdown,
+}
+
+#[cfg(unix)]
+type DbIdentity = (u64, u64);
+#[cfg(not(unix))]
+type DbIdentity = std::time::SystemTime;
+
+#[derive(Default)]
+struct TrackedRemote {
+    store: Option<(Option<DbIdentity>, Store)>,
+    last_pull: Option<Instant>,
+    retry_at: Option<Instant>,
+    failures: u32,
+    pull: bool,
+    push: bool,
+}
+
+impl TrackedRemote {
+    fn run(&mut self, ctx: &mut ProjectContext, tick: bool, closing: bool) {
+        if self.retry_at.is_some_and(|until| until > Instant::now()) {
+            return;
+        }
+        let periodic = self.retry_at.take().is_some() || tick;
+        let pull = (std::mem::take(&mut self.pull) || periodic)
+            && self.last_pull.is_none_or(|t| t.elapsed() >= BG_PULL_INTERVAL);
+        let push = std::mem::take(&mut self.push) || periodic || closing;
+        if !pull && !push {
+            return;
+        }
+        let Some(remote) = remote::Remote::configured(ctx, BG_NET_TIMEOUT) else {
+            self.store = None;
+            self.last_pull = Some(Instant::now());
+            return;
+        };
+        let Ok(meta) = ctx.db_path.metadata() else {
+            self.store = None;
+            return;
+        };
+        // Reuse the T3 scan cache, but reopen a database replaced at the same path.
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            Some((meta.dev(), meta.ino()))
+        };
+        #[cfg(not(unix))]
+        let identity = meta.created().ok();
+        if identity.is_none() || self.store.as_ref().is_none_or(|(stamp, _)| *stamp != identity) {
+            self.store = open_existing_verified(ctx).ok().map(|s| (identity, s));
+        }
+        let Some((_, store)) = &mut self.store else { return };
+        let _ = sync_project_transcripts(store, ctx);
+        match remote.sync(store, pull) {
+            Ok(stats) if stats.busy => {
+                self.retry_at = Some(Instant::now() + Duration::from_millis(500));
+            }
+            Ok(_) => {
+                self.failures = 0;
+                if pull {
+                    self.last_pull = Some(Instant::now());
+                }
+            }
+            Err(_) => {
+                let secs = (30u64 << self.failures.min(4)).min(300);
+                self.failures = self.failures.saturating_add(1);
+                self.retry_at = Some(Instant::now() + Duration::from_secs(secs));
+            }
+        }
+    }
+}
+
+struct RemoteWorker {
+    tx: mpsc::Sender<WorkerMsg>,
+    done: mpsc::Receiver<()>,
+}
+
+impl RemoteWorker {
+    fn start(ctx: ProjectContext) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        thread::spawn(move || {
+            run_remote_worker(ctx, rx);
+            let _ = finished.send(());
+        });
+        Self { tx, done }
+    }
+}
+
+impl Drop for RemoteWorker {
+    fn drop(&mut self) {
+        // One budget for queued work, any in-flight Git command and the final flush.
+        let _ = remote::SHUTDOWN_DEADLINE.set(Instant::now() + BG_SHUTDOWN_TIMEOUT);
+        let _ = self.tx.send(WorkerMsg::Shutdown);
+        let _ = self.done.recv_timeout(BG_SHUTDOWN_TIMEOUT);
+    }
+}
+
+// Each server is pinned to one project. Never derive the worker's scope from tool arguments.
+fn run_remote_worker(mut ctx: ProjectContext, rx: mpsc::Receiver<WorkerMsg>) {
+    let mut task = TrackedRemote::default();
+    let mut next_tick = Instant::now() + BG_TICK;
+    let mut closing = false;
+    loop {
+        let next = task.retry_at.unwrap_or(next_tick).min(next_tick);
+        let msg = rx.recv_timeout(next.saturating_duration_since(Instant::now()));
+        if matches!(msg, Err(RecvTimeoutError::Disconnected)) {
+            return;
+        }
+        for msg in msg.into_iter().chain(rx.try_iter()) {
+            match msg {
+                WorkerMsg::Pull => task.pull = true,
+                WorkerMsg::Push => task.push = true,
+                WorkerMsg::Shutdown => closing = true,
+            }
+        }
+        if remote::shutdown_due() {
+            return;
+        }
+        let tick = Instant::now() >= next_tick;
+        if tick {
+            next_tick = Instant::now() + BG_TICK;
+        }
+        task.run(&mut ctx, tick, closing);
+        // A busy peer may have taken its snapshot just before our last append.
+        if closing && task.retry_at.zip(remote::SHUTDOWN_DEADLINE.get()).is_none_or(|(retry, end)| retry >= *end) {
+            return;
+        }
+    }
 }
 
 pub fn run_mcp_server() -> Result<(), String> {
@@ -184,7 +333,17 @@ pub fn run_mcp_server() -> Result<(), String> {
                 let result = server
                     .as_mut()
                     .map_err(|e| e.clone())
-                    .and_then(|s| dispatch_tool(s, name, &args, caller.as_deref()));
+                    .and_then(|s| {
+                        let payload = dispatch_tool(s, name, &args, caller.as_deref())?;
+                        // A read-only SQL request must never open a writer or run a migration.
+                        match name {
+                            "memory_query" => {}
+                            "memory_append" => s.wake(WorkerMsg::Push),
+                            _ if args.get("sync") != Some(&Value::Bool(false)) => s.wake(WorkerMsg::Pull),
+                            _ => {}
+                        }
+                        Ok(payload)
+                    });
                 match result {
                     Ok(payload) => json!({
                         "jsonrpc": "2.0",
@@ -518,16 +677,16 @@ fn dispatch_tool(
             let agent = args.get("agent").and_then(Value::as_str).unwrap_or("agent");
             let title = args.get("title").and_then(Value::as_str);
             let ts = now_ms();
-            let day_bucket = ts / 86_400_000;
-            let default_sid = format!(
-                "manual-{}-{}",
+            // Serialize ownership and append with incoming peer imports.
+            let tx = rusqlite::Transaction::new_unchecked(
+                store.conn(), rusqlite::TransactionBehavior::Immediate,
+            ).map_err(|e| format!("failed to begin append: {e}"))?;
+            let (session_id, inherited) = store.append_target(
+                args.get("session_id").and_then(Value::as_str),
                 ctx.branch.as_deref().unwrap_or("local"),
-                day_bucket
-            );
-            let session_id = args
-                .get("session_id")
-                .and_then(Value::as_str)
-                .unwrap_or(&default_sid);
+                ts / 86_400_000,
+            )?;
+            let thread_id = args.get("thread_id").and_then(Value::as_str).or(inherited.as_deref());
 
             let files_joined = args
                 .get("files_touched")
@@ -541,8 +700,8 @@ fn dispatch_tool(
                 .filter(|s| !s.is_empty());
 
             store.upsert_session(
-                session_id,
-                args.get("thread_id").and_then(Value::as_str),
+                &session_id,
+                thread_id,
                 agent,
                 ctx.branch.as_deref(),
                 ctx.git_sha.as_deref(),
@@ -551,7 +710,7 @@ fn dispatch_tool(
                 title.is_some(),
             )?;
             let seq = store.append_event(
-                session_id,
+                &session_id,
                 None,
                 ts,
                 role,
@@ -559,6 +718,7 @@ fn dispatch_tool(
                 content,
                 files_joined.as_deref(),
             )?;
+            tx.commit().map_err(|e| format!("failed to commit append: {e}"))?;
 
             let out = json!({
                 "ok": true,
@@ -938,5 +1098,58 @@ mod tests {
             3
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn memory_append_avoids_remote_session_seq_collision() {
+        let dir = env::temp_dir().join(format!("rem-mcp-append-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("rem.db")).unwrap();
+        store.conn().execute_batch(
+            "INSERT INTO sessions (session_id, thread_id, agent, started_at, updated_at, machine_id)
+             VALUES ('remote-sess', 'shared-thread', 'claude-code', 1000, 1000, 'other-machine-xyz');
+             INSERT INTO events (session_id, seq, ts, role, content, is_remote)
+             VALUES ('remote-sess', 0, 1001, 'assistant', 'from peer', 1);"
+        ).unwrap();
+
+        let mut ctx = ProjectContext::resolve(Some(&dir)).unwrap();
+        ctx.db_path = dir.join("rem.db");
+        let mut server = McpServer::new(ctx);
+        server.store = Some(store);
+        let dir_s = dir.to_string_lossy().to_string();
+
+        // Targeting a remote-owned session redirects to `<sid>:append:<short_id>` and inherits thread_id.
+        let res: Value = serde_json::from_str(
+            &dispatch_tool(
+                &mut server,
+                "memory_append",
+                &json!({
+                    "project_dir": dir_s,
+                    "session_id": "remote-sess",
+                    "role": "decision",
+                    "content": "local follow-up decision"
+                }),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let written_sid = res["session_id"].as_str().unwrap();
+        assert!(written_sid.starts_with("remote-sess:append:"), "got {written_sid}");
+
+        // Thread read chronologically stitches both the peer's turn and our appended decision.
+        let page: Value = serde_json::from_str(
+            &dispatch_tool(
+                &mut server,
+                "memory_read",
+                &json!({"project_dir": dir_s, "sync": false, "thread_id": "shared-thread"}),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(page["events"].as_array().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,6 +2,7 @@
 name = "rem"
 version = "1.2.0"
 edition = "2021"
+rust-version = "1.89"
 description = "Thin, low-latency SQLite WAL + FTS5 pooled project memory MCP server for coding agents"
 repository = "https://github.com/jeremiahvuong/rem"
 

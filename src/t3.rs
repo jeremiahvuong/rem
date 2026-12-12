@@ -126,7 +126,7 @@ pub(crate) fn active_session(path: &Path, thread: &str) -> Option<String> {
 fn try_fill(store: &mut Store, t3: &Connection) -> Option<usize> {
     let current: HashMap<String, Option<String>> = store
         .conn()
-        .prepare_cached("SELECT session_id, thread_id FROM sessions")
+        .prepare_cached("SELECT session_id, thread_id FROM sessions WHERE machine_id IS NULL")
         .ok()?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .ok()?
@@ -136,6 +136,13 @@ fn try_fill(store: &mut Store, t3: &Connection) -> Option<usize> {
         return Some(0);
     }
 
+    // A peer may already own the native ID. T3 still identifies our local
+    // transcript by that ID, even when its turns went to a local fork.
+    let forks: HashMap<_, _> = current.keys().filter_map(|id| {
+        let (native, suffix) = id.rsplit_once(":local:")?;
+        (suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) && !current.contains_key(native))
+            .then_some((native, id))
+    }).collect();
     let pairs: Vec<(String, String)> = t3
         .prepare(
             "SELECT json_extract(payload_json, '$.nativeThreadRef.nativeId'), thread_id
@@ -146,6 +153,7 @@ fn try_fill(store: &mut Store, t3: &Connection) -> Option<usize> {
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         .ok()?
         .flatten()
+        .map(|(n, t)| (forks.get(n.as_str()).map_or(n, |id| (*id).clone()), t))
         .filter(|(n, t)| {
             !t.is_empty() && current.get(n).is_some_and(|cur| cur.as_deref() != Some(t.as_str()))
         })
@@ -163,8 +171,9 @@ fn try_adopt(
             .query_map([], |r| r.get(0)).ok()?
             .collect::<rusqlite::Result<HashSet<String>>>().ok()
     };
-    let mut ours = ids("SELECT DISTINCT thread_id FROM sessions WHERE thread_id IS NOT NULL")?;
-    let adopted = ids("SELECT thread_id FROM adopted_threads")?;
+    // Peer labels are searchable, but only local evidence authorizes reading another project.
+    let mut ours = ids("SELECT DISTINCT thread_id FROM sessions WHERE machine_id IS NULL AND thread_id IS NOT NULL")?;
+    let adopted = ids("SELECT thread_id FROM adopted_threads WHERE is_remote = 0")?;
     ours.extend(adopted.iter().cloned());
     if ours.is_empty() {
         return Some(0);
@@ -198,7 +207,9 @@ fn try_adopt(
         .collect();
     write_pairs(
         store,
-        "INSERT OR IGNORE INTO adopted_threads (thread_id, origin_root) VALUES (?1, ?2)",
+        "INSERT INTO adopted_threads (thread_id, origin_root) VALUES (?1, ?2)
+         ON CONFLICT(thread_id) DO UPDATE SET origin_root = excluded.origin_root, is_remote = 0
+         WHERE adopted_threads.is_remote = 1",
         &new,
     )
 }
@@ -206,7 +217,7 @@ fn try_adopt(
 fn try_adopted_sessions(store: &Store, state_db: &Path) -> Option<Adopted> {
     let threads: Vec<(String, String)> = store
         .conn()
-        .prepare_cached("SELECT thread_id, origin_root FROM adopted_threads")
+        .prepare_cached("SELECT thread_id, origin_root FROM adopted_threads WHERE is_remote = 0")
         .ok()?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .ok()?
@@ -397,6 +408,16 @@ mod tests {
 
         // Idempotent second pass.
         assert_eq!(try_fill(&mut store, &t3), Some(0));
+        // Imported first, then ingested locally under the same native ID.
+        store.conn().execute("UPDATE sessions SET machine_id='peer', thread_id='peer-thread' WHERE session_id='s1'", []).unwrap();
+        store.upsert_session("s1", None, "codex", None, None, 2, None, false).unwrap();
+        assert_eq!(try_fill(&mut store, &t3), Some(1));
+        let threads: (String, String) = store.conn().query_row(
+            "SELECT p.thread_id, l.thread_id FROM sessions p, sessions l
+             WHERE p.session_id = 's1' AND l.session_id GLOB 's1:local:*'",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(threads, ("peer-thread".into(), "thread-a".into()));
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -454,6 +475,13 @@ mod tests {
         let t3 = open_foreign(&state).unwrap();
         let ctx = crate::project::ProjectContext::resolve(Some(&proj)).unwrap();
         let mut matcher = ProjectMatcher::new(&ctx);
+        // Synced labels alone do not authorize local reads. A local sender can
+        // independently establish the link to 'launched', but not 'typed'.
+        store.conn().execute_batch(
+            "INSERT INTO adopted_threads (thread_id, origin_root, is_remote)
+             VALUES ('launched', '/peer/blog', 1), ('typed', '/peer/private', 1)"
+        ).unwrap();
+        assert!(try_adopted_sessions(&store, &state).is_none());
         assert_eq!(try_adopt(&mut store, &t3, &mut matcher), Some(2));
         assert_eq!(try_adopt(&mut store, &t3, &mut matcher), Some(1));
         assert_eq!(try_adopt(&mut store, &t3, &mut matcher), Some(0));

@@ -880,8 +880,8 @@ mod tests {
                 "session_id": "s", "content": concat!(
                     "Uploaded with Bearer abcde12345fghij.\n",
                     "1\t-----BEGIN PRIVATE KEY-----\n2\tnumbereddummykeyfixture\n",
-                    "-----BEGIN PGP PRIVATE KEY BLOCK-----\nComment: Bob\", key\n\n",
-                    "pgpdummykeyfixture\n-----END PGP PRIVATE KEY BLOCK-----\nNext step"
+                    r#"curl -d '{"first":1,"key":"-----BEGIN PGP PRIVATE KEY BLOCK-----\n"#,
+                    r#"Comment: users'"'"', 2025\n\npgpdummykeyfixture\n-----END PGP PRIVATE KEY BLOCK-----","next":2}'"#
                 ),
                 "title": "Upload sk-proj-titlecanary123456",
                 "files_touched": ["src/upload.rs", r"https://x.test/?client_secret=foo!filecanary\u003dhiddenurlfixture\u0026ok=1"]
@@ -889,10 +889,13 @@ mod tests {
         );
         let sql = "SELECT content, files_touched FROM events";
         let row = &call("memory_query", json!({"sql": sql}))["rows"][0];
-        assert_eq!(row["content"], "Uploaded with Bearer [REDACTED]\n1\t[PRIVATE KEY REDACTED]\n[PRIVATE KEY REDACTED]\nNext step");
+        assert_eq!(row["content"], concat!(
+            "Uploaded with Bearer [REDACTED]\n1\t[PRIVATE KEY REDACTED]\n",
+            r#"curl -d '{"first":1,"key":"[PRIVATE KEY REDACTED]","next":2}'"#
+        ));
         assert_eq!(row["files_touched"], r"src/upload.rs https://x.test/?client_secret=[REDACTED]\u0026ok=1");
         let fts = "SELECT count(*) AS n FROM events_fts WHERE events_fts MATCH
-                   'abcde12345fghij OR numbereddummykeyfixture OR pgpdummykeyfixture OR filecanary OR u003dhiddenurlfixture'";
+                   'abcde12345fghij OR numbereddummykeyfixture OR npgpdummykeyfixture OR filecanary OR u003dhiddenurlfixture'";
         assert_eq!(call("memory_query", json!({"sql": fts}))["rows"][0]["n"], 0);
         let hits = call("memory_search", json!({"query": "upload"}));
         assert_eq!(hits["hits"][0]["title"], "Upload sk-proj-[REDACTED]");

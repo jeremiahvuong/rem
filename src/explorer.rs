@@ -173,7 +173,7 @@ fn handle_connection(
         ("POST", "/api/sync") => match sync_project_transcripts(store, ctx) {
             Ok(stats) => {
                 let remote_stats = match remote::sync_remote(store, ctx, Duration::from_secs(15)) {
-                    Ok(stats) => stats,
+                    Ok(stats) => stats.unwrap_or_default(),
                     Err(e) => return write_json(&mut stream, "502 Bad Gateway", &json!({ "error": e })),
                 };
                 write_json(

@@ -76,7 +76,7 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
     let mut ctx = ProjectContext::resolve(dir.as_deref())?;
     let mut store = Store::open(&ctx.db_path)?;
     let sync_stats = sync_project_transcripts(&mut store, &mut ctx)?;
-    let remote_res = remote::target().map(|_| remote::sync_remote(&store, &ctx, CLI_REMOTE_TIMEOUT));
+    let remote_res = remote::sync_remote(&store, &ctx, CLI_REMOTE_TIMEOUT);
     let db_stats = store.stats()?;
 
     println!("Initialized rem memory pool:");
@@ -88,13 +88,13 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
         sync_stats.files_ingested, sync_stats.events_added, db_stats.sessions, db_stats.events
     );
     match remote_res {
-        Some(Ok(rs)) if rs.busy => println!("  remote       : another sync is in progress"),
-        Some(Ok(rs)) => println!(
+        Ok(Some(rs)) if rs.busy => println!("  remote       : another sync is in progress"),
+        Ok(Some(rs)) => println!(
             "  remote       : imported {} events ({} peers), exported {} events",
             rs.imported_events, rs.peers_synced, rs.exported_events
         ),
-        Some(Err(e)) => eprintln!("rem remote warning: {e}"),
-        None => {}
+        Err(e) => eprintln!("rem remote warning: {e}"),
+        Ok(None) => {}
     }
 
     Ok(())
@@ -124,8 +124,7 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
         stats.files_ingested,
         stats.events_added
     );
-    if remote::target().is_some() {
-        let rs = remote::sync_remote(&store, &ctx, CLI_REMOTE_TIMEOUT)?;
+    if let Some(rs) = remote::sync_remote(&store, &ctx, CLI_REMOTE_TIMEOUT)? {
         if rs.busy {
             return Err("another remote sync is in progress, retry when it finishes".into());
         }
@@ -189,7 +188,6 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
     }
     let store = Store::open(&ctx.db_path)?;
     let stats = store.stats()?;
-    let rstatus = remote::status(&store, &ctx)?;
     let size_bytes = fs::metadata(&ctx.db_path).map(|m| m.len()).unwrap_or(0);
     println!("initialized  : true");
     println!("db_path      : {}", ctx.db_path.display());
@@ -200,17 +198,5 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
     println!("sessions     : {}", stats.sessions);
     println!("events       : {}", stats.events);
     println!("cursors      : {}", stats.cursors);
-    if let Some(target) = rstatus.target {
-        println!("remote       : {target}");
-        println!("project_key  : {}", rstatus.project_key.as_deref().unwrap_or("- (no git remote; not synced)"));
-        println!("replica_id   : {} (exported {} events)", rstatus.replica_id, rstatus.export_seq);
-        for p in &rstatus.peers {
-            let label = p.label.as_deref().map(|l| format!(" ({l})")).unwrap_or_default();
-            println!("  peer       : {}{label}, {} events", p.replica_id, p.last_event_id);
-        }
-        if let Some(err) = rstatus.last_error {
-            println!("last_error   : {err}");
-        }
-    }
-    Ok(())
+    remote::print_status(&store, &ctx)
 }

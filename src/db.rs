@@ -46,12 +46,6 @@ pub struct Store {
     pub(crate) last_t3_sync: Option<crate::t3::SyncStamp>,
 }
 
-pub(crate) enum Import {
-    Inserted,
-    Duplicate,
-    Conflict,
-}
-
 #[derive(Debug, Serialize)]
 pub struct SessionSummary {
     pub session_id: String,
@@ -146,6 +140,10 @@ impl Store {
         };
         store.init_schema()?;
         Ok(store)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.db_path
     }
 
     pub fn conn(&self) -> &Connection {
@@ -299,7 +297,6 @@ impl Store {
         // Older errors could contain credentials from the Git command line.
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_sessions_thread ON sessions(thread_id);
-             CREATE INDEX IF NOT EXISTS idx_events_local ON events(id) WHERE is_remote = 0;
              UPDATE remote_state SET replica_id = COALESCE(replica_id, lower(hex(randomblob(8)))),
                                      last_error = NULL WHERE id = 1;
              UPDATE remote_state SET legacy_suffix = substr(replica_id, 1, 8) WHERE legacy_suffix IS NULL;",
@@ -410,127 +407,26 @@ impl Store {
         Ok(())
     }
 
-    /// Only the owning replica can correct a non-null handoff ID after T3 resolves a fork.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn merge_remote_session(
-        &self,
-        session_id: &str,
-        thread_id: Option<&str>,
-        agent: &str,
-        branch: Option<&str>,
-        git_sha: Option<&str>,
-        started_at: i64,
-        updated_at: i64,
-        title: Option<&str>,
-        title_custom: bool,
-        machine_id: Option<&str>,
-    ) -> Result<(), String> {
-        let redacted_title = title.map(redact_secrets_cow);
-        let custom_flag: i64 = if title_custom && redacted_title.is_some() { 1 } else { 0 };
-        let mut stmt = self
-            .conn
-            .prepare_cached(
-                "INSERT INTO sessions (
-                     session_id, thread_id, agent, branch, git_sha,
-                     started_at, updated_at, title, machine_id, title_custom
-                 )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                 ON CONFLICT(session_id) DO UPDATE SET
-                    agent = CASE WHEN sessions.agent = 'remote' THEN excluded.agent ELSE sessions.agent END,
-                    thread_id = COALESCE(excluded.thread_id, sessions.thread_id),
-                    branch = CASE WHEN excluded.updated_at >= sessions.updated_at
-                                  THEN COALESCE(excluded.branch, sessions.branch)
-                                  ELSE COALESCE(sessions.branch, excluded.branch) END,
-                    git_sha = CASE WHEN excluded.updated_at >= sessions.updated_at
-                                   THEN COALESCE(excluded.git_sha, sessions.git_sha)
-                                   ELSE COALESCE(sessions.git_sha, excluded.git_sha) END,
-                    started_at = MIN(sessions.started_at, excluded.started_at),
-                    updated_at = MAX(sessions.updated_at, excluded.updated_at),
-                    title = CASE
-                        WHEN excluded.title IS NULL THEN sessions.title
-                        WHEN sessions.title IS NULL THEN excluded.title
-                        WHEN excluded.title_custom > sessions.title_custom THEN excluded.title
-                        WHEN sessions.title_custom > excluded.title_custom THEN sessions.title
-                        WHEN excluded.updated_at >= sessions.updated_at THEN excluded.title
-                        ELSE sessions.title
-                    END,
-                    title_custom = MAX(sessions.title_custom, excluded.title_custom)
-                 WHERE sessions.machine_id = excluded.machine_id",
-            )
-            .map_err(|e| format!("merge_remote_session prepare failed: {e}"))?;
-        stmt.execute(params![
-            session_id,
-            thread_id,
-            agent,
-            branch,
-            git_sha,
-            started_at,
-            updated_at,
-            redacted_title.as_deref(),
-            machine_id,
-            custom_flag
-        ])
-        .map_err(|e| format!("merge_remote_session failed: {e}"))?;
-        Ok(())
-    }
-
-    pub(crate) fn session_machine_and_thread(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<(String, Option<String>)>, String> {
-        self.conn
-            .prepare_cached("SELECT machine_id, thread_id FROM sessions
-                             WHERE session_id = ?1 AND machine_id IS NOT NULL")
-            .and_then(|mut s| s.query_row([session_id], |r| Ok((r.get(0)?, r.get(1)?))).optional())
-            .map_err(|e| format!("failed to check remote session: {e}"))
-    }
-
-    /// Two offline writers can use the same (session, seq). Compare the payload before
-    /// suppressing an export. Timestamps may come from the mtime of a re-ingested file.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn append_imported_event(
-        &self,
-        session_id: &str,
-        seq: i64,
-        ts: i64,
-        role: &str,
-        tool_name: Option<&str>,
-        raw_content: &str,
-        files_touched: Option<&str>,
-    ) -> Result<Import, String> {
-        let content = sanitize_content_cow(raw_content);
-        let files = files_touched.map(redact_secrets_cow);
-        let inserted = self
-            .conn
-            .prepare_cached(
-                "INSERT OR IGNORE INTO events (session_id, seq, ts, role, tool_name, content, files_touched, is_remote)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
-            )
-            .and_then(|mut s| {
-                s.execute(params![session_id, seq, ts, role, tool_name, content.as_ref(), files.as_deref()])
-            })
-            .map_err(|e| format!("append_imported_event failed: {e}"))?
-            > 0;
-        if inserted {
-            return Ok(Import::Inserted);
-        }
-        let (id, remote, same): (i64, bool, bool) = self.conn.prepare_cached(
-            "SELECT id, is_remote, role = ?3 AND tool_name IS ?4 AND content = ?5 AND files_touched IS ?6
-             FROM events WHERE session_id = ?1 AND seq = ?2",
-        ).and_then(|mut s| s.query_row(
-            params![session_id, seq, role, tool_name, content.as_ref(), files.as_deref()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )).map_err(|e| format!("compare imported event failed: {e}"))?;
-        if !same {
-            return Ok(Import::Conflict);
-        }
-        if !remote {
-            self.conn
-                .prepare_cached("INSERT OR IGNORE INTO remote_duplicates(event_id) VALUES (?1)")
-                .and_then(|mut s| s.execute([id]))
-                .map_err(|e| format!("mark imported duplicate failed: {e}"))?;
-        }
-        Ok(Import::Duplicate)
+    /// Append to a peer-owned session under a local ID, inheriting its thread.
+    pub(crate) fn append_target(
+        &self, requested: Option<&str>, branch: &str, day: i64,
+    ) -> Result<(String, Option<String>), String> {
+        let err = |e: rusqlite::Error| format!("failed to resolve append target: {e}");
+        let suffix = || self.conn.prepare_cached(
+            "SELECT substr(replica_id, 1, 8) FROM remote_state WHERE id = 1 AND length(replica_id) >= 8",
+        )
+            .and_then(|mut s| s.query_row([], |r| r.get::<_, String>(0))).map_err(err);
+        let sid = match requested {
+            Some(id) => id.to_owned(),
+            None => format!("manual-{branch}-{day}@{}", suffix()?),
+        };
+        let parent = self.conn.prepare_cached(
+            "SELECT thread_id FROM sessions WHERE session_id = ?1 AND machine_id IS NOT NULL",
+        ).and_then(|mut s| s.query_row([&sid], |r| r.get(0)).optional()).map_err(err)?;
+        Ok(match parent {
+            Some(thread) => (format!("{sid}:append:{}", suffix()?), thread),
+            None => (sid, None),
+        })
     }
 
     pub fn append_event(

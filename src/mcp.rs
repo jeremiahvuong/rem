@@ -3,6 +3,7 @@ use crate::project::ProjectContext;
 use crate::remote;
 use crate::sync::sync_project_transcripts;
 use serde_json::{json, Value};
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::env;
 use std::io::{self, BufRead, Write};
@@ -55,7 +56,7 @@ struct TrackedRemote {
     last_pull: Option<Instant>,
     retry_at: Option<Instant>,
     failures: u32,
-    wake: bool,
+    pull: bool,
     push: bool,
 }
 
@@ -64,22 +65,19 @@ impl TrackedRemote {
         if self.retry_at.is_some_and(|until| until > Instant::now()) {
             return;
         }
-        let retry = self.retry_at.take().is_some();
-        let pull = (self.wake || tick || retry)
+        let periodic = self.retry_at.take().is_some() || tick;
+        let pull = (std::mem::take(&mut self.pull) || periodic)
             && self.last_pull.is_none_or(|t| t.elapsed() >= BG_PULL_INTERVAL);
-        self.wake = false;
-        if !std::mem::take(&mut self.push) && !pull && !tick && !retry && !closing {
+        let push = std::mem::take(&mut self.push) || periodic || closing;
+        if !pull && !push {
             return;
         }
-        let Some(url) = remote::target() else {
-            self.store = None;
-            return;
-        };
         let Ok(mut ctx) = ProjectContext::resolve(Some(&self.root)) else { return };
         if ctx.db_path != db {
             return;
         }
-        let Some(remotes) = ctx.remotes() else {
+        let Some(remote) = remote::Remote::configured(&ctx, BG_NET_TIMEOUT) else {
+            self.store = None;
             self.last_pull = Some(Instant::now());
             return;
         };
@@ -94,7 +92,7 @@ impl TrackedRemote {
         }
         let Some((_, store)) = &mut self.store else { return };
         let _ = sync_project_transcripts(store, &mut ctx);
-        match remote::sync_target(store, db, &remotes, &url, pull, BG_NET_TIMEOUT) {
+        match remote.sync(store, pull) {
             Ok(stats) if stats.busy => {
                 self.retry_at = Some(Instant::now() + Duration::from_millis(500));
             }
@@ -162,7 +160,7 @@ fn run_remote_worker(rx: mpsc::Receiver<WorkerMsg>) {
             let tr = tracked.entry(db).or_default();
             tr.root = root;
             tr.push |= push;
-            tr.wake |= !push;
+            tr.pull |= !push;
         }
         let tick = Instant::now() >= next_tick;
         if tick {
@@ -192,7 +190,15 @@ pub fn run_mcp_server() -> Result<(), String> {
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     let mut cache: ProjectCache = HashMap::new();
-    let worker = RemoteWorker::start();
+    // A running server can opt in with `rem remote`. Until then there is no
+    // background thread, message queue or second project cache.
+    let worker = OnceCell::new();
+    let enabled = || worker.get().is_some() || remote::target().is_some();
+    let wake = |ctx: &ProjectContext, push| {
+        if ctx.is_git {
+            worker.get_or_init(RemoteWorker::start).wake(ctx, push);
+        }
+    };
 
     for line_res in stdin.lock().lines() {
         let line = match line_res {
@@ -228,11 +234,11 @@ pub fn run_mcp_server() -> Result<(), String> {
         let response = match method {
             "initialize" => {
                 // Kick off a non-blocking remote pull for the active project while the agent starts up.
-                if remote::target().is_some() {
+                if enabled() {
                     let default_dir = cache_key(&Value::Null);
                     if let Ok(ctx) = ProjectContext::resolve(Some(&default_dir)) {
                         if ctx.db_path.exists() {
-                            worker.wake(&ctx, false);
+                            wake(&ctx, false);
                         }
                     }
                 }
@@ -277,9 +283,9 @@ pub fn run_mcp_server() -> Result<(), String> {
                     .then(|| caller_session(&params))
                     .flatten();
                 let res = dispatch_tool(&mut cache, name, &args, caller.as_deref());
-                if res.is_ok() {
+                if res.is_ok() && enabled() {
                     if let Some(project) = cache.get(&cache_key(&args)) {
-                        worker.wake(&project.ctx, name == "memory_append");
+                        wake(&project.ctx, name == "memory_append");
                     }
                 }
                 match res {
@@ -676,38 +682,16 @@ fn dispatch_tool(
             let agent = args.get("agent").and_then(Value::as_str).unwrap_or("agent");
             let title = args.get("title").and_then(Value::as_str);
             let ts = now_ms();
-            let day_bucket = ts / 86_400_000;
-            // Serialize the ownership check and append with incoming peer imports.
+            // Serialize ownership and append with incoming peer imports.
             let tx = rusqlite::Transaction::new_unchecked(
                 entry.store.conn(), rusqlite::TransactionBehavior::Immediate,
             ).map_err(|e| format!("failed to begin append: {e}"))?;
-            let replica = remote::replica_id(&entry.store)?;
-            let short = replica.get(..8).ok_or("invalid replica ID")?;
-            let default_sid = format!(
-                "manual-{}-{}@{}",
+            let (session_id, inherited) = entry.store.append_target(
+                args.get("session_id").and_then(Value::as_str),
                 entry.ctx.branch.as_deref().unwrap_or("local"),
-                day_bucket,
-                short
-            );
-            let requested_sid = args
-                .get("session_id")
-                .and_then(Value::as_str)
-                .unwrap_or(&default_sid);
-
-            // Never append into a peer's session: both replicas would claim the same seqs.
-            let mut effective_tid = args
-                .get("thread_id")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let session_id = match entry.store.session_machine_and_thread(requested_sid)? {
-                Some((_peer, parent_tid)) => {
-                    if effective_tid.is_none() {
-                        effective_tid = parent_tid;
-                    }
-                    format!("{requested_sid}:append:{short}")
-                }
-                _ => requested_sid.to_string(),
-            };
+                ts / 86_400_000,
+            )?;
+            let thread_id = args.get("thread_id").and_then(Value::as_str).or(inherited.as_deref());
 
             let files_joined = args
                 .get("files_touched")
@@ -722,7 +706,7 @@ fn dispatch_tool(
 
             entry.store.upsert_session(
                 &session_id,
-                effective_tid.as_deref(),
+                thread_id,
                 agent,
                 entry.ctx.branch.as_deref(),
                 entry.ctx.git_sha.as_deref(),
@@ -1054,23 +1038,12 @@ mod tests {
         let dir = env::temp_dir().join(format!("rem-mcp-append-{}", now_ms()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("rem.db")).unwrap();
-        store
-            .merge_remote_session(
-                "remote-sess",
-                Some("shared-thread"),
-                "claude-code",
-                Some("main"),
-                None,
-                1000,
-                1000,
-                Some("Remote work"),
-                false,
-                Some("other-machine-xyz"),
-            )
-            .unwrap();
-        store
-            .append_imported_event("remote-sess", 0, 1001, "assistant", None, "from peer", None)
-            .unwrap();
+        store.conn().execute_batch(
+            "INSERT INTO sessions (session_id, thread_id, agent, started_at, updated_at, machine_id)
+             VALUES ('remote-sess', 'shared-thread', 'claude-code', 1000, 1000, 'other-machine-xyz');
+             INSERT INTO events (session_id, seq, ts, role, content, is_remote)
+             VALUES ('remote-sess', 0, 1001, 'assistant', 'from peer', 1);"
+        ).unwrap();
 
         let mut cache = ProjectCache::new();
         cache.insert(

@@ -880,7 +880,7 @@ mod tests {
                 "session_id": "s", "content": concat!(
                     "Uploaded with Bearer abcde12345fghij.\n",
                     "1\t-----BEGIN PRIVATE KEY-----\n2\tnumbereddummykeyfixture\n",
-                    "-----BEGIN PGP PRIVATE KEY BLOCK-----\nComment: \"test\"\n\n",
+                    "-----BEGIN PGP PRIVATE KEY BLOCK-----\nComment: Bob\", key\n\n",
                     "pgpdummykeyfixture\n-----END PGP PRIVATE KEY BLOCK-----\nNext step"
                 ),
                 "title": "Upload sk-proj-titlecanary123456",

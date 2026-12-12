@@ -998,9 +998,21 @@ fn skip_line_numbers(s: &[u8], mut i: usize) -> usize {
     }
 }
 
-fn pem_line_start(s: &[u8], i: usize) -> (usize, bool) {
-    let first = skip_line_numbers(s, i);
-    let mut pos = first;
+type Delimiter = (u8, usize);
+
+fn enclosing_quote(before: &[u8], depth: usize) -> Option<Delimiter> {
+    let (&quote, prefix) = before.split_last()?;
+    if matches!(quote, b'"' | b'\'') {
+        let width = 1 + prefix.iter().rev().take_while(|&&b| b == b'\\').count();
+        Some((quote, width))
+    } else {
+        (depth > 0).then_some((b'"', depth))
+    }
+}
+
+fn pem_line_start(s: &[u8], i: usize) -> (usize, Option<Delimiter>) {
+    let mut pos = skip_line_numbers(s, i);
+    let mut delimiter = None;
     while let Some((quote @ (b'"' | b'\''), next)) = next_unescaped_byte(s, pos) {
         let join = scan(s, next, |b| b.is_ascii_whitespace() || matches!(b, b'+' | b','));
         let open = skip_line_numbers(s, join);
@@ -1015,16 +1027,17 @@ fn pem_line_start(s: &[u8], i: usize) -> (usize, bool) {
                 }
             }
         }
+        delimiter = Some((quote, start - open));
         pos = skip_line_numbers(s, start);
     }
-    (pos, pos != first)
+    (pos, delimiter)
 }
 
 const PEM_BEGIN: &[u8] = b"-----BEGIN ";
 const PEM_END: &[u8] = b"-----END ";
 const PEM_MARKER: &str = "[PRIVATE KEY REDACTED]";
 
-fn pem_end(s: &[u8]) -> Option<usize> {
+fn pem_end(s: &[u8], before: &[u8]) -> Option<usize> {
     const HEADERS: &[&[u8]] =
         &[b"Proc-Type:", b"DEK-Info:", b"Version:", b"Comment:", b"MessageID:", b"Hash:", b"Charset:"];
     let after_begin = s.strip_prefix(PEM_BEGIN)?;
@@ -1041,28 +1054,36 @@ fn pem_end(s: &[u8]) -> Option<usize> {
     let header = PEM_BEGIN.len() + marker.len();
     let start = scan(s, header, horizontal);
     let inline = !matches!(next_unescaped_byte(s, start), Some((b'\n' | b'\r', _)));
+    let depth = s[start..].iter().take_while(|&&b| b == b'\\').count();
     let mut end = header;
-    let mut pos = pem_line_start(s, start).0;
+    let (mut pos, mut delimiter) = pem_line_start(s, start);
+    if delimiter.is_none() && (inline || depth > 0) {
+        delimiter = enclosing_quote(before, depth);
+    }
     while HEADERS.iter().any(|h| s[pos..].get(..h.len()).is_some_and(|v| v.eq_ignore_ascii_case(h))) {
-        let mut quote = None;
-        while let Some((b, next)) = next_unescaped_byte(s, pos) {
-            if matches!(b, b'\n' | b'\r') {
-                break;
+        while pos < s.len() {
+            let slashes = s[pos..].iter().take_while(|&&b| b == b'\\').count();
+            if !inline && depth == 0 && slashes > 0 {
+                pos += slashes;
+                continue;
             }
-            if matches!(b, b'"' | b'\'') {
-                let delimiter = (b, next - pos);
-                if quote == Some(delimiter) {
-                    quote = None;
-                } else if closes_literal(s, next) {
-                    break;
-                } else if !is_word_byte(s[pos - 1]) {
-                    quote = Some(delimiter);
-                }
+            if depth > 0 && slashes >= 2 * depth {
+                pos += slashes - slashes % (2 * depth);
+                continue;
+            }
+            let Some((b, next)) = next_unescaped_byte(s, pos) else {
+                pos += slashes;
+                continue;
+            };
+            if matches!(b, b'\n' | b'\r') || delimiter == Some((b, next - pos)) && closes_literal(s, next) {
+                break;
             }
             pos = next;
         }
         end = pos;
-        pos = pem_line_start(s, pos).0;
+        let (line, joined) = pem_line_start(s, pos);
+        pos = line;
+        delimiter = joined.or(delimiter);
     }
 
     for i in pos..s.len() {
@@ -1137,7 +1158,7 @@ fn partial_pem_end(s: &[u8], mut end: usize, mut pos: usize, marker: &[u8]) -> u
             break;
         }
         pos = next;
-        same_literal = !split;
+        same_literal = split.is_none();
     }
     end
 }
@@ -1156,7 +1177,7 @@ pub(crate) fn redact_secrets(input: &str) -> Cow<'_, str> {
             (s[0], 1)
         };
         let range = match b {
-            b'-' => pem_end(s).map(|end| (0, end)),
+            b'-' => pem_end(s, &bytes[copied..i]).map(|end| (0, end)),
             b'?' | b'&' => query_range(s, width),
             b'b' | b'B' if boundary => bearer_range(s),
             b's' | b'g' | b'x' | b'A' if boundary => token_range(s),
@@ -1771,6 +1792,23 @@ mod tests {
         assert_eq!(redact_secrets(&text), "[PRIVATE KEY REDACTED]\n-----END CERTIFICATE-----");
         let text = format!("{begin}\nkeep this\n{begin}\nAAAA\n-----END RSA PRIVATE KEY-----");
         assert_eq!(redact_secrets(&text), "[PRIVATE KEY REDACTED]\nkeep this\n[PRIVATE KEY REDACTED]");
+    }
+
+    #[test]
+    fn pgp_comment_punctuation_stays_inside_the_key() {
+        let json = |key: &str| serde_json::json!({"key":key, "keep":1}).to_string();
+        let nested = |s: &str| serde_json::to_string(&json(s)).unwrap();
+        for comment in [r#"Bob", key"#, r#"Bob" "key""#, r#"users' "prod" key"#, r"Bob\notes"] {
+            for footer in ["", "\n-----END PGP PRIVATE KEY BLOCK-----"] {
+                let key = format!("-----BEGIN PGP PRIVATE KEY BLOCK-----\nComment: {comment}\n\nlQOYBFkeyfixture1234{footer}\nNext step");
+                let expected = "[PRIVATE KEY REDACTED]\nNext step";
+                assert_eq!(redact_secrets(&key), expected);
+                assert_eq!(redact_secrets(&json(&key)), json(expected));
+                assert_eq!(redact_secrets(&nested(&key)), nested(expected));
+            }
+        }
+        let clipped = "-----BEGIN PGP PRIVATE KEY BLOCK-----\nComment: end\\";
+        assert_eq!(redact_secrets(&nested(clipped)), nested("[PRIVATE KEY REDACTED]"));
     }
 
     #[test]

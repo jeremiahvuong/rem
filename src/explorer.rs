@@ -1,4 +1,4 @@
-use crate::db::Store;
+use crate::db::{ReadOptions, Store};
 use crate::project::ProjectContext;
 use crate::sync::sync_project_transcripts;
 use serde_json::json;
@@ -154,9 +154,9 @@ fn handle_connection(
             let start = params.get("start").and_then(|s| s.parse().ok()).unwrap_or(0);
             let end = params.get("end").and_then(|s| s.parse().ok()).unwrap_or(start + 200);
             let res = if let Some(tid) = params.get("thread_id") {
-                store.read_thread(tid, start, Some(end), 16_384, &[])
+                store.read_thread(tid, start, Some(end), ReadOptions::capped(16_384), &[])
             } else if let Some(sid) = params.get("session_id") {
-                store.read_session(sid, start, Some(end), 16_384, &[])
+                store.read_session(sid, start, Some(end), ReadOptions::capped(16_384), &[])
             } else {
                 Err("missing session_id or thread_id".to_string())
             };
@@ -170,7 +170,7 @@ fn handle_connection(
             Err(e) => write_json(&mut stream, "500 Internal Server Error", &json!({ "error": e })),
         },
         ("POST", "/api/sql") => match store.query_read_only(&body, 200) {
-            Ok(rows) => write_json(&mut stream, "200 OK", &json!(rows)),
+            Ok(res) => write_json(&mut stream, "200 OK", &json!(res.rows)),
             Err(e) => write_json(&mut stream, "400 Bad Request", &json!({ "error": e })),
         },
         _ => write_json(&mut stream, "404 Not Found", &json!({ "error": "not found" })),

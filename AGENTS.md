@@ -5,7 +5,7 @@
 ## Repo Conventions
 
 - Preserve append-only semantics on `events`; never add destructive background summarization or overwrite existing turns.
-- Keep `memory_query` strictly read-only (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`).
+- Keep `memory_query` strictly read-only (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` + a deny-by-default SQLite authorizer). Preserve query runtime limits and serialized response budgets.
 - Run `cargo test` and `cargo build --release` after edits.
 
 ## Research

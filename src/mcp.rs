@@ -741,9 +741,8 @@ mod tests {
             .upsert_session("ag-1", Some("t-1"), "antigravity", None, None, 1000, None, false)
             .unwrap();
         store
-            .insert_event(
+            .append_event(
                 "ag-1",
-                0,
                 1001,
                 "tool_result",
                 None,
@@ -752,9 +751,8 @@ mod tests {
             )
             .unwrap();
         store
-            .insert_event(
+            .append_event(
                 "ag-1",
-                1,
                 1002,
                 "decision",
                 None,
@@ -873,9 +871,8 @@ mod tests {
         // 33 tool results, then a long roadmap answer at seq 33.
         for seq in 0..33 {
             store
-                .insert_event(
+                .append_event(
                     "s1",
-                    seq,
                     1000 + seq,
                     "tool_result",
                     None,
@@ -886,12 +883,11 @@ mod tests {
         }
         let roadmap = format!("roadmap {}", "y".repeat(6000));
         store
-            .insert_event("s1", 33, 2000, "assistant", None, &roadmap, None)
+            .append_event("s1", 2000, "assistant", None, &roadmap, None)
             .unwrap();
         store
-            .insert_event(
+            .append_event(
                 "s1:subagent:a",
-                0,
                 2001,
                 "assistant",
                 None,
@@ -1018,7 +1014,7 @@ mod tests {
             .upsert_session("echo", None, "claude-code", None, None, 3000, None, false)
             .unwrap();
         store
-            .insert_event("echo", 0, 3000, "tool_result", None, &raw_text, None)
+            .append_event("echo", 3000, "tool_result", None, &raw_text, None)
             .unwrap();
         let echo_hits = store.search("db_path", None, None, None, None, None, 10).unwrap();
         assert!(echo_hits.is_empty());
@@ -1035,7 +1031,7 @@ mod tests {
             .upsert_session("codex-a", Some("t-codex-a"), "codex", Some("main"), None, 1000, None, false)
             .unwrap();
         store
-            .insert_event("codex-a", 0, 1001, "user", None, "codex turn 0", None)
+            .append_event("codex-a", 1001, "user", None, "codex turn 0", None)
             .unwrap();
 
         let mut cache = ProjectCache::new();
@@ -1132,14 +1128,20 @@ mod tests {
         .unwrap();
         assert_eq!(codex_a_thread["events"].as_array().unwrap().len(), 2);
 
-        // Resolve B's missing thread while preserving A's existing ownership.
+        // Explicitly confirming A's inferred thread pins it before the provider changes.
+        call_with(
+            &mut cache,
+            "memory_append",
+            json!({"content":"pin A", "session_id":"codex-a", "thread_id":"t-codex-a"}),
+            &caller_a,
+        )
+        .unwrap();
         let store = &cache[&dir].store;
         for (sid, tid) in [("codex-a", "other"), ("codex-b", "t-codex-b")] {
             store
                 .upsert_session(sid, Some(tid), "codex", Some("main"), None, 1002, None, false)
                 .unwrap();
         }
-        store.fill_manual_threads().unwrap();
         let early = store.read_thread("t-codex-b", 0, None, 0, &[]).unwrap();
         assert_eq!(early.events[0].content, "early note from codex-b");
         let rb1 = call_with(
@@ -1162,7 +1164,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rt["session_id"], "rem~s~codex-a");
-        assert_eq!(rt["seq"], 1);
+        assert_eq!(rt["seq"], 2);
         assert_eq!(rt["thread_id"], "t-codex-a");
 
         let conflict_err = call_with(
@@ -1180,7 +1182,7 @@ mod tests {
             &no_caller,
         )
         .unwrap();
-        assert_eq!(check_a["events"].as_array().unwrap().len(), 2);
+        assert_eq!(check_a["events"].as_array().unwrap().len(), 3);
         let hijack_read = call_with(
             &mut cache,
             "memory_read",

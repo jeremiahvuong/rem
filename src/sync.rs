@@ -1,4 +1,4 @@
-use crate::db::{is_manual_session_id, Store};
+use crate::db::{is_manual_session_id, Store, Transcript};
 use crate::project::ProjectContext;
 use rusqlite::params;
 use serde::Serialize;
@@ -63,8 +63,6 @@ pub fn sync_project_transcripts(
         }
     }
 
-    // T3 can correct a replayed parent handoff to the side chat's own thread.
-    store.fill_manual_threads()?;
     Ok(stats)
 }
 
@@ -100,37 +98,6 @@ pub(crate) fn save_cursor(
     stmt.execute(params![file_path, byte_offset as i64, mtime_ms, next_seq])
         .map_err(|e| format!("save_cursor failed: {e}"))?;
     Ok(())
-}
-
-/// Older memory_append calls could occupy transcript slots without advancing the
-/// file cursor. Step over those notes even on replay so subsequent turns line up.
-pub(crate) fn ingest_event(
-    store: &Store,
-    sid: &str,
-    next_seq: &mut i64,
-    ts: i64,
-    (role, tool, text, files): ExtractedEvent,
-) -> Result<usize, String> {
-    loop {
-        let seq = *next_seq;
-        let inserted =
-            store.insert_event(sid, seq, ts, &role, tool.as_deref(), &text, files.as_deref())?;
-        *next_seq += 1;
-        if inserted {
-            return Ok(1);
-        }
-        let legacy_note: bool = store
-            .conn()
-            .prepare_cached(
-                "SELECT role IN ('handoff', 'decision', 'note') FROM events
-                 WHERE session_id = ?1 AND seq = ?2",
-            )
-            .and_then(|mut stmt| stmt.query_row(params![sid, seq], |r| r.get(0)))
-            .map_err(|e| format!("checking transcript slot failed: {e}"))?;
-        if !legacy_note {
-            return Ok(0);
-        }
-    }
 }
 
 /// Claude Code encodes project paths by replacing any non-alphanumeric char (other than `-`) with `-`.
@@ -217,7 +184,7 @@ fn ingest_claude_file(
     if start_offset == len && prev_mtime == mtime_ms {
         return Ok(());
     }
-    let (seek_to, mut next_seq) = if len < start_offset {
+    let (seek_to, next_seq) = if len < start_offset {
         (0, 0)
     } else {
         (start_offset, prev_seq)
@@ -243,6 +210,7 @@ fn ingest_claude_file(
         .map_err(|e| format!("begin tx failed: {e}"))?;
 
     let result: Result<(u64, usize), String> = (|| {
+        let mut source = Transcript::new(store, &key, next_seq);
         let mut line = String::new();
         let mut offset = seek_to;
         let mut added_here = 0usize;
@@ -401,9 +369,7 @@ fn ingest_claude_file(
                 );
             }
 
-            for event in cleaned {
-                added_here += ingest_event(store, &sid, &mut next_seq, ts, event)?;
-            }
+            added_here += source.ingest(&sid, offset - n as u64, ts, cleaned)?;
         }
 
         for (sid, ps) in sessions {
@@ -421,8 +387,9 @@ fn ingest_claude_file(
             }
         }
 
-        save_cursor(store, &key, offset, mtime_ms, next_seq)?;
-        cursors.insert(key, (offset, mtime_ms, next_seq));
+        let seq = source.next_seq;
+        save_cursor(store, &key, offset, mtime_ms, seq)?;
+        cursors.insert(key, (offset, mtime_ms, seq));
         Ok((offset, added_here))
     })();
 
@@ -714,7 +681,7 @@ fn ingest_codex_file(
         return Ok(());
     }
 
-    let (seek_to, mut next_seq) = if len < start_offset {
+    let (seek_to, next_seq) = if len < start_offset {
         (first_n as u64, 0)
     } else if start_offset < first_n as u64 {
         (first_n as u64, prev_seq)
@@ -731,6 +698,7 @@ fn ingest_codex_file(
         .map_err(|e| format!("begin tx failed: {e}"))?;
 
     let result: Result<usize, String> = (|| {
+        let mut source = Transcript::new(store, &key, next_seq);
         let mut offset = seek_to;
         let mut line = String::new();
         let mut added_here = 0usize;
@@ -885,9 +853,7 @@ fn ingest_codex_file(
                     }
                 }
             }
-            if let Some(event) = parsed {
-                added_here += ingest_event(store, &sid, &mut next_seq, ts, event)?;
-            }
+            added_here += source.ingest(&sid, offset - n as u64, ts, parsed)?;
         }
 
         if session_dirty {
@@ -903,7 +869,7 @@ fn ingest_codex_file(
             )?;
         }
 
-        let seq = if adopted_id.is_some() && next_seq == 0 { EMPTY_ADOPTED } else { next_seq };
+        let seq = if adopted_id.is_some() && source.next_seq == 0 { EMPTY_ADOPTED } else { source.next_seq };
         save_cursor(store, &key, offset, mtime_ms, seq)?;
         cursors.insert(key, (offset, mtime_ms, seq));
         Ok(added_here)

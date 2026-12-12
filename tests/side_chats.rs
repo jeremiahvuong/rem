@@ -41,12 +41,16 @@ fn call(home: &Path, caller: &str, name: &str, args: Value) -> Value {
 }
 
 fn rollout(home: &Path, id: &str, folder: &str, turns: &[(&str, &str)]) {
+    rollout_file(home, id, id, folder, turns)
+}
+
+fn rollout_file(home: &Path, file: &str, id: &str, folder: &str, turns: &[(&str, &str)]) {
     let dir = home.join(".codex/sessions");
     fs::create_dir_all(&dir).unwrap();
     let mut log = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join(format!("rollout-{id}.jsonl")))
+        .open(dir.join(format!("rollout-{file}.jsonl")))
         .unwrap();
     if log.metadata().unwrap().len() == 0 {
         let meta = json!({"type":"session_meta","payload":{"id":id,"cwd":home.join(folder)}});
@@ -65,6 +69,118 @@ fn rollout(home: &Path, id: &str, folder: &str, turns: &[(&str, &str)]) {
 }
 
 const HEADER: &str = "Context handoff (full_thread_summary):\nProvider context handoff. Thread: parent. Covered app runs: 1-2.";
+
+fn contents(db: &Connection) -> Vec<String> {
+    db.prepare("SELECT content FROM events WHERE session_id = 'one' ORDER BY seq")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn replay_recovers_a_previously_skipped_turn_without_duplicating_the_next_one() {
+    let home = std::env::temp_dir().join(format!("rem-gap-{}", std::process::id()));
+    fs::create_dir_all(home.join("project")).unwrap();
+    let db = sync(&home, "init");
+    // Version 3 skipped B at seq 1 and wrote C at its original position.
+    db.execute_batch(
+        "INSERT INTO sessions(session_id, agent, started_at, updated_at) VALUES ('one', 'codex', 1, 3);
+         INSERT INTO events(session_id, seq, ts, role, content) VALUES
+            ('one', 0, 1, 'user', 'A'), ('one', 1, 2, 'note', 'note'), ('one', 2, 3, 'user', 'C');
+         PRAGMA user_version = 3;",
+    ).unwrap();
+    rollout(
+        &home,
+        "one",
+        "project",
+        &[("user", "A"), ("user", "B"), ("user", "C")],
+    );
+    for _ in 0..2 {
+        db.execute("DELETE FROM ingest_cursors", []).unwrap();
+        drop(sync(&home, "sync"));
+        assert_eq!(contents(&db), ["A", "note", "C", "B"]);
+    }
+    rollout(&home, "one", "project", &[("user", "D")]);
+    drop(sync(&home, "sync"));
+    assert_eq!(contents(&db), ["A", "note", "C", "B", "D"]);
+    drop(db);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn interleaved_files_share_a_session_without_sharing_event_positions() {
+    let home = std::env::temp_dir().join(format!("rem-shared-{}", std::process::id()));
+    fs::create_dir_all(home.join("project")).unwrap();
+    let db = sync(&home, "init");
+    for (file, text) in [("a", "first"), ("b", "resumed"), ("a", "yes"), ("b", "yes")] {
+        rollout_file(&home, file, "one", "project", &[("user", text)]);
+        drop(sync(&home, "sync"));
+    }
+    assert_eq!(contents(&db), ["first", "resumed", "yes", "yes"]);
+    db.execute("DELETE FROM ingest_cursors", []).unwrap();
+    drop(sync(&home, "sync"));
+    assert_eq!(contents(&db), ["first", "resumed", "yes", "yes"]);
+    drop(db);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn late_t3_correction_moves_inherited_notes_and_preserves_explicit_owners() {
+    let home = std::env::temp_dir().join(format!("rem-late-{}", std::process::id()));
+    fs::create_dir_all(home.join("project")).unwrap();
+    drop(sync(&home, "init"));
+    call(&home, "one", "memory_append", json!({"content":"early"}));
+    for id in ["one", "two", "pinned"] {
+        rollout(&home, id, "project", &[("user", HEADER)]);
+    }
+    drop(sync(&home, "sync"));
+    let inferred = call(&home, "two", "memory_append", json!({"content":"inferred"}));
+    assert_eq!(inferred["thread_id"], "parent");
+    call(
+        &home,
+        "pinned",
+        "memory_append",
+        json!({
+            "session_id":"pinned","thread_id":"parent","content":"pinned"
+        }),
+    );
+
+    let t3 = home.join(".t3/userdata");
+    fs::create_dir_all(&t3).unwrap();
+    let state = Connection::open(t3.join("statev2.sqlite")).unwrap();
+    state.execute_batch(r#"
+        CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, payload_json TEXT);
+        INSERT INTO orchestration_v2_projection_provider_threads VALUES
+            ('side', '{"nativeThreadRef":{"nativeId":"one"}}'),
+            ('side', '{"nativeThreadRef":{"nativeId":"two"}}'),
+            ('side', '{"nativeThreadRef":{"nativeId":"pinned"}}');
+    "#).unwrap();
+    drop(state);
+    drop(sync(&home, "sync"));
+    let later = call(&home, "one", "memory_append", json!({"content":"later"}));
+    assert_eq!(later["thread_id"], "side");
+    let read = |thread: &str| {
+        let page = call(
+            &home,
+            "one",
+            "memory_read",
+            json!({"thread_id":thread, "roles":["handoff"]}),
+        );
+        let mut notes: Vec<_> = page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["content"].as_str().unwrap().to_owned())
+            .collect();
+        notes.sort();
+        notes
+    };
+    assert_eq!(read("side"), ["early", "inferred", "later"]);
+    assert_eq!(read("parent"), ["pinned"]);
+    fs::remove_dir_all(home).unwrap();
+}
 
 #[test]
 fn first_thread_read_includes_notes_written_before_sync() {
@@ -118,23 +234,17 @@ fn upgrade_keeps_legacy_notes_and_the_next_provider_turns_on_replay() {
         })
         .unwrap()
     };
-    assert_eq!(next_seq(), 5);
+    // The cursor counts file events, independently of session-wide sequence numbers.
+    assert_eq!(next_seq(), 2);
     rollout(&home, "one", "project", &[("user", "third")]);
     drop(sync(&home, "sync"));
-    assert_eq!(next_seq(), 6);
+    assert_eq!(next_seq(), 3);
 
     db.execute("DELETE FROM ingest_cursors", []).unwrap();
     drop(sync(&home, "sync"));
-    assert_eq!(next_seq(), 6);
-    let contents = db
-        .prepare("SELECT content FROM events WHERE session_id = 'one' ORDER BY seq")
-        .unwrap()
-        .query_map([], |r| r.get::<_, String>(0))
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+    assert_eq!(next_seq(), 3);
     assert_eq!(
-        contents,
+        contents(&db),
         [
             "first",
             "old note",

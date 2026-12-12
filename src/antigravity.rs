@@ -8,10 +8,10 @@
 //!   every step:       5.1.1 created-at (unix seconds)
 //! `conversation_summaries.db` maps each conversation to its title and workspace folders.
 
-use crate::db::{is_manual_session_id, now_ms, open_foreign, Store};
+use crate::db::{is_manual_session_id, now_ms, open_foreign, Store, Transcript};
 use crate::sync::{
     clean_user_prompt, extract_file_paths_from_json, file_mtime_and_len, first_line_title,
-    ingest_event, path_matches_project_cached, save_cursor, CursorMap, ExtractedEvent, SyncStats,
+    path_matches_project_cached, save_cursor, CursorMap, ExtractedEvent, SyncStats,
 };
 use rusqlite::Connection;
 use serde_json::Value;
@@ -120,7 +120,7 @@ fn ingest_conversation(
     let key = db.to_string_lossy().to_string();
     // For Antigravity the cursor's byte_offset column holds the next step idx to read.
     // Re-check files modified within the last 2s to avoid missing same-ms status flips.
-    let (start_idx, prev_mtime, mut next_seq) = cursors.get(&key).copied().unwrap_or((0, 0, 0));
+    let (start_idx, prev_mtime, next_seq) = cursors.get(&key).copied().unwrap_or((0, 0, 0));
     if prev_mtime == mtime && now_ms().saturating_sub(mtime) >= 2_000 {
         return Ok(());
     }
@@ -143,6 +143,7 @@ fn ingest_conversation(
         .map_err(|e| format!("begin tx failed: {e}"))?;
 
     let result: Result<usize, String> = (|| {
+        let mut source = Transcript::new(store, &key, next_seq);
         let mut next_idx = start_idx as i64;
         let mut added = 0usize;
         let mut stopped_on_running = false;
@@ -205,9 +206,7 @@ fn ingest_conversation(
                     session_dirty = true;
                 }
             }
-            for event in events {
-                added += ingest_event(store, id, &mut next_seq, ts, event)?;
-            }
+            added += source.ingest(id, idx as u64, ts, events)?;
         }
         if session_dirty {
             let (sess_title, overwrite) = match title {
@@ -227,6 +226,7 @@ fn ingest_conversation(
         }
         // When stopped on a running step, save mtime=0 so the next sync re-checks even within the same ms.
         let cursor_mtime = if stopped_on_running { 0 } else { mtime };
+        let next_seq = source.next_seq;
         save_cursor(store, &key, next_idx as u64, cursor_mtime, next_seq)?;
         cursors.insert(key, (next_idx as u64, cursor_mtime, next_seq));
         Ok(added)

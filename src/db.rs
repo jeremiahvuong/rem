@@ -1,4 +1,4 @@
-use rusqlite::{params, types::ValueRef, Connection, OpenFlags};
+use rusqlite::{params, types::ValueRef, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -10,7 +10,7 @@ pub const MAX_EVENT_CHARS: usize = 32_768;
 pub const MANUAL_SESSION_PREFIX: &str = "rem~";
 const DEFAULT_READ_EVENTS: i64 = 21;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 pub fn is_manual_session_id(session_id: &str) -> bool {
     session_id.starts_with(MANUAL_SESSION_PREFIX)
@@ -147,6 +147,141 @@ pub struct DbStats {
     pub cursors: i64,
 }
 
+/// Scoped to the file's write transaction. A position is a JSONL line's byte
+/// offset or an Antigravity step index. A single record may emit several parts.
+pub(crate) struct Transcript<'a> {
+    store: &'a Store,
+    path: &'a str,
+    file_id: Option<i64>,
+    legacy_exhausted: Option<String>,
+    pub next_seq: i64,
+}
+
+impl<'a> Transcript<'a> {
+    pub fn new(store: &'a Store, path: &'a str, next_seq: i64) -> Self {
+        Self {
+            store,
+            path,
+            file_id: None,
+            legacy_exhausted: None,
+            next_seq,
+        }
+    }
+
+    pub fn ingest(
+        &mut self,
+        sid: &str,
+        position: u64,
+        ts: i64,
+        events: impl IntoIterator<Item = crate::sync::ExtractedEvent>,
+    ) -> Result<usize, String> {
+        if is_manual_session_id(sid) {
+            return Err(format!(
+                "refusing to ingest into reserved manual session '{sid}'"
+            ));
+        }
+        let mut added = 0;
+        for (part, event) in events.into_iter().enumerate() {
+            added += self
+                .ingest_part(sid, position, part, ts, event)
+                .map_err(|e| format!("ingesting {} at {position} failed: {e}", self.path))?;
+            self.next_seq += 1;
+        }
+        Ok(added)
+    }
+
+    fn ingest_part(
+        &mut self,
+        sid: &str,
+        position: u64,
+        part: usize,
+        ts: i64,
+        (role, tool, text, files): crate::sync::ExtractedEvent,
+    ) -> rusqlite::Result<usize> {
+        let conn = &self.store.conn;
+        let file_id = if let Some(id) = self.file_id {
+            id
+        } else {
+            conn.prepare_cached(
+                "INSERT INTO transcript_files(path) VALUES (?1) ON CONFLICT(path) DO NOTHING",
+            )?
+            .execute([self.path])?;
+            let id = conn
+                .prepare_cached("SELECT id FROM transcript_files WHERE path = ?1")?
+                .query_row([self.path], |r| r.get(0))?;
+            self.file_id = Some(id);
+            id
+        };
+        let content = sanitize_content_cow(&text);
+        // Verify the payload because a truncated file can reuse a position. File
+        // mtime is a fallback timestamp for all three providers and can change.
+        let args = params![
+            file_id,
+            position,
+            part,
+            sid,
+            role,
+            tool,
+            content.as_ref(),
+            files
+        ];
+        let replay: bool = conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM transcript_events x JOIN events e ON e.id = x.event_id
+                    WHERE x.file_id = ?1 AND x.position = ?2 AND x.part = ?3
+                      AND e.session_id = ?4 AND e.role = ?5 AND e.tool_name IS ?6
+                      AND e.content = ?7 AND e.files_touched IS ?8
+                )",
+            )?
+            .query_row(args, |r| r.get(0))?;
+        if replay {
+            return Ok(0);
+        }
+
+        // V3 recorded only a file-local ordinal. Claim a matching legacy row
+        // once. A legacy note may have displaced a turn or caused it to be
+        // skipped, so never consume the next provider row on a mismatch.
+        let mut legacy = None;
+        if self.legacy_exhausted.as_deref() != Some(sid) {
+            let candidate = conn.prepare_cached(
+                "SELECT e.id, e.role = ?3 AND e.tool_name IS ?4 AND e.content = ?5 AND e.files_touched IS ?6
+                 FROM events e LEFT JOIN transcript_events x ON x.event_id = e.id
+                 WHERE e.session_id = ?1 AND e.seq >= ?2 AND x.event_id IS NULL
+                   AND e.role NOT IN ('note', 'decision', 'handoff')
+                 ORDER BY e.seq LIMIT 1",
+            )?.query_row(
+                params![sid, self.next_seq, role, tool, content.as_ref(), files],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+            ).optional()?;
+            match candidate {
+                Some((id, true)) => legacy = Some(id),
+                Some((_, false)) => {}
+                // The ordinal only increases and the file transaction holds the writer lock.
+                None => self.legacy_exhausted = Some(sid.to_owned()),
+            }
+        }
+        let event_id = match legacy {
+            Some(id) => id,
+            None => {
+                let (id, _) = self.store.append_content(
+                    sid,
+                    ts,
+                    &role,
+                    tool.as_deref(),
+                    &content,
+                    files.as_deref(),
+                )?;
+                id
+            }
+        };
+        conn.prepare_cached(
+            "INSERT INTO transcript_events(event_id, file_id, position, part) VALUES (?1, ?2, ?3, ?4)",
+        )?.execute(params![event_id, file_id, position, part])?;
+        Ok(usize::from(legacy.is_none()))
+    }
+}
+
 impl Store {
     pub fn open(db_path: &Path) -> Result<Self, String> {
         if let Some(parent) = db_path.parent() {
@@ -193,6 +328,8 @@ impl Store {
             return Ok(());
         }
 
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin schema migration failed: {e}"))?;
         self.conn
             .execute_batch(
                 "CREATE TABLE IF NOT EXISTS sessions (
@@ -255,6 +392,25 @@ impl Store {
                     next_seq    INTEGER NOT NULL DEFAULT 0
                 );
 
+                CREATE TABLE IF NOT EXISTS transcript_files (
+                    id INTEGER PRIMARY KEY,
+                    path TEXT NOT NULL UNIQUE
+                );
+
+                CREATE TABLE IF NOT EXISTS transcript_events (
+                    event_id INTEGER PRIMARY KEY REFERENCES events(id),
+                    file_id INTEGER NOT NULL REFERENCES transcript_files(id),
+                    position INTEGER NOT NULL,
+                    part INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_transcript_position
+                    ON transcript_events(file_id, position, part);
+
+                CREATE TABLE IF NOT EXISTS manual_links (
+                    provider_id TEXT PRIMARY KEY,
+                    manual_id TEXT NOT NULL UNIQUE REFERENCES sessions(session_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS known_roots (
                     root TEXT PRIMARY KEY
                 );
@@ -276,10 +432,27 @@ impl Store {
                 [],
             )
             .map_err(|e| format!("failed to create thread_id index: {e}"))?;
-        let _ = self
-            .conn
-            .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"));
-        Ok(())
+        // Only inferred owners follow a provider. Include T3's later corrections,
+        // which arrive via UPDATE even if the transcript itself hasn't changed.
+        for (name, action) in [("insert", "INSERT"), ("update", "UPDATE OF thread_id")] {
+            tx.execute_batch(&format!(
+                "CREATE TRIGGER IF NOT EXISTS link_manual_{name} AFTER {action} ON sessions
+                 WHEN NEW.thread_id IS NOT NULL AND NEW.session_id NOT GLOB 'rem~*'
+                 BEGIN
+                    UPDATE sessions SET thread_id = NEW.thread_id
+                    WHERE session_id = (SELECT manual_id FROM manual_links WHERE provider_id = NEW.session_id)
+                      AND thread_id IS NOT NEW.thread_id;
+                 END;"
+            ))
+            .map_err(|e| format!("creating manual link trigger failed: {e}"))?;
+        }
+        if ver > 0 {
+            self.link_unowned_notes()?;
+        }
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .map_err(|e| format!("updating schema version failed: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("committing schema failed: {e}"))
     }
 
     pub fn record_and_load_roots(&mut self, current: &[PathBuf]) -> Vec<PathBuf> {
@@ -381,27 +554,22 @@ impl Store {
     }
 
     fn session_thread_id(&self, session_id: &str) -> Result<Option<String>, String> {
-        let mut stmt = self
-            .conn
+        self.conn
             .prepare_cached("SELECT thread_id FROM sessions WHERE session_id = ?1")
-            .map_err(|e| format!("session_thread_id prepare failed: {e}"))?;
-        match stmt.query_row(params![session_id], |r| r.get::<_, Option<String>>(0)) {
-            Ok(tid) => Ok(tid),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(format!("session_thread_id failed: {e}")),
-        }
+            .and_then(|mut stmt| stmt.query_row([session_id], |r| r.get(0)))
+            .optional()
+            .map(Option::flatten)
+            .map_err(|e| format!("session_thread_id failed: {e}"))
     }
 
-    /// A note can arrive before its provider session. Recheck ownership on
-    /// update in case a concurrent append assigned a thread during the scan.
-    pub(crate) fn fill_manual_threads(&self) -> Result<(), String> {
-        // Unary + keeps SQLite on the session_id prefix index instead of scanning
-        // every unthreaded transcript through idx_sessions_thread.
+    /// V3 did not record how a non-null manual thread was chosen. Preserve
+    /// those owners and register only the notes that still have no owner.
+    fn link_unowned_notes(&self) -> Result<(), String> {
         let pending = self
             .conn
             .prepare_cached(
                 "SELECT session_id FROM sessions
-                 WHERE session_id GLOB 'rem~s~*' AND +thread_id IS NULL",
+                 WHERE session_id GLOB 'rem~s~*' AND thread_id IS NULL",
             )
             .and_then(|mut stmt| {
                 stmt.query_map([], |r| r.get::<_, String>(0))?
@@ -409,9 +577,13 @@ impl Store {
             })
             .map_err(|e| format!("listing unowned notes failed: {e}"))?;
         for sid in pending {
-            let Some(parent) = sid.strip_prefix("rem~s~").and_then(unescape_manual_component) else {
+            let Some(parent) = sid
+                .strip_prefix("rem~s~")
+                .and_then(unescape_manual_component)
+            else {
                 continue;
             };
+            self.link_manual(&parent, &sid)?;
             if let Some(thread) = self.session_thread_id(&parent)? {
                 self.conn
                     .prepare_cached(
@@ -424,43 +596,15 @@ impl Store {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn insert_event(
-        &self,
-        session_id: &str,
-        seq: i64,
-        ts: i64,
-        role: &str,
-        tool_name: Option<&str>,
-        raw_content: &str,
-        files_touched: Option<&str>,
-    ) -> Result<bool, String> {
-        if is_manual_session_id(session_id) {
-            return Err(format!(
-                "refusing to insert transcript event into reserved manual session '{session_id}'"
-            ));
-        }
-        let content = sanitize_content_cow(raw_content);
-        let mut stmt = self
-            .conn
-            .prepare_cached(
-                "INSERT INTO events (session_id, seq, ts, role, tool_name, content, files_touched)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(session_id, seq) DO NOTHING",
+    fn link_manual(&self, parent: &str, manual: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO manual_links(provider_id, manual_id) VALUES (?1, ?2)
+                 ON CONFLICT(provider_id) DO NOTHING",
+                params![parent, manual],
             )
-            .map_err(|e| format!("insert_event prepare failed: {e}"))?;
-        let rows = stmt
-            .execute(params![
-                session_id,
-                seq,
-                ts,
-                role,
-                tool_name,
-                content.as_ref(),
-                files_touched
-            ])
-            .map_err(|e| format!("insert_event failed: {e}"))?;
-        Ok(rows == 1)
+            .map_err(|e| format!("linking manual session failed: {e}"))?;
+        Ok(())
     }
 
     pub fn append_event(
@@ -472,25 +616,41 @@ impl Store {
         raw_content: &str,
         files_touched: Option<&str>,
     ) -> Result<i64, String> {
-        let content = sanitize_content_cow(raw_content);
-        // Single-statement INSERT ... SELECT MAX(seq)+1 is atomic under SQLite's writer serialization.
-        let mut stmt = self
-            .conn
-            .prepare_cached(
-                "INSERT INTO events (session_id, seq, ts, role, tool_name, content, files_touched)
-                 VALUES (
-                     ?1,
-                     (SELECT COALESCE(MAX(seq) + 1, 0) FROM events WHERE session_id = ?1),
-                     ?2, ?3, ?4, ?5, ?6
-                 )
-                 RETURNING seq",
-            )
-            .map_err(|e| format!("append_event prepare failed: {e}"))?;
-        stmt.query_row(
-            params![session_id, ts, role, tool_name, content.as_ref(), files_touched],
-            |r| r.get::<_, i64>(0),
+        self.append_content(
+            session_id,
+            ts,
+            role,
+            tool_name,
+            &sanitize_content_cow(raw_content),
+            files_touched,
         )
+        .map(|(_, seq)| seq)
         .map_err(|e| format!("append_event failed: {e}"))
+    }
+
+    fn append_content(
+        &self,
+        session_id: &str,
+        ts: i64,
+        role: &str,
+        tool_name: Option<&str>,
+        content: &str,
+        files_touched: Option<&str>,
+    ) -> rusqlite::Result<(i64, i64)> {
+        // Single-statement INSERT ... SELECT MAX(seq)+1 is atomic under SQLite's writer serialization.
+        let mut stmt = self.conn.prepare_cached(
+            "INSERT INTO events (session_id, seq, ts, role, tool_name, content, files_touched)
+             VALUES (
+                 ?1,
+                 (SELECT COALESCE(MAX(seq) + 1, 0) FROM events WHERE session_id = ?1),
+                 ?2, ?3, ?4, ?5, ?6
+             )
+             RETURNING id, seq",
+        )?;
+        stmt.query_row(
+            params![session_id, ts, role, tool_name, content, files_touched],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
     }
 
     /// Atomically validate thread ownership, upsert a manual session, and append a manual event.
@@ -510,59 +670,60 @@ impl Store {
         raw_content: &str,
         files_touched: Option<&str>,
     ) -> Result<(i64, Option<String>), String> {
-        self.conn
-            .execute_batch("BEGIN IMMEDIATE")
+        if !is_manual_session_id(session_id) {
+            return Err("manual notes require a reserved session ID".into());
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
             .map_err(|e| format!("begin manual append tx failed: {e}"))?;
-
-        let result: Result<(i64, Option<String>), String> = (|| {
-            let existing_thread = self.session_thread_id(session_id)?;
-            if let (Some(old), Some(new)) = (existing_thread.as_deref(), explicit_thread_id) {
-                if old != new {
-                    return Err(format!(
-                        "manual session '{session_id}' already belongs to thread '{old}'; refusing to reassign to '{new}'"
-                    ));
-                }
-            }
-
-            let resolved_thread = if let Some(t) = explicit_thread_id {
-                Some(t.to_owned())
-            } else if let Some(t) = existing_thread {
-                Some(t)
-            } else if let Some(t) = fallback_thread_id {
-                Some(t.to_owned())
-            } else if let Some(parent) = parent_session_id {
-                self.session_thread_id(parent)?
-            } else {
-                None
-            };
-
-            self.upsert_session(
-                session_id,
-                resolved_thread.as_deref(),
-                agent,
-                branch,
-                git_sha,
-                ts,
-                title,
-                title.is_some(),
-            )?;
-            let seq = self.append_event(session_id, ts, role, None, raw_content, files_touched)?;
-            Ok((seq, resolved_thread))
-        })();
-
-        match result {
-            Ok(res) => {
-                if let Err(e) = self.conn.execute_batch("COMMIT") {
-                    let _ = self.conn.execute_batch("ROLLBACK");
-                    return Err(format!("commit manual append tx failed: {e}"));
-                }
-                Ok(res)
-            }
-            Err(e) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
-                Err(e)
+        let existing_thread = self.session_thread_id(session_id)?;
+        if let (Some(old), Some(new)) = (existing_thread.as_deref(), explicit_thread_id) {
+            if old != new {
+                return Err(format!(
+                    "manual session '{session_id}' already belongs to thread '{old}'; refusing to reassign to '{new}'"
+                ));
             }
         }
+
+        let unowned = existing_thread.is_none();
+        let resolved_thread = if let Some(t) = explicit_thread_id {
+            Some(t.to_owned())
+        } else if let Some(t) = existing_thread {
+            Some(t)
+        } else if let Some(t) = fallback_thread_id {
+            Some(t.to_owned())
+        } else if let Some(parent) = parent_session_id {
+            self.session_thread_id(parent)?
+        } else {
+            None
+        };
+
+        self.upsert_session(
+            session_id,
+            resolved_thread.as_deref(),
+            agent,
+            branch,
+            git_sha,
+            ts,
+            title,
+            title.is_some(),
+        )?;
+        if let Some(parent) = parent_session_id {
+            if explicit_thread_id.is_some() {
+                // Confirming the current inferred owner explicitly pins it too.
+                self.conn
+                    .execute(
+                        "DELETE FROM manual_links WHERE manual_id = ?1",
+                        [session_id],
+                    )
+                    .map_err(|e| format!("pinning manual thread failed: {e}"))?;
+            } else if unowned && fallback_thread_id.is_none() {
+                self.link_manual(parent, session_id)?;
+            }
+        }
+        let seq = self.append_event(session_id, ts, role, None, raw_content, files_touched)?;
+        tx.commit()
+            .map_err(|e| format!("commit manual append tx failed: {e}"))?;
+        Ok((seq, resolved_thread))
     }
 
     pub fn list_sessions(
@@ -1363,7 +1524,7 @@ mod tests {
                 .upsert_session(sid, tid, "claude-code", Some("main"), None, ts, None, false)
                 .unwrap();
             store
-                .insert_event(sid, 0, ts, "assistant", None, "sharedterm", None)
+                .append_event(sid, ts, "assistant", None, "sharedterm", None)
                 .unwrap();
         }
         store
@@ -1422,9 +1583,8 @@ mod tests {
             )
             .unwrap();
         store
-            .insert_event(
+            .append_event(
                 "s1",
-                0,
                 1001,
                 "tool_call",
                 Some("mcp__rem__memory_append"),
@@ -1433,9 +1593,8 @@ mod tests {
             )
             .unwrap();
         store
-            .insert_event(
+            .append_event(
                 "s1",
-                1,
                 1002,
                 "tool_result",
                 None,
@@ -1444,9 +1603,8 @@ mod tests {
             )
             .unwrap();
         store
-            .insert_event(
+            .append_event(
                 "s1",
-                2,
                 1003,
                 "decision",
                 None,
@@ -1457,9 +1615,8 @@ mod tests {
 
         // Antigravity pretty-prints rem results; another server's memory tool is not rem.
         store
-            .insert_event(
+            .append_event(
                 "s1",
-                3,
                 1004,
                 "tool_result",
                 None,
@@ -1468,9 +1625,8 @@ mod tests {
             )
             .unwrap();
         store
-            .insert_event(
+            .append_event(
                 "s1",
-                4,
                 1005,
                 "tool_call",
                 Some("mcp__memory__create_entities"),
@@ -1480,9 +1636,8 @@ mod tests {
             .unwrap();
         // Codex wraps the call in an `exec` script and the result in its script output.
         store
-            .insert_event(
+            .append_event(
                 "s1",
-                5,
                 1006,
                 "tool_call",
                 Some("exec"),
@@ -1491,9 +1646,8 @@ mod tests {
             )
             .unwrap();
         store
-            .insert_event(
+            .append_event(
                 "s1",
-                6,
                 1007,
                 "tool_result",
                 None,
@@ -1565,9 +1719,8 @@ mod tests {
         ];
         for (seq, content) in calls.iter().enumerate() {
             store
-                .insert_event(
+                .append_event(
                     "s",
-                    seq as i64,
                     seq as i64,
                     "tool_call",
                     Some("call_mcp_tool"),
@@ -1596,7 +1749,7 @@ mod tests {
                 .upsert_session(sid, None, "claude-code", None, None, 1000, None, false)
                 .unwrap();
             store
-                .insert_event(sid, 0, 1000, "user", None, "roadmap", None)
+                .append_event(sid, 1000, "user", None, "roadmap", None)
                 .unwrap();
         }
         let ids = |exclude| -> Vec<String> {
@@ -1625,9 +1778,8 @@ mod tests {
             .upsert_session("s1", None, "claude", Some("main"), None, 1000, None, false)
             .unwrap();
         store
-            .insert_event(
+            .append_event(
                 "s1",
-                0,
                 1001,
                 "decision",
                 None,
@@ -1662,24 +1814,17 @@ mod tests {
     }
 
     #[test]
-    fn insert_event_reports_actual_insert_and_rejects_reserved_manual_namespace() {
+    fn transcript_parts_replay_independently_and_reject_manual_ids() {
         let store = Store::open(Path::new(":memory:")).unwrap();
         store
             .upsert_session("s1", None, "claude-code", None, None, 1000, None, false)
             .unwrap();
-        assert!(store
-            .insert_event("s1", 0, 1001, "user", None, "first", None)
-            .unwrap());
-        assert!(!store
-            .insert_event("s1", 0, 1002, "user", None, "duplicate", None)
-            .unwrap());
-        let events = store.read_session("s1", 0, Some(10), 4096, &[]).unwrap().events;
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].content, "first");
-
-        let err = store
-            .insert_event("rem~s~s1", 0, 1003, "user", None, "reserved", None)
-            .unwrap_err();
+        let part = || ("assistant".into(), None, "same".into(), None);
+        let mut source = Transcript::new(&store, "claude.jsonl", 0);
+        assert_eq!(source.ingest("s1", 0, 1001, [part(), part()]).unwrap(), 2);
+        let mut replay = Transcript::new(&store, "claude.jsonl", 0);
+        assert_eq!(replay.ingest("s1", 0, 1002, [part(), part()]).unwrap(), 0);
+        let err = replay.ingest("rem~s~s1", 0, 1003, [part()]).unwrap_err();
         assert!(err.contains("reserved manual session"));
     }
 

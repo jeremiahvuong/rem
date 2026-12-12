@@ -27,6 +27,10 @@ Specifically made in mind for [T3 Code](https://t3.codes/), however works with v
 - `memory_query` — read-only SQLite `SELECT`/`WITH` escape hatch (2s timeout)
 - `memory_append` — append an explicit `handoff`, `decision`, or `note`
 
+`memory_append` returns a dedicated manual session ID. Read that ID to see the notes alone, or use `memory_read(thread_id)` for notes alongside the transcript. A note that inherits its provider's thread follows later T3 corrections. Passing an explicit `thread_id` pins the note session to that thread.
+
+On upgrade, rem keeps existing events and cursors. If a transcript is replayed, rem can recover a previously skipped turn by appending it at the end of the session. Existing sequence numbers stay valid. The upgrade does not force a full history scan.
+
 `memory_search` skips the caller's session when it can identify it from request metadata, Claude Code, or T3's active provider. The response names it in `excluded_session`. Earlier sessions in the same thread remain searchable. Default search also skips rem's own tool calls and results. Set `role` to `tool_call` or `tool_result` to inspect them, or use `memory_read` to read any session directly.
 
 ## Explorer

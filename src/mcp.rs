@@ -874,28 +874,41 @@ mod tests {
             args["sync"] = json!(false);
             serde_json::from_str(&dispatch_tool(&mut cache, name, &args, None).unwrap()).unwrap()
         };
+        let inline_pgp = json!({
+            "k": "-----BEGIN PGP PRIVATE KEY BLOCK----- Comment: {\"user\":\"bob\"}, {\"id\":1}\n\nlQOYBFinlinecanary9988",
+            "next": "keep"
+        })
+        .to_string();
         call(
             "memory_append",
             json!({
-                "session_id": "s", "content": concat!(
-                    "Uploaded with Bearer abcde12345fghij.\n",
-                    "1\t-----BEGIN PRIVATE KEY-----\n2\tnumbereddummykeyfixture\n",
-                    r#"curl -d '{"first":1,"key":"-----BEGIN PGP PRIVATE KEY BLOCK-----\n"#,
-                    r#"Comment: users'"'"', 2025\n\npgpdummykeyfixture\n-----END PGP PRIVATE KEY BLOCK-----","next":2}'"#
+                "session_id": "s", "content": format!(
+                    "Uploaded with Bearer abcde12345fghij.\n1\t-----BEGIN PRIVATE KEY-----\n2\tnumbereddummykeyfixture\n\
+                     curl -d '{{\"first\":1,\"key\":\"-----BEGIN PGP PRIVATE KEY BLOCK-----\\nComment: users'\"'\"', 2025\\n\\npgpdummykeyfixture\\n-----END PGP PRIVATE KEY BLOCK-----\",\"next\":2}}'\n\
+                     {inline_pgp}"
                 ),
                 "title": "Upload sk-proj-titlecanary123456",
-                "files_touched": ["src/upload.rs", r"https://x.test/?client_secret=foo!filecanary\u003dhiddenurlfixture\u0026ok=1"]
+                "files_touched": [
+                    "src/upload.rs",
+                    r"https://x.test/?client_secret=foo!filecanary\u003dhiddenurlfixture\u0026ok=1",
+                    inline_pgp
+                ]
             }),
         );
         let sql = "SELECT content, files_touched FROM events";
         let row = &call("memory_query", json!({"sql": sql}))["rows"][0];
-        assert_eq!(row["content"], concat!(
-            "Uploaded with Bearer [REDACTED]\n1\t[PRIVATE KEY REDACTED]\n",
-            r#"curl -d '{"first":1,"key":"[PRIVATE KEY REDACTED]","next":2}'"#
+        let redacted_inline = r#"{"k":"[PRIVATE KEY REDACTED]","next":"keep"}"#;
+        assert_eq!(row["content"], format!(
+            "Uploaded with Bearer [REDACTED]\n1\t[PRIVATE KEY REDACTED]\n\
+             curl -d '{{\"first\":1,\"key\":\"[PRIVATE KEY REDACTED]\",\"next\":2}}'\n\
+             {redacted_inline}"
         ));
-        assert_eq!(row["files_touched"], r"src/upload.rs https://x.test/?client_secret=[REDACTED]\u0026ok=1");
+        assert_eq!(
+            row["files_touched"],
+            format!(r"src/upload.rs https://x.test/?client_secret=[REDACTED]\u0026ok=1 {redacted_inline}")
+        );
         let fts = "SELECT count(*) AS n FROM events_fts WHERE events_fts MATCH
-                   'abcde12345fghij OR numbereddummykeyfixture OR npgpdummykeyfixture OR filecanary OR u003dhiddenurlfixture'";
+                   'abcde12345fghij OR numbereddummykeyfixture OR npgpdummykeyfixture OR filecanary OR u003dhiddenurlfixture OR lQOYBFinlinecanary9988 OR nlQOYBFinlinecanary9988'";
         assert_eq!(call("memory_query", json!({"sql": fts}))["rows"][0]["n"], 0);
         let hits = call("memory_search", json!({"query": "upload"}));
         assert_eq!(hits["hits"][0]["title"], "Upload sk-proj-[REDACTED]");

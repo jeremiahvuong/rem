@@ -8,7 +8,7 @@
 //!   every step:       5.1.1 created-at (unix seconds)
 //! `conversation_summaries.db` maps each conversation to its title and workspace folders.
 
-use crate::db::{now_ms, open_foreign, Store};
+use crate::db::{now_ms, open_foreign, AppendError, Store};
 use crate::sync::{
     clean_user_prompt, extract_file_paths_from_json, file_mtime_and_len, first_line_title,
     save_cursor, CursorMap, ProjectMatcher, SyncStats,
@@ -73,7 +73,8 @@ pub(crate) fn sync_antigravity_with_cache(
             }
             stats.files_scanned += 1;
             let db = dir.join("conversations").join(format!("{id}.db"));
-            ingest_conversation(store, &db, &id, &title, cursors, stats)?;
+            let result = ingest_conversation(store, &db, &id, &title, cursors, stats);
+            stats.finish_file(result)?;
         }
     }
     Ok(())
@@ -103,7 +104,7 @@ fn ingest_conversation(
     title: &str,
     cursors: &mut CursorMap,
     stats: &mut SyncStats,
-) -> Result<(), String> {
+) -> Result<(), AppendError> {
     // Writes land in `-wal` first, so the newest of the two mtimes tells us if anything changed.
     let wal = PathBuf::from(format!("{}-wal", db.display()));
     let Some(mtime) = [db, wal.as_path()]
@@ -134,12 +135,8 @@ fn ingest_conversation(
     };
     let title = (!title.is_empty()).then_some(title);
 
-    store
-        .conn()
-        .execute_batch("BEGIN")
-        .map_err(|e| format!("begin tx failed: {e}"))?;
-
-    let result: Result<usize, String> = (|| {
+    let added = {
+        let tx = store.conn().unchecked_transaction().map_err(|e| e.to_string())?;
         let mut next_idx = start_idx as i64;
         let mut added = 0usize;
         let mut stopped_on_running = false;
@@ -235,27 +232,15 @@ fn ingest_conversation(
         // When stopped on a running step, save mtime=0 so the next sync re-checks even within the same ms.
         let cursor_mtime = if stopped_on_running { 0 } else { mtime };
         save_cursor(store, &key, next_idx as u64, cursor_mtime, next_seq)?;
+        tx.commit().map_err(|e| e.to_string())?;
         cursors.insert(key, (next_idx as u64, cursor_mtime, next_seq));
-        Ok(added)
-    })();
-
-    match result {
-        Ok(added) => {
-            if let Err(e) = store.conn().execute_batch("COMMIT") {
-                let _ = store.conn().execute_batch("ROLLBACK");
-                return Err(format!("commit tx failed: {e}"));
-            }
-            if added > 0 {
-                stats.files_ingested += 1;
-                stats.events_added += added;
-            }
-            Ok(())
-        }
-        Err(e) => {
-            let _ = store.conn().execute_batch("ROLLBACK");
-            Err(e)
-        }
+        added
+    };
+    if added > 0 {
+        stats.files_ingested += 1;
+        stats.events_added += added;
     }
+    Ok(())
 }
 
 #[cfg(test)]

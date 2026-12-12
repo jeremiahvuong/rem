@@ -16,7 +16,7 @@ pub const RESPONSE_BUDGET: usize = 256 * 1024;
 pub const RESPONSE_RESERVE: usize = 64;
 const DEFAULT_READ_EVENTS: i64 = 21;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 6;
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -53,6 +53,77 @@ pub struct Store {
     pub(crate) last_t3_sync: Option<crate::t3::SyncStamp>,
 }
 
+#[derive(Debug)]
+pub(crate) enum AppendError {
+    Conflict(String),
+    Storage(String),
+}
+
+impl From<String> for AppendError {
+    fn from(message: String) -> Self {
+        Self::Storage(message)
+    }
+}
+
+impl From<AppendError> for String {
+    fn from(error: AppendError) -> Self {
+        match error {
+            AppendError::Conflict(message) | AppendError::Storage(message) => message,
+        }
+    }
+}
+
+/// Local ingestion and peer imports must compare the same values they write.
+pub(crate) struct EventText<'a> {
+    pub tool: Option<Cow<'a, str>>,
+    pub content: Cow<'a, str>,
+    pub files: Option<Cow<'a, str>>,
+}
+
+impl<'a> EventText<'a> {
+    pub fn new(tool: Option<&'a str>, content: &'a str, files: Option<&'a str>) -> Self {
+        Self {
+            tool: tool.map(redact_secrets_cow),
+            content: sanitize_content_cow(content),
+            files: files.map(redact_secrets_cow),
+        }
+    }
+
+    pub fn matching_row(
+        &self, db: &Connection, sid: &str, seq: i64, ts: i64, role: &str, keep_local: bool,
+    ) -> rusqlite::Result<Option<(i64, bool)>> {
+        let mut stmt = db.prepare_cached(
+            "SELECT id, is_remote, ts, tool_name, files_touched FROM events
+             WHERE session_id = ?1 AND seq = ?2 AND ((?3 AND is_remote = 0) OR (role = ?4 AND content = ?5))",
+        )?;
+        let mut rows = stmt.query(params![sid, seq, keep_local, role, self.content])?;
+        let Some(row) = rows.next()? else { return Ok(None) };
+        let remote = row.get::<_, bool>(1)?;
+        let hit = Some((row.get(0)?, remote));
+        if keep_local && !remote {
+            return Ok(hit);
+        }
+        // Older databases stored raw tool names and paths. Compare them in
+        // memory so the original append-only rows remain untouched.
+        let matches = |index, field: Option<&str>| -> rusqlite::Result<bool> {
+            let old = row.get::<_, Option<String>>(index)?;
+            Ok(old.as_deref() == field || old.as_deref().map(redact_secrets_cow).as_deref() == field)
+        };
+        if !matches(3, self.tool.as_deref())? || !matches(4, self.files.as_deref())? {
+            return Ok(None);
+        }
+        // A file's mtime can vary on replay. For lossy redactions require
+        // matching timestamps too, since distinct calls can look identical.
+        if row.get::<_, i64>(2)? != ts
+            && [Some(self.content.as_ref()), self.tool.as_deref(), self.files.as_deref()]
+                .into_iter().flatten().any(|s| s.contains("[REDACTED]") || s.contains("[PRIVATE KEY REDACTED]"))
+        {
+            return Ok(None);
+        }
+        Ok(hit)
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct SessionSummary {
     pub session_id: String,
@@ -66,6 +137,8 @@ pub struct SessionSummary {
     pub event_count: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -167,6 +240,10 @@ impl Store {
         Ok(store)
     }
 
+    pub fn path(&self) -> &Path {
+        &self.db_path
+    }
+
     pub fn conn(&self) -> &Connection {
         &self.conn
     }
@@ -176,25 +253,26 @@ impl Store {
     }
 
     fn init_schema(&self) -> Result<(), String> {
-        let ver: i64 = self
-            .conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap_or(0);
+        let ver: i64 = self.conn.pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(|e| format!("failed to read schema version: {e}"))?;
         if ver >= SCHEMA_VERSION {
             return Ok(());
         }
 
-        self.conn
-            .execute_batch(
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to start schema migration: {e}"))?;
+        tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS sessions (
-                    session_id TEXT PRIMARY KEY,
-                    thread_id  TEXT,
-                    agent      TEXT NOT NULL,
-                    branch     TEXT,
-                    git_sha    TEXT,
-                    started_at INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL,
-                    title      TEXT
+                    session_id   TEXT PRIMARY KEY,
+                    thread_id    TEXT,
+                    agent        TEXT NOT NULL,
+                    branch       TEXT,
+                    git_sha      TEXT,
+                    started_at   INTEGER NOT NULL,
+                    updated_at   INTEGER NOT NULL,
+                    title        TEXT,
+                    machine_id   TEXT,
+                    title_custom INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS events (
@@ -206,6 +284,7 @@ impl Store {
                     tool_name     TEXT,
                     content       TEXT NOT NULL,
                     files_touched TEXT,
+                    is_remote     INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(session_id, seq)
                 );
 
@@ -248,30 +327,89 @@ impl Store {
 
                 CREATE TABLE IF NOT EXISTS adopted_threads (
                     thread_id   TEXT PRIMARY KEY,
-                    origin_root TEXT NOT NULL
+                    origin_root TEXT NOT NULL,
+                    is_remote   INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS db_meta (
                     key   TEXT PRIMARY KEY,
                     value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS remote_state (
+                    id               INTEGER PRIMARY KEY CHECK (id = 1),
+                    replica_id       TEXT,
+                    legacy_suffix    TEXT,
+                    project_key      TEXT,
+                    target_hash      TEXT,
+                    published_oid    TEXT,
+                    last_exported_id INTEGER NOT NULL DEFAULT 0,
+                    export_seq       INTEGER NOT NULL DEFAULT 0,
+                    meta_hash        TEXT,
+                    last_error       TEXT
+                );
+
+                INSERT OR IGNORE INTO remote_state (id) VALUES (1);
+
+                CREATE TABLE IF NOT EXISTS remote_duplicates (
+                    event_id INTEGER PRIMARY KEY REFERENCES events(id)
+                );
+
+                CREATE TABLE IF NOT EXISTS remote_conflicts (
+                    machine_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    local_id   TEXT NOT NULL REFERENCES sessions(session_id),
+                    PRIMARY KEY(machine_id, session_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS remote_peers (
+                    machine_id    TEXT PRIMARY KEY,
+                    label         TEXT,
+                    last_event_id INTEGER NOT NULL DEFAULT 0,
+                    meta_hash     TEXT,
+                    ref_oid       TEXT,
+                    synced_at     INTEGER NOT NULL DEFAULT 0
                 );",
             )
             .map_err(|e| format!("failed to initialize schema: {e}"))?;
 
-        // Safe migration for DBs created before thread_id existed.
-        let _ = self
-            .conn
-            .execute("ALTER TABLE sessions ADD COLUMN thread_id TEXT", []);
-        self.conn
-            .execute(
-                "CREATE INDEX IF NOT EXISTS idx_sessions_thread ON sessions(thread_id)",
-                [],
-            )
-            .map_err(|e| format!("failed to create thread_id index: {e}"))?;
-        let _ = self
-            .conn
-            .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"));
-        Ok(())
+        // The initial v4 schema had no replica_id. Check columns inside the migration
+        // transaction so simultaneous opens and interrupted upgrades are safe.
+        for (table, column, ty) in [
+            ("sessions", "thread_id", "TEXT"),
+            ("sessions", "machine_id", "TEXT"),
+            ("sessions", "title_custom", "INTEGER NOT NULL DEFAULT 0"),
+            ("events", "is_remote", "INTEGER NOT NULL DEFAULT 0"),
+            ("adopted_threads", "is_remote", "INTEGER NOT NULL DEFAULT 0"),
+            ("remote_state", "replica_id", "TEXT"),
+            ("remote_state", "legacy_suffix", "TEXT"),
+            ("remote_state", "target_hash", "TEXT"),
+            ("remote_state", "published_oid", "TEXT"),
+        ] {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2 COLLATE NOCASE)",
+                [table, column], |r| r.get(0),
+            ).map_err(|e| e.to_string())?;
+            if !exists {
+                tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"), [])
+                    .map_err(|e| format!("failed to migrate {table}.{column}: {e}"))?;
+                // Before v6, local and synced adoptions were indistinguishable.
+                // Where peers existed, let local T3 reconfirm the links before following them.
+                if table == "adopted_threads" {
+                    tx.execute("UPDATE adopted_threads SET is_remote = 1 WHERE EXISTS (SELECT 1 FROM remote_peers)", [])
+                        .map_err(|e| format!("failed to migrate adopted threads: {e}"))?;
+                }
+            }
+        }
+        // Older errors could contain credentials from the Git command line.
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_thread ON sessions(thread_id);
+             UPDATE remote_state SET replica_id = COALESCE(replica_id, lower(hex(randomblob(8)))),
+                                     last_error = NULL WHERE id = 1;
+             UPDATE remote_state SET legacy_suffix = substr(replica_id, 1, 8) WHERE legacy_suffix IS NULL;",
+        ).and_then(|_| tx.pragma_update(None, "user_version", SCHEMA_VERSION))
+            .and_then(|_| tx.commit())
+            .map_err(|e| format!("failed to finish schema migration: {e}"))
     }
 
     pub fn load_all_cursors(&self) -> HashMap<String, (u64, i64, i64)> {
@@ -317,32 +455,89 @@ impl Store {
         overwrite_title: bool,
     ) -> Result<(), String> {
         let redacted_title = title.map(redact_secrets_cow);
+        let custom_flag: i64 = if overwrite_title && redacted_title.is_some() { 1 } else { 0 };
         let mut stmt = self
             .conn
             .prepare_cached(
-                "INSERT INTO sessions (session_id, thread_id, agent, branch, git_sha, started_at, updated_at, title)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)
+                "INSERT INTO sessions (session_id, thread_id, agent, branch, git_sha, started_at, updated_at, title, title_custom)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?9)
                  ON CONFLICT(session_id) DO UPDATE SET
                     thread_id = COALESCE(excluded.thread_id, sessions.thread_id),
                     branch = COALESCE(excluded.branch, sessions.branch),
                     git_sha = COALESCE(excluded.git_sha, sessions.git_sha),
+                    started_at = MIN(sessions.started_at, excluded.started_at),
                     updated_at = MAX(sessions.updated_at, excluded.updated_at),
                     title = CASE WHEN ?8 THEN COALESCE(excluded.title, sessions.title)
-                                 ELSE COALESCE(sessions.title, excluded.title) END",
+                                 ELSE COALESCE(sessions.title, excluded.title) END,
+                    title_custom = MAX(sessions.title_custom, excluded.title_custom)
+                 WHERE sessions.machine_id IS NULL",
             )
             .map_err(|e| format!("upsert_session prepare failed: {e}"))?;
-        stmt.execute(params![
-            session_id,
+        let mut apply = |id: &str| stmt.execute(params![
+            id,
             thread_id,
             agent,
             branch,
             git_sha,
             ts,
             redacted_title.as_deref(),
-            overwrite_title
+            overwrite_title,
+            custom_flag
         ])
-        .map_err(|e| format!("upsert_session failed: {e}"))?;
+        .map_err(|e| format!("upsert_session failed: {e}"));
+        if apply(session_id)? == 0 && apply(&self.local_fork(session_id)?)? == 0 {
+            return Err(format!("local fork of {session_id} belongs to a peer"));
+        }
         Ok(())
+    }
+
+    // A local provider may start writing an ID already imported from a peer.
+    // Keep the local fork stable even if the database changes publishing ID.
+    fn local_fork(&self, sid: &str) -> Result<String, String> {
+        let err = |e: rusqlite::Error| format!("failed to resolve local fork: {e}");
+        let suffix = self.conn.prepare_cached("SELECT legacy_suffix FROM remote_state WHERE id = 1")
+            .and_then(|mut s| s.query_row([], |r| r.get::<_, String>(0)))
+            .map_err(err)?;
+        self.writable_fork(sid, "local", &suffix)
+    }
+
+    // A copied database may have inherited the same suffix as a peer. Skip
+    // peer-owned IDs in a stable order and reuse our existing fork on replay.
+    fn writable_fork(&self, sid: &str, kind: &str, suffix: &str) -> Result<String, String> {
+        let err = |e: rusqlite::Error| format!("failed to check fork owner: {e}");
+        let mut peer = self.conn.prepare_cached(
+            "SELECT 1 FROM sessions WHERE session_id = ?1 AND machine_id IS NOT NULL",
+        ).map_err(err)?;
+        let mut n = u32::from_str_radix(suffix, 16).map_err(|_| "invalid replica suffix")?;
+        loop {
+            let id = format!("{sid}:{kind}:{n:08x}");
+            if !peer.exists([&id]).map_err(err)? {
+                return Ok(id);
+            }
+            n = n.wrapping_add(1);
+        }
+    }
+
+    /// Append to a peer-owned session under a local ID, inheriting its thread.
+    pub(crate) fn append_target(
+        &self, requested: Option<&str>, branch: &str, day: i64,
+    ) -> Result<(String, Option<String>), String> {
+        let err = |e: rusqlite::Error| format!("failed to resolve append target: {e}");
+        let suffix = || self.conn.prepare_cached(
+            "SELECT substr(replica_id, 1, 8) FROM remote_state WHERE id = 1 AND length(replica_id) >= 8",
+        )
+            .and_then(|mut s| s.query_row([], |r| r.get::<_, String>(0))).map_err(err);
+        let sid = match requested {
+            Some(id) => id.to_owned(),
+            None => format!("manual-{branch}-{day}@{}", suffix()?),
+        };
+        let parent = self.conn.prepare_cached(
+            "SELECT thread_id FROM sessions WHERE session_id = ?1 AND machine_id IS NOT NULL",
+        ).and_then(|mut s| s.query_row([&sid], |r| r.get(0)).optional()).map_err(err)?;
+        Ok(match parent {
+            Some(thread) => (self.writable_fork(&sid, "append", &suffix()?)?, thread),
+            None => (sid, None),
+        })
     }
 
     pub fn append_event(
@@ -354,27 +549,42 @@ impl Store {
         tool_name: Option<&str>,
         raw_content: &str,
         files_touched: Option<&str>,
-    ) -> Result<i64, String> {
-        let content = sanitize_content_cow(raw_content);
+    ) -> Result<i64, AppendError> {
+        let text = EventText::new(tool_name, raw_content, files_touched);
 
         if let Some(explicit_seq) = seq {
-            let mut stmt = self
-                .conn
-                .prepare_cached(
-                    "INSERT OR IGNORE INTO events (session_id, seq, ts, role, tool_name, content, files_touched)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                )
-                .map_err(|e| format!("append_event prepare failed: {e}"))?;
-            stmt.execute(params![
-                session_id,
-                explicit_seq,
-                ts,
-                role,
-                tool_name,
-                content.as_ref(),
-                files_touched
-            ])
-            .map_err(|e| format!("append_event failed: {e}"))?;
+            let err = |e: rusqlite::Error| format!("append_event failed: {e}");
+            let mut stmt = self.conn.prepare_cached(
+                "INSERT OR IGNORE INTO events (session_id, seq, ts, role, tool_name, content, files_touched)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 FROM sessions WHERE session_id = ?1 AND machine_id IS NULL",
+            ).map_err(err)?;
+            let mut insert = |id: &str| stmt.execute(params![
+                id, explicit_seq, ts, role, text.tool, text.content, text.files,
+            ]).map_err(err);
+            if insert(session_id)? != 0 {
+                return Ok(explicit_seq);
+            }
+            // A shared opening can stay in place. A divergent local turn must
+            // survive even when a pre-v6 import already occupied this slot.
+            let replay = |id: &str, keep_local| text
+                .matching_row(&self.conn, id, explicit_seq, ts, role, keep_local)
+                .map(|row| row.is_some()).map_err(err);
+            if !replay(session_id, true)? {
+                let fork = self.local_fork(session_id)?;
+                // For a peer-owned ID upsert_session already created the fork.
+                // Older mixed sessions can instead be owned by us.
+                self.conn.prepare_cached(
+                    "INSERT OR IGNORE INTO sessions (session_id, thread_id, agent, branch, git_sha,
+                         started_at, updated_at, title, title_custom)
+                     SELECT ?2, thread_id, agent, branch, git_sha, started_at, updated_at, title, title_custom
+                     FROM sessions WHERE session_id = ?1 AND machine_id IS NULL",
+                ).and_then(|mut s| s.execute([session_id, &fork])).map_err(err)?;
+                if insert(&fork)? == 0 && !replay(&fork, false)? {
+                    return Err(AppendError::Conflict(format!(
+                        "unresolved local turn conflict in {} at {explicit_seq}", redact_secrets_cow(&fork)
+                    )));
+                }
+            }
             return Ok(explicit_seq);
         }
 
@@ -392,10 +602,10 @@ impl Store {
             )
             .map_err(|e| format!("append_event prepare failed: {e}"))?;
         stmt.query_row(
-            params![session_id, ts, role, tool_name, content.as_ref(), files_touched],
+            params![session_id, ts, role, text.tool, text.content, text.files],
             |r| r.get::<_, i64>(0),
         )
-        .map_err(|e| format!("append_event failed: {e}"))
+        .map_err(|e| AppendError::Storage(format!("append_event failed: {e}")))
     }
 
     pub fn list_sessions(
@@ -412,14 +622,19 @@ impl Store {
             .prepare_cached(
                 "SELECT s.session_id, s.thread_id, s.agent, s.branch, s.git_sha, s.started_at, s.updated_at, s.title,
                         (SELECT COUNT(*) FROM events e WHERE e.session_id = s.session_id) AS event_count,
-                        a.origin_root
+                        a.origin_root,
+                        COALESCE(rp.label, s.machine_id)
                  FROM sessions s
-                 LEFT JOIN sessions p ON p.session_id = substr(s.session_id, 1, instr(s.session_id || ':', ':') - 1)
-                 LEFT JOIN adopted_threads a ON a.thread_id = p.thread_id
+                 LEFT JOIN sessions p ON p.session_id = substr(s.session_id, 1, instr(s.session_id, ':subagent:') - 1)
+                      AND s.session_id GLOB '*:subagent:*' AND p.machine_id IS s.machine_id
+                      AND instr(s.session_id, ':peer:') = 0 AND instr(s.session_id, ':local:') = 0
+                 LEFT JOIN adopted_threads a ON a.thread_id = COALESCE(s.thread_id, p.thread_id)
+                 LEFT JOIN remote_peers rp ON rp.machine_id = s.machine_id
                  WHERE (?1 IS NULL OR (s.branch = ?1 AND a.origin_root IS NULL))
                    AND (?2 IS NULL OR s.agent = ?2)
                    AND (?3 IS NULL OR s.thread_id = ?3)
                    AND (?4 IS NULL OR s.updated_at >= ?4)
+                   AND (s.session_id NOT GLOB '*:local:????????' OR event_count > 0)
                  ORDER BY s.updated_at DESC
                  LIMIT ?5",
             )
@@ -438,6 +653,7 @@ impl Store {
                     title: r.get(7)?,
                     event_count: r.get(8)?,
                     origin: r.get(9)?,
+                    machine: r.get(10)?,
                 })
             })
             .map_err(|e| format!("list_sessions query failed: {e}"))?;
@@ -507,8 +723,10 @@ impl Store {
                  FROM events_fts
                  JOIN events e ON e.id = events_fts.rowid
                  JOIN sessions s ON s.session_id = e.session_id
-                 LEFT JOIN sessions p ON p.session_id = substr(s.session_id, 1, instr(s.session_id || ':', ':') - 1)
-                 LEFT JOIN adopted_threads a ON a.thread_id = p.thread_id
+                 LEFT JOIN sessions p ON p.session_id = substr(s.session_id, 1, instr(s.session_id, ':subagent:') - 1)
+                      AND s.session_id GLOB '*:subagent:*' AND p.machine_id IS s.machine_id
+                      AND instr(s.session_id, ':peer:') = 0 AND instr(s.session_id, ':local:') = 0
+                 LEFT JOIN adopted_threads a ON a.thread_id = COALESCE(s.thread_id, p.thread_id)
                  WHERE events_fts MATCH ?1
                    AND (?2 IS NULL OR (s.branch = ?2 AND a.origin_root IS NULL))
                    AND (?3 IS NULL OR e.role = ?3)
@@ -536,7 +754,11 @@ impl Store {
                    ))
                    AND (?4 IS NULL OR COALESCE(e.files_touched, '') LIKE ?4)
                    AND (?5 IS NULL OR e.ts >= ?5)
-                   AND (?7 IS NULL OR e.session_id <> ?7)
+                   -- The caller may also own a local fork. Keep other copies and subagents.
+                   AND (?7 IS NULL OR (e.session_id <> ?7 AND (s.machine_id IS NOT NULL
+                        OR e.session_id NOT GLOB '*:local:????????'
+                        OR substr(e.session_id, -8) GLOB '*[^0-9a-fA-F]*'
+                        OR substr(e.session_id, 1, length(e.session_id) - length(':local:00000000')) <> ?7)))
                  ORDER BY score ASC, e.ts DESC
                  LIMIT ?6",
             )
@@ -955,11 +1177,22 @@ fn relaxed_or_query(raw: &str) -> Option<String> {
 
 pub fn sanitize_content_cow(input: &str) -> Cow<'_, str> {
     let redacted = redact_secrets_cow(input);
-    if redacted.len() > MAX_EVENT_CHARS {
+    // A peer can already have applied the byte cap, including our truncation notice.
+    if redacted.len() > MAX_EVENT_CHARS && !already_truncated(&redacted) {
         Cow::Owned(truncate_utf8(&redacted, MAX_EVENT_CHARS))
     } else {
         redacted
     }
+}
+
+fn already_truncated(s: &str) -> bool {
+    if s.len() > MAX_EVENT_CHARS + 48 {
+        return false;
+    }
+    s.rsplit_once("\n...[truncated ").is_some_and(|(body, rest)| {
+        (MAX_EVENT_CHARS - 3..=MAX_EVENT_CHARS).contains(&body.len())
+            && rest.strip_suffix(" bytes]").is_some_and(|n| n.parse::<usize>().is_ok())
+    })
 }
 
 pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -1140,6 +1373,110 @@ pub fn redact_secrets_cow(input: &str) -> Cow<'_, str> {
 mod tests {
     use super::*;
     use std::env;
+
+    #[test]
+    fn legacy_sync_state_gets_a_stable_replica_id_and_drops_sensitive_errors() {
+        let path = env::temp_dir().join(format!("rem-legacy-{}-{}.db", std::process::id(), now_ms()));
+        Connection::open(&path).unwrap().execute_batch(
+            "CREATE TABLE remote_state (
+                id INTEGER PRIMARY KEY, project_key TEXT, last_exported_id INTEGER DEFAULT 0,
+                export_seq INTEGER DEFAULT 0, meta_hash TEXT, last_error TEXT
+             );
+             INSERT INTO remote_state (id, last_error) VALUES (1, 'legacy credentials');
+             PRAGMA user_version = 4;"
+        ).unwrap();
+        let store = Store::open(&path).unwrap();
+        let id = crate::remote::replica_id(&store).unwrap();
+        assert_eq!(id.len(), 16);
+        assert!(store.conn().query_row("SELECT last_error IS NULL FROM remote_state", [], |r| r.get::<_, bool>(0)).unwrap());
+        drop(store);
+        assert_eq!(id, crate::remote::replica_id(&Store::open(&path).unwrap()).unwrap());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn legacy_peer_turn_in_a_local_session_does_not_swallow_the_next_local_turn() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store.upsert_session("s", Some("t"), "codex", None, None, 1, None, false).unwrap();
+        store.conn().execute_batch(
+            "INSERT INTO events(session_id, seq, ts, role, content, is_remote)
+             VALUES ('s', 1, 1, 'user', 'other machine', 1);"
+        ).unwrap();
+        for _ in 0..2 {
+            store.append_event("s", Some(1), 2, "user", None, "this machine", None).unwrap();
+        }
+        let turns = store.read_thread("t", 0, None, ReadOptions::capped(0), &[]).unwrap().events;
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].content, "other machine");
+        assert_eq!(turns[1].content, "this machine");
+    }
+
+    #[test]
+    fn copied_database_keeps_a_writable_fork_when_the_original_claims_its_suffix() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store.conn().execute_batch(
+            "UPDATE remote_state SET legacy_suffix = 'ffffffff';
+             INSERT INTO sessions(session_id, machine_id, agent, started_at, updated_at)
+             VALUES ('s', 'peer', 'codex', 1, 1), ('s:local:ffffffff', 'original', 'codex', 1, 1);
+             INSERT INTO events(session_id, seq, ts, role, content, is_remote)
+             VALUES ('s', 0, 1, 'user', 'opening', 1), ('s:local:ffffffff', 1, 2, 'user', 'original', 1);"
+        ).unwrap();
+        store.upsert_session("s", Some("local"), "codex", None, None, 2, None, false).unwrap();
+        store.append_event("s", Some(0), 1, "user", None, "opening", None).unwrap();
+        assert_eq!(store.list_sessions(None, None, None, None, 10).unwrap().len(), 2);
+        for _ in 0..2 {
+            store.append_event("s", Some(1), 2, "user", None, "copied", None).unwrap();
+        }
+        let sessions = store.list_sessions(None, None, Some("local"), None, 10).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].event_count, 1);
+        assert!(sessions[0].machine.is_none());
+        // The caller's resolved fork moved past an occupied suffix. Only our
+        // own fork should be excluded, not the other copy's matching prefix.
+        let search = |q| store.search(q, None, None, None, None, Some("s"), 10).unwrap();
+        assert!(search("copied").is_empty());
+        assert_eq!(search("original")[0].session_id, "s:local:ffffffff");
+    }
+
+    #[test]
+    fn v5_sync_db_can_bind_an_owner_without_trusting_legacy_peer_labels() {
+        let dir = crate::project::tests::temp_dir("sync-v5");
+        let mut ctx = ProjectContext::resolve(Some(&dir)).unwrap();
+        ctx.db_path = dir.join("old.db");
+        ctx.db_is_override = true;
+        Connection::open(&ctx.db_path).unwrap().execute_batch(
+            "CREATE TABLE adopted_threads (thread_id TEXT PRIMARY KEY, origin_root TEXT NOT NULL);
+             INSERT INTO adopted_threads VALUES ('t1', '/other');
+             CREATE TABLE remote_peers (machine_id TEXT PRIMARY KEY, label TEXT, last_event_id INTEGER,
+                 meta_hash TEXT, ref_oid TEXT, synced_at INTEGER);
+             INSERT INTO remote_peers (machine_id) VALUES ('peer');
+             PRAGMA user_version = 5;"
+        ).unwrap();
+        assert!(open_existing_verified(&ctx).is_err());
+        let store = open_or_init_verified(&ctx).unwrap();
+        assert!(store.conn().query_row("SELECT is_remote FROM adopted_threads", [], |r| r.get::<_, bool>(0)).unwrap());
+        assert!(open_existing_verified(&ctx).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn migration_failure_rolls_back_new_columns_and_schema_version() {
+        let path = env::temp_dir().join(format!("rem-migration-{}-{}.db", std::process::id(), now_ms()));
+        let conn = Connection::open(&path).unwrap();
+        // Reject the final update after the ALTER TABLE statements succeeded.
+        conn.execute_batch(
+            "CREATE TABLE remote_state (id INTEGER PRIMARY KEY, last_error TEXT);
+             INSERT INTO remote_state VALUES (1, 'previous');
+             CREATE TRIGGER reject_upgrade BEFORE UPDATE ON remote_state
+             BEGIN SELECT RAISE(ABORT, 'blocked migration'); END;
+             PRAGMA user_version = 4;"
+        ).unwrap();
+        assert!(Store::open(&path).err().unwrap().contains("blocked migration"));
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+        assert!(conn.prepare("SELECT replica_id FROM remote_state").is_err());
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn roundtrip_append_search_read_and_readonly_sql() {
@@ -1697,7 +2034,7 @@ mod tests {
     fn search_excludes_only_the_exact_caller_session() {
         let path = env::temp_dir().join(format!("rem-exclude-{}.db", now_ms()));
         let store = Store::open(&path).unwrap();
-        for sid in ["live", "live:subagent:a", "older"] {
+        for sid in ["live", "live:local:ordinary", "live:subagent:a", "older"] {
             store
                 .upsert_session(sid, None, "claude-code", None, None, 1000, None, false)
                 .unwrap();
@@ -1715,8 +2052,8 @@ mod tests {
             ids.sort();
             ids
         };
-        assert_eq!(ids(None), ["live", "live:subagent:a", "older"]);
-        assert_eq!(ids(Some("live")), ["live:subagent:a", "older"]);
+        assert_eq!(ids(None), ["live", "live:local:ordinary", "live:subagent:a", "older"]);
+        assert_eq!(ids(Some("live")), ["live:local:ordinary", "live:subagent:a", "older"]);
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

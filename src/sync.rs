@@ -1,4 +1,4 @@
-use crate::db::Store;
+use crate::db::{AppendError, Store};
 use crate::project::ProjectContext;
 use rusqlite::params;
 use serde::Serialize;
@@ -48,6 +48,21 @@ pub struct SyncStats {
     pub files_scanned: usize,
     pub files_ingested: usize,
     pub events_added: usize,
+    pub warning: Option<String>,
+}
+
+impl SyncStats {
+    // A conflicting file has already rolled back its turns and cursor. Other
+    // files can still sync. Storage failures affect the whole database.
+    pub(crate) fn finish_file(&mut self, result: Result<(), AppendError>) -> Result<(), String> {
+        match result {
+            Err(AppendError::Conflict(message)) => {
+                self.warning.get_or_insert(message);
+                Ok(())
+            }
+            other => other.map_err(String::from),
+        }
+    }
 }
 
 pub fn sync_project_transcripts(
@@ -90,6 +105,9 @@ pub fn sync_project_transcripts(
         }
     }
 
+    if let Some(warning) = &stats.warning {
+        eprintln!("rem sync warning: {warning}. The transcript will be retried.");
+    }
     Ok(stats)
 }
 
@@ -275,7 +293,7 @@ fn sync_claude_code(
     let mut skipped = Vec::new();
     let result = candidates.into_iter().try_for_each(|candidate| {
         stats.files_scanned += 1;
-        ingest_claude_file(
+        let result = ingest_claude_file(
             store,
             matcher,
             candidate,
@@ -283,7 +301,8 @@ fn sync_claude_code(
             cursors,
             &mut skipped,
             stats,
-        )
+        );
+        stats.finish_file(result)
     });
     flush_skipped_cursors(store, cursors, skipped)?;
     result
@@ -306,7 +325,7 @@ fn ingest_claude_file(
     cursors: &mut CursorMap,
     skipped_cursors: &mut Vec<(String, u64, i64, i64)>,
     stats: &mut SyncStats,
-) -> Result<(), String> {
+) -> Result<(), AppendError> {
     let ClaudeCandidate {
         path,
         is_adopted,
@@ -676,7 +695,8 @@ fn sync_codex(
     let mut skipped = Vec::new();
     let result = files.into_iter().try_for_each(|path| {
         stats.files_scanned += 1;
-        ingest_codex_file(store, matcher, adopted, &path, cursors, &mut skipped, stats)
+        let result = ingest_codex_file(store, matcher, adopted, &path, cursors, &mut skipped, stats);
+        stats.finish_file(result)
     });
     flush_skipped_cursors(store, cursors, skipped)?;
     result
@@ -706,7 +726,7 @@ fn ingest_codex_file(
     cursors: &mut CursorMap,
     skipped_cursors: &mut Vec<(String, u64, i64, i64)>,
     stats: &mut SyncStats,
-) -> Result<(), String> {
+) -> Result<(), AppendError> {
     let Some((mtime_ms, len)) = file_mtime_and_len(path) else {
         return Ok(());
     };

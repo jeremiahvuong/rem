@@ -1,0 +1,387 @@
+use rusqlite::Connection;
+use serde_json::json;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+struct Project(PathBuf);
+
+impl Project {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("rem-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/team/app",
+            ],
+        ] {
+            assert!(Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let project = Self(dir);
+        assert!(project.rem("init").output().unwrap().status.success());
+        project
+    }
+
+    fn rem(&self, cmd: &str) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_rem"));
+        c.current_dir(&self.0)
+            .env("HOME", &self.0)
+            .env("T3CODE_HOME", self.0.join(".t3"))
+            .env("REM_DATA_DIR", self.0.join("data"))
+            .env("REM_DB_PATH", self.0.join("rem.db"))
+            .env("REM_PROJECT_DIR", &self.0)
+            .env_remove("REM_REMOTE")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .arg(cmd);
+        c
+    }
+
+    fn enable_sync(&self) {
+        let target = self.0.join("memory.git");
+        assert!(Command::new("git")
+            .args(["init", "--bare", "-q"])
+            .arg(&target)
+            .status()
+            .unwrap()
+            .success());
+        assert!(self
+            .rem("remote")
+            .arg(target)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+
+    fn mcp(&self) -> Child {
+        self.rem("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn credentials_stay_out_of_cli_and_persisted_git_errors() {
+    let p = Project::new("credentials");
+    let url = "https://bot:private-credential@example.invalid/memory?token=private-query";
+    let config = p.rem("remote").arg(url).output().unwrap();
+    assert!(config.status.success());
+    let failed = p.rem("sync").output().unwrap();
+    assert!(!failed.status.success());
+    for output in [
+        config,
+        failed,
+        p.rem("remote").output().unwrap(),
+        p.rem("status").output().unwrap(),
+    ] {
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private-"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-"));
+    }
+    let db = Connection::open(p.0.join("rem.db")).unwrap();
+    let err: String = db
+        .query_row("SELECT last_error FROM remote_state", [], |r| r.get(0))
+        .unwrap();
+    assert!(err.contains("git") && !err.contains("private-"));
+}
+
+fn append(child: &mut Child, content: &str) {
+    let append = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "memory_append", "arguments": {"content": content}}});
+    writeln!(child.stdin.as_mut().unwrap(), "{append}").unwrap();
+    let mut reply = String::new();
+    BufReader::new(child.stdout.as_mut().unwrap())
+        .read_line(&mut reply)
+        .unwrap();
+    let response: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    let payload: serde_json::Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["ok"], true);
+}
+
+#[test]
+fn shared_transcript_keeps_each_writers_next_turn_in_both_arrival_orders() {
+    for peer_first in [false, true] {
+        let a = Project::new("transcript-a");
+        let b = Project::new("transcript-b");
+        a.enable_sync();
+        let sync = |p: &Project| {
+            let out = p
+                .rem("sync")
+                .env("REM_REMOTE", a.0.join("memory.git"))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        let write_turn = |p: &Project, text: &str| {
+            let dir = p.0.join(".codex/sessions");
+            fs::create_dir_all(&dir).unwrap();
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("rollout-shared.jsonl"))
+                .unwrap();
+            if f.metadata().unwrap().len() == 0 {
+                writeln!(
+                    f,
+                    "{}",
+                    json!({"type":"session_meta","payload":{"id":"shared","cwd":p.0}})
+                )
+                .unwrap();
+            }
+            writeln!(
+                f,
+                "{}",
+                json!({"type":"response_item","payload":{"type":"message","role":"user",
+                "content":[{"type":"input_text","text":text}]}})
+            )
+            .unwrap();
+        };
+        if !peer_first {
+            write_turn(&a, "opening");
+            sync(&a);
+        }
+        write_turn(&b, "opening");
+        write_turn(&b, "from b");
+        sync(&b);
+        sync(&a);
+        if peer_first {
+            write_turn(&a, "opening");
+        }
+        write_turn(&a, "from a");
+        sync(&a);
+        sync(&b);
+        for p in [&a, &b] {
+            sync(p);
+            let db = Connection::open(p.0.join("rem.db")).unwrap();
+            let turns: String = db.query_row(
+                "SELECT group_concat(content, '|') FROM (SELECT content FROM events ORDER BY content)",
+                [], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(turns, "from a|from b|opening");
+        }
+    }
+}
+
+#[test]
+fn rewritten_fork_does_not_block_other_files_providers_or_publication() {
+    let p = Project::new("rewritten");
+    p.enable_sync();
+    let db = Connection::open(p.0.join("rem.db")).unwrap();
+    db.execute_batch(
+        "INSERT INTO sessions(session_id, machine_id, agent, started_at, updated_at)
+         VALUES ('s', 'peer', 'claude-code', 1, 1);
+         INSERT INTO events(session_id, seq, ts, role, content, is_remote)
+         VALUES ('s', 0, 1, 'user', 'peer', 1);",
+    ).unwrap();
+    let root = p.0.canonicalize().unwrap();
+    let encoded = root.to_string_lossy().replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+    let dir = p.0.join(".claude/projects").join(encoded);
+    fs::create_dir_all(&dir).unwrap();
+    let turn = |text: &str| format!("{}\n", json!({"type":"user", "cwd":root,
+        "message":{"role":"user","content":text}}));
+    let log = dir.join("s.jsonl");
+    let original = turn("local history before a rewrite");
+    fs::write(&log, &original).unwrap();
+    assert!(p.rem("sync").output().unwrap().status.success());
+    let cursor = || db.query_row(
+        "SELECT byte_offset, next_seq FROM ingest_cursors WHERE file_path LIKE '%/s.jsonl'",
+        [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    ).unwrap();
+    let before = cursor();
+    fs::write(&log, turn("shorter")).unwrap();
+    fs::write(dir.join("z.jsonl"), turn("other Claude turn")).unwrap();
+    let codex = p.0.join(".codex/sessions");
+    fs::create_dir_all(&codex).unwrap();
+    let meta = json!({"type":"session_meta","payload":{"id":"cx","cwd":root}});
+    let item = json!({"type":"response_item","payload":{"type":"message","role":"user",
+        "content":[{"type":"input_text","text":"Codex turn"}]}});
+    fs::write(codex.join("rollout-cx.jsonl"), format!("{meta}\n{item}\n")).unwrap();
+    for _ in 0..2 {
+        let output = p.rem("sync").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unresolved local turn conflict"));
+        assert_eq!(cursor(), before);
+        let published: i64 = db.query_row("SELECT export_seq FROM remote_state", [], |r| r.get(0)).unwrap();
+        assert_eq!(published, 3);
+    }
+    let texts: String = db.query_row(
+        "SELECT group_concat(content, '|') FROM (SELECT content FROM events ORDER BY content)",
+        [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(texts, "Codex turn|local history before a rewrite|other Claude turn|peer");
+    fs::write(&log, original + &turn("resumed")).unwrap();
+    assert!(p.rem("sync").output().unwrap().status.success());
+    assert_eq!(cursor().1, 2);
+
+    // SQLite failures must still fail the sync.
+    db.execute_batch("CREATE TRIGGER fail_insert BEFORE INSERT ON events
+                      BEGIN SELECT RAISE(ABORT, 'write failure'); END;").unwrap();
+    fs::write(dir.join("next.jsonl"), turn("storage check")).unwrap();
+    let output = p.rem("sync").output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("write failure"));
+}
+
+#[test]
+fn relative_git_environment_cannot_redirect_a_pinned_projects_remote() {
+    let project = Project::new("pinned");
+    let caller = Project::new("caller");
+    assert!(Command::new("git")
+        .current_dir(&caller.0)
+        .args([
+            "remote",
+            "set-url",
+            "origin",
+            "https://example.invalid/team/other"
+        ])
+        .status()
+        .unwrap()
+        .success());
+    project.enable_sync();
+    let out = project
+        .rem("sync")
+        .current_dir(&caller.0)
+        .env("GIT_COMMON_DIR", ".git")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let db = Connection::open(project.0.join("rem.db")).unwrap();
+    let key: String = db
+        .query_row("SELECT project_key FROM remote_state", [], |r| r.get(0))
+        .unwrap();
+    assert!(key.starts_with("app-"), "{key}");
+}
+
+#[test]
+fn sync_never_uses_the_projects_git_directory_as_its_cache() {
+    for (name, worktree) in [("common-dir", false), ("work-tree", true)] {
+        let p = Project::new(name);
+        p.enable_sync();
+        let git = p.0.join(".git");
+        let config = fs::read(git.join("config")).unwrap();
+        let mut cmd = p.rem("sync");
+        cmd.env("GIT_DIR", &git)
+            .env("GIT_COMMON_DIR", &git)
+            .env("GIT_OBJECT_DIRECTORY", git.join("objects"));
+        if worktree {
+            cmd.env("GIT_WORK_TREE", &p.0);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(fs::read(git.join("config")).unwrap(), config);
+        let objects = Command::new("git")
+            .current_dir(&p.0)
+            .args(["cat-file", "--batch-check", "--batch-all-objects"])
+            .output()
+            .unwrap();
+        assert!(objects.status.success());
+        assert!(objects.stdout.is_empty());
+        let refs = Command::new("git")
+            .current_dir(p.0.join("memory.git"))
+            .args(["for-each-ref", "refs/rem"])
+            .output()
+            .unwrap();
+        assert!(refs.status.success() && !refs.stdout.is_empty());
+    }
+}
+
+#[test]
+fn sql_only_mcp_session_does_not_migrate_or_publish_with_sync_enabled() {
+    let p = Project::new("sql-only");
+    p.enable_sync();
+    let db = Connection::open(p.0.join("rem.db")).unwrap();
+    db.execute_batch("PRAGMA user_version = 4").unwrap();
+    let mut child = p.mcp();
+    let mut input = child.stdin.take().unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize"})
+    )
+    .unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":"memory_query","arguments":{"sql":"SELECT 1 AS n","sync":true}}})
+    )
+    .unwrap();
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("row_count"));
+    let version: i64 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 4);
+    assert!(!p.0.join("data/sync").exists());
+}
+
+#[test]
+fn running_mcp_defers_sync_until_configured_then_publishes_earlier_turns() {
+    let p = Project::new("opt-in");
+    let mut child = p.mcp();
+    let db = Connection::open(p.0.join("rem.db")).unwrap();
+    let indexed = || {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='idx_events_local')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    append(&mut child, "before");
+    assert!(!indexed());
+    assert!(!p.0.join("data/sync").exists());
+    p.enable_sync();
+    append(&mut child, "after");
+    assert!(child.wait().unwrap().success());
+    assert!(indexed());
+    let published: i64 = db
+        .query_row("SELECT export_seq FROM remote_state", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(published, 2);
+}
+
+#[test]
+fn busy_cli_reports_contention_and_mcp_retries_after_eof() {
+    let p = Project::new("busy");
+    p.enable_sync();
+    let lock = fs::File::create(p.0.join("rem.sync.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let busy = p.rem("sync").output().unwrap();
+    assert!(!busy.status.success());
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("in progress"));
+
+    let mut child = p.mcp();
+    append(&mut child, "last decision");
+    drop(child.stdin.take());
+    std::thread::sleep(Duration::from_millis(150));
+    drop(lock);
+    assert!(child.wait().unwrap().success());
+    let db = Connection::open(p.0.join("rem.db")).unwrap();
+    let published: i64 = db
+        .query_row("SELECT export_seq FROM remote_state", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(published, 1);
+}

@@ -1132,7 +1132,8 @@ pub(crate) fn first_line_title(s: &str) -> String {
         .map(str::trim)
         .find(|l| !l.is_empty() && !l.starts_with('<'))
         .unwrap_or("");
-    let mut chars = line.chars();
+    let redacted = crate::db::redact_secrets_cow(line);
+    let mut chars = redacted.chars();
     let mut short: String = chars.by_ref().take(100).collect();
     if chars.next().is_some() {
         short.push_str("...");
@@ -1396,6 +1397,52 @@ mod tests {
             format!("{}...", "a".repeat(100))
         );
         assert_eq!(first_line_title(""), "");
+        // Redacts before the 100-char cut so a straddling secret never leaks a fragment.
+        let secret_line = format!("{} sk-proj-ABCDEFGHIJKLMNOPQRSTUV", "a".repeat(90));
+        let title = first_line_title(&secret_line);
+        assert!(!title.contains("ABCD"));
+        assert!(title.ends_with("..."));
+    }
+
+    #[test]
+    fn claude_tool_use_path_secret_is_redacted_in_files_touched_and_fts() {
+        let base = env::temp_dir().join(format!("rem-sync-tool-secret-{}", now_ms()));
+        fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("rem.db");
+        let log_path = base.join("tool.jsonl");
+        let canary = "toolpathcanary99887766";
+        let line = serde_json::json!({
+            "type": "assistant",
+            "sessionId": "s-tool",
+            "sentAtMs": 2000,
+            "message": {
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "name": "fetch",
+                    "input": {
+                        "path": format!("https://storage.googleapis.com/b/obj?X-Goog-Signature={canary}")
+                    }
+                }]
+            }
+        });
+        fs::write(&log_path, format!("{line}\n")).unwrap();
+
+        let mut store = Store::open(&db_path).unwrap();
+        let mut cursors = CursorMap::new();
+        let mut stats = SyncStats::default();
+        ingest_claude_file(&mut store, &log_path, &mut cursors, &mut stats).unwrap();
+        assert_eq!(stats.events_added, 1);
+
+        let evs = store.read_session("s-tool", 0, Some(5), 4096, &[]).unwrap().events;
+        assert_eq!(
+            evs[0].files_touched.as_deref(),
+            Some("https://storage.googleapis.com/b/obj?X-Goog-Signature=[REDACTED]")
+        );
+        assert!(!evs[0].content.contains(canary));
+        assert!(store.search(canary, None, Some("tool_call"), None, None, None, 10).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

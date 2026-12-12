@@ -858,4 +858,84 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn memory_append_redacts_secrets_in_files_touched_and_content_across_all_reads() {
+        let dir = env::temp_dir().join(format!("rem-mcp-redact-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("rem.db")).unwrap();
+        let mut cache = ProjectCache::new();
+        cache.insert(
+            dir.clone(),
+            CachedProject {
+                ctx: ProjectContext::resolve(Some(&dir)).unwrap(),
+                store,
+                last_sync: Some(Instant::now()),
+            },
+        );
+        let dir_s = dir.to_string_lossy().to_string();
+        let mut call = |name: &str, extra: Value| -> Value {
+            let mut args = json!({"project_dir": dir_s, "sync": false});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_str(&dispatch_tool(&mut cache, name, &args, None).unwrap()).unwrap()
+        };
+
+        let file_secret = "mcpfilecanary1234567890";
+        let content_secret = "mcpcontentcanary98765432";
+        let appended = call(
+            "memory_append",
+            json!({
+                "session_id": "manual-redact",
+                "role": "decision",
+                "title": "Upload note",
+                "content": format!("Uploaded report with bearer {content_secret}"),
+                "files_touched": [
+                    "src/upload.rs",
+                    format!("https://s3.amazonaws.com/bucket/k?X-Amz-Signature={file_secret}")
+                ]
+            }),
+        );
+        assert_eq!(appended["ok"], true);
+
+        // Neither secret appears in memory_search results or FTS matches.
+        let hit_file = call("memory_search", json!({"query": file_secret}));
+        assert!(hit_file["hits"].as_array().unwrap().is_empty());
+        let hit_content = call("memory_search", json!({"query": content_secret}));
+        assert!(hit_content["hits"].as_array().unwrap().is_empty());
+
+        let clean_hits = call("memory_search", json!({"query": "Uploaded report"}));
+        let hits = clean_hits["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0]["files_touched"],
+            "src/upload.rs https://s3.amazonaws.com/bucket/k?X-Amz-Signature=[REDACTED]"
+        );
+
+        // memory_read returns redacted content and files_touched.
+        let read = call("memory_read", json!({"session_id": "manual-redact"}));
+        let ev = &read["events"][0];
+        assert_eq!(ev["content"], "Uploaded report with bearer [REDACTED]");
+        assert_eq!(
+            ev["files_touched"],
+            "src/upload.rs https://s3.amazonaws.com/bucket/k?X-Amz-Signature=[REDACTED]"
+        );
+
+        // memory_query confirms stored columns and FTS index contain zero secret tokens.
+        let sql_rows = call(
+            "memory_query",
+            json!({"sql": "SELECT content, files_touched FROM events WHERE session_id = 'manual-redact'"}),
+        );
+        let row = &sql_rows["rows"][0];
+        assert!(!row["content"].as_str().unwrap().contains(content_secret));
+        assert!(!row["files_touched"].as_str().unwrap().contains(file_secret));
+        let fts_rows = call(
+            "memory_query",
+            json!({"sql": format!("SELECT COUNT(*) AS n FROM events_fts WHERE events_fts MATCH 'files_touched:{file_secret}'")}),
+        );
+        assert_eq!(fts_rows["rows"][0]["n"], 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

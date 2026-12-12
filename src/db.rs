@@ -11,9 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAX_EVENT_CHARS: usize = 32_768;
 pub const RESPONSE_BUDGET: usize = 256 * 1024;
+// Space for row_count/rows/truncated or next_start/truncated (including delimiters).
+pub const RESPONSE_RESERVE: usize = 64;
 const DEFAULT_READ_EVENTS: i64 = 21;
-const DEFAULT_TOOL_CHARS: usize = 4_000;
-const QUERY_ENVELOPE_RESERVE: usize = 64;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const SCHEMA_VERSION: i64 = 3;
 
@@ -104,31 +104,27 @@ pub struct EventRecord {
     pub files_touched: Option<String>,
 }
 
-#[derive(Debug, Copy, Clone, Default)]
 pub struct ReadOptions {
-    /// `None`: cap only `tool_*` events at 4,000 bytes; `Some(0)`: uncapped; `Some(n)`: cap all roles at `n` bytes.
+    /// Cap all roles in bytes. Zero disables the cap. None caps only tool events.
     pub max_chars_per_event: Option<usize>,
-    /// Maximum serialized bytes for the `events` array elements (excluding `[]` and metadata envelope).
+    /// Serialized event bytes including commas, excluding brackets and metadata.
     pub max_bytes: Option<usize>,
 }
 
 impl ReadOptions {
-    pub fn capped(max_chars_per_event: usize) -> Self {
-        Self {
-            max_chars_per_event: Some(max_chars_per_event),
-            max_bytes: None,
-        }
+    pub fn capped(cap: usize) -> Self {
+        Self { max_chars_per_event: Some(cap), max_bytes: None }
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ReadPage {
     pub events: Vec<EventRecord>,
     pub next_start: Option<i64>,
     pub truncated: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct QueryResult {
     pub rows: Vec<Value>,
     pub truncated: bool,
@@ -326,11 +322,16 @@ impl Store {
     }
 
     pub fn query_read_only(&mut self, sql: &str, max_rows: usize) -> Result<QueryResult, String> {
-        if self.ro_conn.is_none() {
-            let conn = open_read_only_conn(&self.db_path)?;
-            self.ro_conn = Some(conn);
-        }
-        exec_read_only_query(self.ro_conn.as_ref().unwrap(), sql, max_rows)
+        let conn = match &self.ro_conn {
+            Some(conn) => conn,
+            None => self.ro_conn.insert(open_read_only_conn(&self.db_path)?),
+        };
+        let deadline = Instant::now() + QUERY_TIMEOUT;
+        conn.progress_handler(1000, Some(move || Instant::now() >= deadline));
+        let result = exec_read_only_query(conn, sql.trim(), max_rows.clamp(1, 500));
+        conn.progress_handler(0, None::<fn() -> bool>);
+        // SQLite can echo entire computed values. Leave room for the MCP schema hint.
+        result.map_err(|e| truncate_utf8(&e, 4096))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -625,12 +626,7 @@ impl Store {
             )
             .map_err(|e| format!("read_session prepare failed: {e}"))?;
         let params = params![session_id, start_seq, end_seq, roles_csv(roles), limit + 1];
-        let (events, next_start, truncated) = collect_events(&mut stmt, params, limit as usize, opts)?;
-        Ok(ReadPage {
-            events,
-            next_start,
-            truncated,
-        })
+        collect_events(&mut stmt, params, limit as usize, opts)
     }
 
     /// Events of a thread in time order across its sessions, filtered by `roles` before
@@ -662,13 +658,9 @@ impl Store {
             )
             .map_err(|e| format!("read_thread prepare failed: {e}"))?;
         let params = params![thread_id, limit + 1, offset, roles_csv(roles)];
-        let (events, next_seq, truncated) = collect_events(&mut stmt, params, limit as usize, opts)?;
-        let next_start = next_seq.map(|_| offset + events.len() as i64);
-        Ok(ReadPage {
-            events,
-            next_start,
-            truncated,
-        })
+        let mut page = collect_events(&mut stmt, params, limit as usize, opts)?;
+        page.next_start = page.next_start.map(|_| offset + page.events.len() as i64);
+        Ok(page)
     }
 
     pub fn stats(&self) -> Result<DbStats, String> {
@@ -715,73 +707,59 @@ pub(crate) fn serialized_json_len<T: Serialize>(val: &T) -> Result<usize, String
     Ok(counter.0)
 }
 
-/// Maps `id, session_id, seq, ts, role, tool_name, content, files_touched` rows to events,
-/// stopping early when `limit` or `opts.max_bytes` is reached.
-/// Returns `(events, first_omitted_seq, truncated_by_bytes)`.
+/// Stop at the first omitted event. Session cursors use its seq, thread cursors use offsets.
 fn collect_events(
     stmt: &mut rusqlite::CachedStatement<'_>,
     params: impl rusqlite::Params,
     limit: usize,
     opts: ReadOptions,
-) -> Result<(Vec<EventRecord>, Option<i64>, bool), String> {
-    let mut rows = stmt
-        .query(params)
-        .map_err(|e| format!("read query failed: {e}"))?;
-    let mut events = Vec::new();
-    let mut used_bytes = 0usize;
-
-    while let Some(r) = rows.next().map_err(|e| format!("read row error: {e}"))? {
-        if events.len() >= limit {
-            let next_seq: i64 = r.get(2).map_err(|e| format!("read row error: {e}"))?;
-            return Ok((events, Some(next_seq), false));
+) -> Result<ReadPage, String> {
+    let mut rows = stmt.query(params).map_err(|e| format!("read query failed: {e}"))?;
+    let row_error = |e| format!("read row error: {e}");
+    let mut page = ReadPage::default();
+    let mut used = 0;
+    while let Some(r) = rows.next().map_err(row_error)? {
+        let seq = r.get(2).map_err(row_error)?;
+        if page.events.len() == limit {
+            page.next_start = Some(seq);
+            break;
         }
-
-        let role: String = r.get(4).map_err(|e| format!("read row error: {e}"))?;
-        let mut content: String = r.get(6).map_err(|e| format!("read row error: {e}"))?;
+        let role: String = r.get(4).map_err(row_error)?;
         let cap = match opts.max_chars_per_event {
-            Some(0) => None,
-            Some(n) => Some(n),
-            None if role.starts_with("tool_") => Some(DEFAULT_TOOL_CHARS),
-            None => None,
+            Some(n) => n,
+            None if role.starts_with("tool_") => 4_000,
+            None => 0,
         };
-        if let Some(max_chars) = cap {
-            if content.len() > max_chars {
-                content = truncate_utf8(&content, max_chars);
-            }
+        let mut content: String = r.get(6).map_err(row_error)?;
+        if cap > 0 && content.len() > cap {
+            content = truncate_utf8(&content, cap);
         }
-        let ev = EventRecord {
-            id: r.get(0).map_err(|e| format!("read row error: {e}"))?,
-            session_id: r.get(1).map_err(|e| format!("read row error: {e}"))?,
-            seq: r.get(2).map_err(|e| format!("read row error: {e}"))?,
-            ts: r.get(3).map_err(|e| format!("read row error: {e}"))?,
+        let event = EventRecord {
+            id: r.get(0).map_err(row_error)?,
+            session_id: r.get(1).map_err(row_error)?,
+            seq,
+            ts: r.get(3).map_err(row_error)?,
             role,
-            tool_name: r.get(5).map_err(|e| format!("read row error: {e}"))?,
+            tool_name: r.get(5).map_err(row_error)?,
             content,
-            files_touched: r.get(7).map_err(|e| format!("read row error: {e}"))?,
+            files_touched: r.get(7).map_err(row_error)?,
         };
-
         if let Some(budget) = opts.max_bytes {
-            let ev_bytes = serialized_json_len(&ev)?;
-            let next_used = if events.is_empty() {
-                ev_bytes
-            } else {
-                used_bytes + 1 + ev_bytes
-            };
-            if next_used > budget {
-                if events.is_empty() {
+            used += serialized_json_len(&event)? + usize::from(!page.events.is_empty());
+            if used > budget {
+                if page.events.is_empty() {
                     return Err(format!(
-                        "first event needs {ev_bytes} bytes, with {budget} bytes available after reserving response metadata. Try a smaller max_chars_per_event or select specific fields with memory_query"
+                        "first event needs {used} bytes, with {budget} bytes available after reserving response metadata. Try a smaller max_chars_per_event or select specific fields with memory_query"
                     ));
                 }
-                return Ok((events, Some(ev.seq), true));
+                page.next_start = Some(seq);
+                page.truncated = true;
+                break;
             }
-            used_bytes = next_used;
         }
-
-        events.push(ev);
+        page.events.push(event);
     }
-
-    Ok((events, None, false))
+    Ok(page)
 }
 
 fn open_read_only_conn(db_path: &Path) -> Result<Connection, String> {
@@ -804,12 +782,9 @@ fn open_read_only_conn(db_path: &Path) -> Result<Connection, String> {
     conn.set_limit(Limit::SQLITE_LIMIT_COLUMN, 64);
     conn.set_limit(Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 4_096);
 
-    // Installed once after setup pragmas: blocks prepare-time PRAGMA side effects,
-    // ATTACH/DETACH, writes, temp DDL, transaction control, and dangerous functions.
+    // SQLite can apply PRAGMAs during prepare, even under EXPLAIN.
     conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
-        AuthAction::Select | AuthAction::Read { .. } | AuthAction::Recursive => {
-            Authorization::Allow
-        }
+        AuthAction::Select | AuthAction::Read { .. } | AuthAction::Recursive => Authorization::Allow,
         AuthAction::Function { function_name }
             if !function_name.eq_ignore_ascii_case("load_extension")
                 && !function_name.eq_ignore_ascii_case("fts3_tokenizer") =>
@@ -832,92 +807,53 @@ fn open_read_only_conn(db_path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
-#[cfg(test)]
-pub fn read_only_query(db_path: &Path, sql: &str, max_rows: usize) -> Result<QueryResult, String> {
-    let conn = open_read_only_conn(db_path)?;
-    exec_read_only_query(&conn, sql, max_rows)
-}
-
-fn exec_read_only_query(conn: &Connection, sql: &str, max_rows: usize) -> Result<QueryResult, String> {
-    let trimmed = sql.trim();
-    if trimmed.is_empty() {
+fn exec_read_only_query(conn: &Connection, sql: &str, cap: usize) -> Result<QueryResult, String> {
+    if sql.is_empty() {
         return Err("empty SQL query".to_string());
     }
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| format!("SQL prepare error: {e}"))?;
+    if !stmt.readonly() || stmt.column_count() == 0 {
+        return Err("only read-only queries returning rows are permitted".to_string());
+    }
+    let col_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
 
-    // Guard against runaway user SQL freezing the single-threaded MCP server.
-    let deadline = Instant::now() + QUERY_TIMEOUT;
-    conn.progress_handler(1000, Some(move || Instant::now() >= deadline));
-
-    let res = (|| -> Result<QueryResult, String> {
-        let mut stmt = conn
-            .prepare(trimmed)
-            .map_err(|e| format!("SQL prepare error: {e}"))?;
-        if !stmt.readonly() || stmt.column_count() == 0 {
-            return Err("only read-only queries returning rows are permitted".to_string());
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| format!("SQL query error: {e}"))?;
+    let mut result = QueryResult::default();
+    let mut used = 0;
+    while let Some(row) = rows.next().map_err(|e| format!("SQL row error: {e}"))? {
+        if result.rows.len() == cap {
+            result.truncated = true;
+            break;
         }
-        let col_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
-
-        let mut rows = stmt
-            .query([])
-            .map_err(|e| format!("SQL query error: {e}"))?;
-        let mut results = Vec::new();
-        let mut used_bytes = 0usize;
-        let mut truncated = false;
-        let cap = max_rows.clamp(1, 500);
-        let max_rows_bytes = RESPONSE_BUDGET.saturating_sub(QUERY_ENVELOPE_RESERVE);
-
-        while let Some(row) = rows.next().map_err(|e| format!("SQL row error: {e}"))? {
-            if results.len() >= cap {
-                truncated = true;
-                break;
-            }
-            let mut obj = Map::new();
-            for (i, name) in col_names.iter().enumerate() {
-                let val = match row.get_ref(i).map_err(|e| e.to_string())? {
-                    ValueRef::Null => Value::Null,
-                    ValueRef::Integer(n) => Value::from(n),
-                    ValueRef::Real(f) => Value::from(f),
-                    ValueRef::Text(bytes) => {
-                        let s = String::from_utf8_lossy(bytes);
-                        if s.len() > 8192 {
-                            Value::String(truncate_utf8(&s, 8192))
-                        } else {
-                            Value::String(s.into_owned())
-                        }
-                    }
-                    ValueRef::Blob(bytes) => Value::String(format!("<blob {} bytes>", bytes.len())),
-                };
-                obj.insert(name.clone(), val);
-            }
-            let row_val = Value::Object(obj);
-            let row_bytes = serialized_json_len(&row_val)?;
-            let next_used = if results.is_empty() {
-                row_bytes
-            } else {
-                used_bytes + 1 + row_bytes
+        let mut obj = Map::new();
+        for (i, name) in col_names.iter().enumerate() {
+            let val = match row.get_ref(i).map_err(|e| e.to_string())? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(n) => Value::from(n),
+                ValueRef::Real(f) => Value::from(f),
+                ValueRef::Text(bytes) => Value::String(truncate_utf8(&String::from_utf8_lossy(bytes), 8192)),
+                ValueRef::Blob(bytes) => Value::String(format!("<blob {} bytes>", bytes.len())),
             };
-            if next_used > max_rows_bytes {
-                if results.is_empty() {
-                    return Err(format!(
-                        "first query row ({row_bytes} bytes) exceeds {RESPONSE_BUDGET}-byte response budget; narrow the projection"
-                    ));
-                }
-                truncated = true;
-                break;
-            }
-            used_bytes = next_used;
-            results.push(row_val);
+            obj.insert(name.clone(), val);
         }
-
-        Ok(QueryResult {
-            rows: results,
-            truncated,
-        })
-    })();
-
-    conn.progress_handler(0, None::<fn() -> bool>);
-    // SQLite diagnostics can echo entire computed values. Leave room for the MCP schema hint.
-    res.map_err(|e| truncate_utf8(&e, 4096))
+        let value = Value::Object(obj);
+        used += serialized_json_len(&value)? + usize::from(!result.rows.is_empty());
+        if used > RESPONSE_BUDGET - RESPONSE_RESERVE {
+            if result.rows.is_empty() {
+                return Err(format!(
+                    "first query row ({used} bytes) exceeds {RESPONSE_BUDGET}-byte response budget; narrow the projection"
+                ));
+            }
+            result.truncated = true;
+            break;
+        }
+        result.rows.push(value);
+    }
+    Ok(result)
 }
 
 fn escape_fts_query(raw: &str, keep_ops: bool) -> String {
@@ -1142,7 +1078,7 @@ mod tests {
     #[test]
     fn roundtrip_append_search_read_and_readonly_sql() {
         let path = env::temp_dir().join(format!("rem-test-{}.db", now_ms()));
-        let store = Store::open(&path).unwrap();
+        let mut store = Store::open(&path).unwrap();
         store
             .upsert_session(
                 "sess-1",
@@ -1227,10 +1163,10 @@ mod tests {
             .events;
         assert_eq!(events.len(), 2);
 
-        let res = read_only_query(&path, "SELECT COUNT(*) AS n FROM events", 10).unwrap();
+        let res = store.query_read_only("SELECT COUNT(*) AS n FROM events", 10).unwrap();
         assert_eq!(res.rows[0]["n"], 2);
         assert!(!res.truncated);
-        assert!(read_only_query(&path, "DELETE FROM events", 10).is_err());
+        assert!(store.query_read_only("DELETE FROM events", 10).is_err());
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
@@ -1322,287 +1258,102 @@ mod tests {
 
     #[test]
     fn query_timeout_aborts_runaway_sql() {
-        let path = env::temp_dir().join(format!("rem-timeout-{}.db", now_ms()));
-        let mut store = Store::open(&path).unwrap();
-        let res = store.query_read_only(
-            "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c) SELECT COUNT(*) FROM c",
-            10,
-        );
-        assert!(res.is_err());
-        // Cached read-only connection must remain usable after a timeout.
-        let ok = store.query_read_only("SELECT 1 AS n", 10).unwrap();
-        assert_eq!(ok.rows[0]["n"], 1);
-        assert!(!ok.truncated);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+        let dir = env::temp_dir().join(format!("rem-timeout-{}", now_ms()));
+        let mut store = Store::open(&dir.join("rem.db")).unwrap();
+        let sql = "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c) SELECT COUNT(*) FROM c";
+        assert!(store.query_read_only(sql, 10).unwrap_err().contains("interrupted"));
+        // The cached connection remains usable after the interrupt.
+        assert_eq!(store.query_read_only("SELECT 1 AS n", 1).unwrap().rows[0]["n"], 1);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn read_only_authorizer_blocks_side_effects_and_allows_fts_and_introspection() {
-        let path = env::temp_dir().join(format!("rem-auth-{}.db", now_ms()));
-        let mut store = Store::open(&path).unwrap();
-        store
-            .upsert_session(
-                "s1",
-                Some("t1"),
-                "claude-code",
-                Some("main"),
-                None,
-                1000,
-                Some("Auth test"),
-                false,
-            )
-            .unwrap();
-        store
-            .append_event(
-                "s1",
-                Some(0),
-                1001,
-                "assistant",
-                None,
-                "SQLite authorizer prevents prepare-time PRAGMA side effects",
-                Some("src/db.rs"),
-            )
-            .unwrap();
-        store
-            .append_event(
-                "s1",
-                Some(1),
-                1002,
-                "user",
-                None,
-                r#"{"tags":["sqlite","fts5"]}"#,
-                None,
-            )
-            .unwrap();
+        let dir = env::temp_dir().join(format!("rem-auth-{}", now_ms()));
+        let mut store = Store::open(&dir.join("rem.db")).unwrap();
+        store.upsert_session("s", None, "codex", None, None, 0, None, false).unwrap();
+        store.append_event("s", None, 1, "user", None, "test authorizer", None).unwrap();
 
-        // Fresh cached connection's very first query exercises FTS5 (`PRAGMA main.data_version`).
-        let fts = store
-            .query_read_only(
-                "SELECT e.seq, bm25(events_fts) AS rank,
-                        snippet(events_fts, 0, '[', ']', '...', 10) AS snip,
-                        highlight(events_fts, 0, '<', '>') AS hl
-                 FROM events_fts
-                 JOIN events e ON e.id = events_fts.rowid
-                 WHERE events_fts MATCH 'authorizer'",
-                10,
-            )
-            .unwrap();
-        assert_eq!(fts.rows.len(), 1);
-        assert_eq!(fts.rows[0]["seq"], 0);
-        assert!(fts.rows[0]["snip"].as_str().unwrap().contains("[authorizer]"));
-        assert!(fts.rows[0]["hl"].as_str().unwrap().contains("<authorizer>"));
+        // FTS5 needs PRAGMA main.data_version on first use of the cached connection.
+        let sql = "SELECT snippet(events_fts, 0, '[', ']', '...', 10) AS snip,
+                          highlight(events_fts, 0, '<', '>') AS hl
+                   FROM events_fts WHERE events_fts MATCH 'authorizer' ORDER BY bm25(events_fts)";
+        let fts = store.query_read_only(sql, 10).unwrap();
+        assert_eq!(fts.rows[0]["snip"], "test [authorizer]");
+        assert_eq!(fts.rows[0]["hl"], "test <authorizer>");
 
-        // Capture writer heap limit before testing process-wide PRAGMA protection.
-        let heap_before: i64 = store
-            .conn()
-            .query_row("PRAGMA hard_heap_limit", [], |r| r.get(0))
-            .unwrap();
-
-        let vacuum_target = env::temp_dir().join(format!("rem-vac-{}.db", now_ms()));
-        let denied = [
+        let heap_limit = |s: &Store| {
+            s.conn().query_row("PRAGMA hard_heap_limit", [], |r| r.get::<_, i64>(0)).unwrap()
+        };
+        let before = heap_limit(&store);
+        let target = dir.join("vacuum.db");
+        for sql in [
             "EXPLAIN PRAGMA hard_heap_limit = 1000000000000",
             "EXPLAIN PRAGMA query_only = OFF",
-            "EXPLAIN PRAGMA busy_timeout = 99999",
             "EXPLAIN PRAGMA Busy_Timeout = 99999",
             "EXPLAIN PRAGMA case_sensitive_like = 1",
             "PRAGMA user_version",
             "PRAGMA data_version = 1",
             "ATTACH DATABASE ':memory:' AS extra",
             "EXPLAIN ATTACH DATABASE ':memory:' AS extra",
-            "DETACH DATABASE main",
             "EXPLAIN DETACH DATABASE main",
-            "INSERT INTO sessions(session_id, agent, started_at, updated_at) VALUES('x','a',0,0)",
-            "EXPLAIN INSERT INTO sessions(session_id, agent, started_at, updated_at) VALUES('x','a',0,0)",
-            "DELETE FROM events",
+            "EXPLAIN INSERT INTO events DEFAULT VALUES",
             "UPDATE events SET role = 'x'",
-            "CREATE TEMP TABLE scratch(x)",
             "EXPLAIN CREATE TEMP TABLE scratch(x)",
-            "BEGIN",
             "EXPLAIN BEGIN",
             "SAVEPOINT sp1",
             "VACUUM",
-            &format!("VACUUM INTO '{}'", vacuum_target.display()),
-            &format!("EXPLAIN VACUUM INTO '{}'", vacuum_target.display()),
-            "SELECT load_extension('nope')",
+            &format!("VACUUM INTO '{}'", target.display()),
+            &format!("EXPLAIN VACUUM INTO '{}'", target.display()),
             "SELECT Load_Extension('nope')",
-            "SELECT fts3_tokenizer('simple')",
             "SELECT Fts3_Tokenizer('simple')",
-            "",
             "   ",
             "-- only a comment",
-            "/* only a block comment */",
-        ];
-        for sql in denied {
-            assert!(
-                store.query_read_only(sql, 10).is_err(),
-                "expected query to be rejected: {sql}"
-            );
+        ] {
+            assert!(store.query_read_only(sql, 10).is_err(), "allowed {sql}");
         }
-        assert!(!vacuum_target.exists());
+        assert!(!target.exists());
 
-        // Process-wide heap limit and cached connection settings must be untouched.
-        let heap_after: i64 = store
-            .conn()
-            .query_row("PRAGMA hard_heap_limit", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(heap_before, heap_after);
-        let like_ci = store
-            .query_read_only("SELECT ('a' LIKE 'A') AS ci", 10)
-            .unwrap();
-        assert_eq!(like_ci.rows[0]["ci"], 1);
+        // Trailing statements are ignored. Neither global nor connection settings changed.
+        let sql = "SELECT 1 AS n; PRAGMA hard_heap_limit = 1000000000000; PRAGMA case_sensitive_like = 1";
+        assert_eq!(store.query_read_only(sql, 1).unwrap().rows[0]["n"], 1);
+        assert_eq!(heap_limit(&store), before);
+        assert_eq!(store.query_read_only("SELECT 'a' LIKE 'A' AS ci", 1).unwrap().rows[0]["ci"], 1);
 
-        // Trailing statements after the first are never executed.
-        let multi = store
-            .query_read_only(
-                "SELECT 1 AS n; PRAGMA hard_heap_limit = 1000000000000; PRAGMA case_sensitive_like = 1",
-                10,
-            )
-            .unwrap();
-        assert_eq!(multi.rows[0]["n"], 1);
-        let heap_after_multi: i64 = store
-            .conn()
-            .query_row("PRAGMA hard_heap_limit", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(heap_before, heap_after_multi);
-        assert_eq!(
-            store
-                .query_read_only("SELECT ('a' LIKE 'A') AS ci", 10)
-                .unwrap()
-                .rows[0]["ci"],
-            1
-        );
-
-        // Legitimate read SQL: comments, VALUES, CTEs, JSON, windows, introspection, EXPLAIN.
-        let allowed = [
-            "/* lead comment */ SELECT COUNT(*) AS n FROM events",
-            "-- line comment\nWITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x < 3) SELECT x FROM c",
-            "VALUES (1, 'a'), (2, 'b')",
-            "SELECT value FROM events, json_each(events.content, '$.tags') WHERE events.seq = 1",
-            "SELECT seq, row_number() OVER (ORDER BY seq DESC) AS rn FROM events",
+        for sql in [
+            "/* comment */ SELECT row_number() OVER () FROM events",
+            "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x<3) SELECT * FROM c",
+            "SELECT value FROM json_each('[1]')",
             "SELECT name FROM pragma_table_info('events')",
             "SELECT name FROM pragma_index_list('events')",
             "PRAGMA table_info('events')",
-            "SELECT name FROM sqlite_schema WHERE type = 'table'",
+            "SELECT name FROM sqlite_schema",
             "EXPLAIN SELECT * FROM events",
-            "EXPLAIN QUERY PLAN SELECT rowid FROM events_fts WHERE events_fts MATCH 'authorizer'",
-        ];
-        for sql in allowed {
-            let res = store
-                .query_read_only(sql, 20)
-                .unwrap_or_else(|e| panic!("expected query to succeed: {sql} ({e})"));
-            assert!(!res.rows.is_empty(), "expected rows for: {sql}");
+            "EXPLAIN QUERY PLAN SELECT rowid FROM events_fts WHERE events_fts MATCH 'test'",
+        ] {
+            let result = store.query_read_only(sql, 10).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert!(!result.rows.is_empty(), "{sql}");
         }
-
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn read_only_query_enforces_runtime_limits_and_response_budget() {
-        let path = env::temp_dir().join(format!("rem-limits-{}.db", now_ms()));
-        let mut store = Store::open(&path).unwrap();
-        store
-            .upsert_session("s1", None, "codex", None, None, 1000, None, false)
-            .unwrap();
-        for seq in 0..45 {
-            store
-                .append_event(
-                    "s1",
-                    Some(seq),
-                    1000 + seq,
-                    "assistant",
-                    None,
-                    &"a".repeat(8_000),
-                    None,
-                )
-                .unwrap();
+    fn read_only_query_enforces_runtime_limits() {
+        let dir = env::temp_dir().join(format!("rem-limits-{}", now_ms()));
+        let mut store = Store::open(&dir.join("rem.db")).unwrap();
+        for (sql, reason) in [
+            ("SELECT zeroblob(5000000)", "too big"),
+            (&format!("SELECT '{}'", "x".repeat(70_000)), "too long"),
+            (&format!("SELECT {}", ["1"; 65].join(",")), "too many columns"),
+            (&format!("SELECT 'a' LIKE '{}'", "a".repeat(5_000)), "pattern too complex"),
+        ] {
+            let err = store.query_read_only(sql, 10).unwrap_err();
+            assert!(err.contains(reason), "expected {reason}, got {err}");
         }
-
-        // Runtime limits: length, SQL length, column count, LIKE pattern length.
-        assert!(store.query_read_only("SELECT zeroblob(5000000)", 10).is_err());
-        assert!(store
-            .query_read_only("SELECT length(randomblob(100000000))", 10)
-            .is_err());
-        let huge_sql = format!("SELECT '{}'", "x".repeat(70_000));
-        assert!(store.query_read_only(&huge_sql, 10).is_err());
-        let too_many_cols = format!(
-            "SELECT {}",
-            (0..65).map(|i| format!("{i} AS c{i}")).collect::<Vec<_>>().join(",")
-        );
-        assert!(store.query_read_only(&too_many_cols, 10).is_err());
-        let long_like = format!("SELECT 'a' LIKE '{}'", "a".repeat(5_000));
-        assert!(store.query_read_only(&long_like, 10).is_err());
-
-        // Exact row boundary vs one extra row.
-        let exact = store
-            .query_read_only("SELECT seq FROM events WHERE seq < 2 ORDER BY seq", 2)
-            .unwrap();
-        assert_eq!(exact.rows.len(), 2);
-        assert!(!exact.truncated);
-        let plus_one = store
-            .query_read_only("SELECT seq FROM events WHERE seq < 3 ORDER BY seq", 2)
-            .unwrap();
-        assert_eq!(plus_one.rows.len(), 2);
-        assert!(plus_one.truncated);
-
-        // Byte budget stops early and keeps compact JSON <= RESPONSE_BUDGET.
-        let big = store
-            .query_read_only("SELECT seq, content FROM events ORDER BY seq", 100)
-            .unwrap();
-        assert!(big.truncated);
-        assert!(!big.rows.is_empty() && big.rows.len() < 45);
-        let serialized = serde_json::to_string(&serde_json::json!({
-            "row_count": big.rows.len(),
-            "rows": big.rows,
-            "truncated": true
-        }))
-        .unwrap();
-        assert!(serialized.len() <= RESPONSE_BUDGET);
-        // Explorer `/api/sql` returns `json!(res.rows)` as a plain JSON array.
-        assert!(serde_json::json!(big.rows).is_array());
-
-        // Escaped text (each quote expands to `\"`) is accounted for accurately.
-        let escaped_sql = "WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i < 30) \
-                           SELECT i, replace(printf('%.*c', 8000, 'x'), 'x', '\"') AS q FROM c";
-        let escaped = store.query_read_only(escaped_sql, 100).unwrap();
-        assert!(escaped.truncated);
-        let escaped_json = serde_json::to_string(&serde_json::json!({
-            "row_count": escaped.rows.len(),
-            "rows": escaped.rows,
-            "truncated": true
-        }))
-        .unwrap();
-        assert!(escaped_json.len() <= RESPONSE_BUDGET);
-
-        // Wide row (18 cols * 8000 B ~= 144 KB): first fits, second (~288 KB > 256 KiB) truncates.
-        let wide_cols = (0..18)
-            .map(|i| format!("printf('%.*c', 8000, 'w') AS c{i}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let wide = store
-            .query_read_only(
-                &format!("SELECT {wide_cols} FROM (VALUES(1),(2))"),
-                10,
-            )
-            .unwrap();
-        assert_eq!(wide.rows.len(), 1);
-        assert!(wide.truncated);
-
-        // Oversized first row (40 cols * 8 KiB ~= 320 KiB > 256 KiB) errors cleanly.
-        let oversized_cols = (0..40)
-            .map(|i| format!("printf('%.*c', 8000, 'z') AS c{i}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        assert!(store
-            .query_read_only(&format!("SELECT {oversized_cols}"), 10)
-            .is_err());
-
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

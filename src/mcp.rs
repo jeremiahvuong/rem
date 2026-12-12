@@ -1,5 +1,6 @@
 use crate::db::{
     now_ms, serialized_json_len, truncate_utf8, EventRecord, ReadOptions, Store, RESPONSE_BUDGET,
+    RESPONSE_RESERVE,
 };
 use crate::project::ProjectContext;
 use crate::sync::sync_project_transcripts;
@@ -10,8 +11,6 @@ use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-
-const READ_TAIL_RESERVE: usize = 64;
 
 /// Fields stay alphabetically ordered so `db_path` is always first (used by search self-echo suppression).
 #[derive(Serialize)]
@@ -229,7 +228,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "memory_read",
-            "description": "Read verbatim turns of a session (start_seq/end_seq are seqs) or of a whole thread in time order (start_seq/end_seq are offsets into the role-filtered list). Without end_seq, returns up to 21 matching events plus next_start when more remain; pass it back as start_seq. Pass roles, e.g. [\"user\",\"assistant\",\"decision\",\"handoff\"], to skip verbose tool output. Pages are limited to 256 KiB. Pass `next_start` back as `start_seq` to continue, including within an explicit range. `truncated: true` indicates the byte budget shortened the page.",
+            "description": "Read verbatim turns by session seq or by offset in a role-filtered thread in time order. Omit end_seq for up to 21 events. Pass next_start as start_seq to continue, even within a range. truncated: true means the 256 KiB limit shortened the page.",
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
@@ -251,7 +250,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "memory_query",
-            "description": format!("Run read-only SQLite queries with an approximately 2-second timeout and a 256 KiB result budget. `truncated: true` means additional rows were omitted. Narrow the projection or paginate with SQL. {SCHEMA_SUMMARY}"),
+            "description": format!("Read-only SQLite (~2s, 256 KiB). If truncated: true, select fewer columns or paginate with SQL. {SCHEMA_SUMMARY}"),
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
@@ -480,7 +479,7 @@ fn dispatch_tool(
                 .ok_or("memory_read metadata exceeds the 256 KiB response budget")?;
             let opts = ReadOptions {
                 max_chars_per_event: explicit_cap,
-                max_bytes: Some(remaining.saturating_sub(READ_TAIL_RESERVE)),
+                max_bytes: Some(remaining.saturating_sub(RESPONSE_RESERVE)),
             };
             let page = if let Some(tid) = thread_id {
                 entry.store.read_thread(tid, start_seq, end_seq, opts, &roles)?
@@ -505,10 +504,8 @@ fn dispatch_tool(
                 .store
                 .query_read_only(sql, max_rows)
                 .map_err(|e| format!("{e}. {SCHEMA_SUMMARY}"))?;
-            let mut out = json!({
-                "row_count": res.rows.len(),
-                "rows": res.rows
-            });
+            let mut out = json!({"row_count": res.rows.len()});
+            out["rows"] = Value::Array(res.rows);
             if res.truncated {
                 out["truncated"] = json!(true);
             }
@@ -595,123 +592,86 @@ mod tests {
         }
     }
 
+    struct TestProject {
+        dir: PathBuf,
+        cache: ProjectCache,
+    }
+
+    impl TestProject {
+        fn new(name: &str) -> Self {
+            let dir = env::temp_dir().join(format!("rem-{name}-{}", now_ms()));
+            let store = Store::open(&dir.join("rem.db")).unwrap();
+            let ctx = ProjectContext::resolve(Some(&dir)).unwrap();
+            let entry = CachedProject { ctx, store, last_sync: None };
+            Self { cache: HashMap::from([(dir.clone(), entry)]), dir }
+        }
+
+        fn store(&self) -> &Store {
+            &self.cache[&self.dir].store
+        }
+
+        fn raw(&mut self, name: &str, mut args: Value, caller: Option<&str>) -> Result<String, String> {
+            args["project_dir"] = json!(self.dir);
+            args["sync"] = json!(false);
+            let text = dispatch_tool(&mut self.cache, name, &args, caller)?;
+            // Check the actual serialized payload and the prefixes used to suppress self-echoes.
+            let prefix = match name {
+                "memory_read" => "{\"db_path\":",
+                "memory_query" => "{\"row_count\":",
+                _ => return Ok(text),
+            };
+            assert!(text.len() <= RESPONSE_BUDGET);
+            assert!(text.starts_with(prefix));
+            Ok(text)
+        }
+
+        fn call(&mut self, name: &str, args: Value) -> Value {
+            serde_json::from_str(&self.raw(name, args, None).unwrap()).unwrap()
+        }
+    }
+
+    impl Drop for TestProject {
+        fn drop(&mut self) {
+            self.cache.clear();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
     #[test]
-    fn search_branch_hint_read_roles_and_sql_error_schema() {
-        let dir = env::temp_dir().join(format!("rem-mcp-{}", now_ms()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open(&dir.join("rem.db")).unwrap();
-        store
-            .upsert_session("ag-1", Some("t-1"), "antigravity", None, None, 1000, None, false)
-            .unwrap();
-        store
-            .append_event(
-                "ag-1",
-                Some(0),
-                1001,
-                "tool_result",
-                None,
-                "raw tool output",
-                None,
-            )
-            .unwrap();
-        store
-            .append_event(
-                "ag-1",
-                Some(1),
-                1002,
-                "decision",
-                None,
-                "OOM fix uses streaming.",
-                None,
-            )
-            .unwrap();
-        let mut cache = ProjectCache::new();
-        cache.insert(
-            dir.clone(),
-            CachedProject {
-                ctx: ProjectContext::resolve(Some(&dir)).unwrap(),
-                store,
-                last_sync: Some(Instant::now()),
-            },
-        );
-        let dir_s = dir.to_string_lossy().to_string();
-        let mut call = |name: &str, extra: Value| {
-            let mut args = json!({"project_dir": dir_s, "sync": false});
-            args.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            dispatch_tool(&mut cache, name, &args, None)
-        };
+    fn search_branch_hint_and_read_roles() {
+        let mut project = TestProject::new("mcp");
+        let store = project.store();
+        store.upsert_session("ag-1", Some("t-1"), "antigravity", None, None, 1000, None, false).unwrap();
+        store.append_event("ag-1", Some(0), 1001, "tool_result", None, "raw tool output", None).unwrap();
+        store.append_event("ag-1", Some(1), 1002, "decision", None, "OOM fix uses streaming.", None).unwrap();
 
         // A branch filter hides Antigravity (branch=NULL) sessions; the hint says so.
-        let search: Value = serde_json::from_str(
-            &call("memory_search", json!({"query": "OOM", "branch": "main"})).unwrap(),
-        )
-        .unwrap();
+        let args = json!({"query": "OOM", "branch": "main"});
+        let search = project.call("memory_search", args.clone());
         assert!(search["hits"].as_array().unwrap().is_empty());
         assert!(search.get("excluded_session").is_none());
-        assert!(search["hint"]
-            .as_str()
-            .unwrap()
-            .contains("omitting `branch`"));
+        assert!(search["hint"].as_str().unwrap().contains("omitting `branch`"));
 
-        let read: Value = serde_json::from_str(
-            &call(
-                "memory_read",
-                json!({"session_id": "ag-1", "roles": ["decision"]}),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(read["events"].as_array().unwrap().len(), 1);
-
-        // Thread paging applies `roles` before LIMIT/OFFSET, so 0..=0 finds the decision even after tool_result.
-        let thread_read: Value = serde_json::from_str(
-            &call(
-                "memory_read",
-                json!({"thread_id": "t-1", "start_seq": 0, "end_seq": 0, "roles": ["decision"]}),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(thread_read["events"].as_array().unwrap().len(), 1);
-        assert_eq!(thread_read["events"][0]["role"], "decision");
-
-        let sql_err =
-            call("memory_query", json!({"sql": "SELECT nope FROM sessions"})).unwrap_err();
-        assert!(sql_err.contains("sessions("));
-
-        // SQLite includes the entire invalid path in the error, even for short SQL.
-        let sql = "SELECT json_extract('{}', replace(printf('%.*c', 100000, 'x'), 'x', '🦀'))";
-        let err = call("memory_query", json!({"sql": sql})).unwrap_err();
-        assert!(err.len() <= RESPONSE_BUDGET);
-        assert!(err.starts_with("SQL row error:"));
-        assert!(err.contains("[truncated"));
-        assert!(err.ends_with(SCHEMA_SUMMARY));
-
-        // If the only matching session is the caller itself, branch_hid_matches stays quiet.
-        let self_only: Value = serde_json::from_str(
-            &dispatch_tool(
-                &mut cache,
-                "memory_search",
-                &json!({"project_dir": dir_s, "sync": false, "query": "OOM", "branch": "main"}),
-                Some("ag-1"),
-            )
-            .unwrap(),
-        )
-        .unwrap();
+        // If the only match is the caller, the branch hint stays quiet.
+        let raw = project.raw("memory_search", args, Some("ag-1")).unwrap();
+        let self_only: Value = serde_json::from_str(&raw).unwrap();
         assert!(self_only["hits"].as_array().unwrap().is_empty());
         assert_eq!(self_only["excluded_session"], "ag-1");
         assert!(self_only.get("hint").is_none());
 
-        let _ = std::fs::remove_dir_all(&dir);
+        // Thread offsets apply after filtering, so 0..=0 finds the decision.
+        let read = project.call("memory_read", json!({"session_id": "ag-1", "roles": ["decision"]}));
+        assert_eq!(read["events"].as_array().unwrap().len(), 1);
+        let args = json!({"thread_id": "t-1", "start_seq": 0, "end_seq": 0, "roles": ["decision"]});
+        let thread = project.call("memory_read", args);
+        assert_eq!(thread["events"].as_array().unwrap().len(), 1);
+        assert_eq!(thread["events"][0]["role"], "decision");
     }
 
     #[test]
     fn read_pages_after_role_filter_returns_full_prose_and_titles_hits() {
-        let dir = env::temp_dir().join(format!("rem-mcp-read-{}", now_ms()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open(&dir.join("rem.db")).unwrap();
+        let mut project = TestProject::new("mcp-read");
+        let store = project.store();
         store
             .upsert_session(
                 "s1",
@@ -765,76 +725,52 @@ mod tests {
                 None,
             )
             .unwrap();
-        let mut cache = ProjectCache::new();
-        cache.insert(
-            dir.clone(),
-            CachedProject {
-                ctx: ProjectContext::resolve(Some(&dir)).unwrap(),
-                store,
-                last_sync: Some(Instant::now()),
-            },
-        );
-        let dir_s = dir.to_string_lossy().to_string();
-        let mut call = |name: &str, extra: Value| -> Value {
-            let mut args = json!({"project_dir": dir_s, "sync": false});
-            args.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            serde_json::from_str(&dispatch_tool(&mut cache, name, &args, None).unwrap()).unwrap()
-        };
 
         // Roles filter before the page limit, so prose past raw seq 20 is reached, uncapped.
-        let prose = call(
+        let prose = project.call(
             "memory_read",
             json!({"session_id": "s1", "roles": ["user", "assistant"]}),
         );
         assert_eq!(prose["events"].as_array().unwrap().len(), 1);
         assert_eq!(prose["events"][0]["seq"], 33);
-        assert_eq!(
-            prose["events"][0]["content"].as_str().unwrap().len(),
-            roadmap.len()
-        );
+        assert_eq!(prose["events"][0]["content"], roadmap);
         assert!(prose.get("next_start").is_none() && prose.get("end_seq").is_none());
 
         // Unfiltered reads page at 21 with next_start, keep the 4000 cap, and lead with db_path.
-        let raw = call("memory_read", json!({"session_id": "s1"}));
+        let raw_text = project.raw("memory_read", json!({"session_id": "s1"}), None).unwrap();
+        let raw: Value = serde_json::from_str(&raw_text).unwrap();
         assert_eq!(raw["events"].as_array().unwrap().len(), 21);
         assert_eq!(raw["next_start"], 21);
         assert!(raw["events"][0]["content"].as_str().unwrap().len() < 4100);
-        let raw_text = serde_json::to_string(&raw).unwrap();
-        assert!(raw_text.starts_with("{\"db_path\":"));
-        let last = call("memory_read", json!({"session_id": "s1", "start_seq": 21}));
+        let last = project.call("memory_read", json!({"session_id": "s1", "start_seq": 21}));
         assert_eq!(last["events"].as_array().unwrap().len(), 13);
         assert!(last.get("next_start").is_none());
 
         // Reading from a hit without roles still returns prose in full.
-        let from_hit = call("memory_read", json!({"session_id": "s1", "start_seq": 33}));
-        assert_eq!(from_hit["events"][0]["content"].as_str().unwrap().len(), roadmap.len());
+        let from_hit = project.call("memory_read", json!({"session_id": "s1", "start_seq": 33}));
+        assert_eq!(from_hit["events"][0]["content"], roadmap);
 
         // A single-event read returns full text; an explicit cap still wins.
-        let one = call(
+        let one = project.call(
             "memory_read",
             json!({"session_id": "s1", "start_seq": 33, "end_seq": 33}),
         );
-        assert_eq!(
-            one["events"][0]["content"].as_str().unwrap().len(),
-            roadmap.len()
-        );
-        let capped = call(
+        assert_eq!(one["events"][0]["content"], roadmap);
+        let capped = project.call(
             "memory_read",
             json!({"session_id": "s1", "start_seq": 33, "end_seq": 33, "max_chars_per_event": 100}),
         );
         assert!(capped["events"][0]["content"].as_str().unwrap().len() < 200);
 
         // Thread pages report the next offset, including at an exact page boundary.
-        let page = call(
+        let page = project.call(
             "memory_read",
             json!({"thread_id": "t-1", "start_seq": 0, "end_seq": 32}),
         );
         assert_eq!(page["events"].as_array().unwrap().len(), 33);
         assert_eq!(page["next_start"], 33);
         assert!(page.get("truncated").is_none());
-        let tail = call(
+        let tail = project.call(
             "memory_read",
             json!({"thread_id": "t-1", "start_seq": 33, "end_seq": 33}),
         );
@@ -842,7 +778,7 @@ mod tests {
         assert!(tail.get("next_start").is_none());
 
         // Hits carry the session title; subagents inherit their parent's.
-        let hits = call("memory_search", json!({"query": "roadmap"}));
+        let hits = project.call("memory_search", json!({"query": "roadmap"}));
         let titles: Vec<_> = hits["hits"]
             .as_array()
             .unwrap()
@@ -854,16 +790,8 @@ mod tests {
         assert!(hits.get("excluded_session").is_none());
 
         // Caller exclusion reports excluded_session and keeps subagents searchable.
-        let excluded: Value = serde_json::from_str(
-            &dispatch_tool(
-                &mut cache,
-                "memory_search",
-                &json!({"project_dir": dir_s, "sync": false, "query": "roadmap"}),
-                Some("s1"),
-            )
-            .unwrap(),
-        )
-        .unwrap();
+        let raw = project.raw("memory_search", json!({"query": "roadmap"}), Some("s1")).unwrap();
+        let excluded: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(excluded["excluded_session"], "s1");
         let excluded_sids: Vec<_> = excluded["hits"]
             .as_array()
@@ -874,7 +802,7 @@ mod tests {
         assert_eq!(excluded_sids, vec!["s1:subagent:a"]);
 
         // A memory_read result ingested as a tool_result is hidden from default search.
-        let store = &cache.get_mut(&dir).unwrap().store;
+        let store = project.store();
         store
             .upsert_session("echo", None, "claude-code", None, None, 3000, None, false)
             .unwrap();
@@ -883,245 +811,117 @@ mod tests {
             .unwrap();
         let echo_hits = store.search("db_path", None, None, None, None, None, 10).unwrap();
         assert!(echo_hits.is_empty());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn read_and_query_enforce_response_budget_pagination_and_echo_suppression() {
-        let dir = env::temp_dir().join(format!("rem-mcp-budget-{}", now_ms()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open(&dir.join("rem.db")).unwrap();
-        store
-            .upsert_session("s1", Some("t1"), "claude-code", None, None, 1000, None, false)
-            .unwrap();
-        store
-            .upsert_session("s2", Some("t1"), "codex", None, None, 2000, None, false)
-            .unwrap();
-        // s1: 12 interleaved assistant (30 KiB prose) and tool_result (30 KiB) events.
-        for i in 0..12 {
-            store
-                .append_event(
-                    "s1",
-                    Some(i * 2),
-                    1000 + i * 2,
-                    "tool_result",
-                    None,
-                    &format!("tool-{i:02} {}", "t".repeat(30_000)),
-                    None,
-                )
-                .unwrap();
-            store
-                .append_event(
-                    "s1",
-                    Some(i * 2 + 1),
-                    1000 + i * 2 + 1,
-                    "assistant",
-                    None,
-                    &format!("prose-s1-{i:02} {}", "p".repeat(30_000)),
-                    None,
-                )
-                .unwrap();
-        }
-        // s2: 4 more 30 KiB assistant events in the same thread t1.
-        for i in 0..4 {
-            store
-                .append_event(
-                    "s2",
-                    Some(i),
-                    2000 + i,
-                    "assistant",
-                    None,
-                    &format!("prose-s2-{i:02} {}", "q".repeat(30_000)),
-                    None,
-                )
-                .unwrap();
-        }
-
-        // Oversized event (300 KiB files_touched) in its own session to test single-event budget error.
-        store
-            .upsert_session("s-huge", None, "codex", None, None, 2500, None, false)
-            .unwrap();
-        store
-            .conn()
-            .execute(
-                "INSERT INTO events (session_id, seq, ts, role, content, files_touched)
-                 VALUES ('s-huge', 0, 2501, 'user', 'huge files', ?1)",
-                rusqlite::params!["f".repeat(300_000)],
-            )
-            .unwrap();
-
-        let mut cache = ProjectCache::new();
-        cache.insert(
-            dir.clone(),
-            CachedProject {
-                ctx: ProjectContext::resolve(Some(&dir)).unwrap(),
-                store,
-                last_sync: Some(Instant::now()),
-            },
-        );
-        let dir_s = dir.to_string_lossy().to_string();
-        let mut call_raw = |name: &str, extra: Value| -> Result<String, String> {
-            let mut args = json!({"project_dir": dir_s, "sync": false});
-            args.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            dispatch_tool(&mut cache, name, &args, None)
-        };
-
-        // Empty pages still echo the ID. Count JSON escaping and allow an exact fit.
+    fn read_metadata_must_fit_even_on_empty_pages() {
+        let mut project = TestProject::new("metadata");
         for key in ["session_id", "thread_id"] {
-            let overhead = call_raw("memory_read", json!({(key): ""})).unwrap().len();
+            let overhead = project.raw("memory_read", json!({(key): ""}), None).unwrap().len();
             let mut id = "x".repeat(RESPONSE_BUDGET - overhead);
-            let exact = call_raw("memory_read", json!({(key): id})).unwrap();
+            let exact = project.raw("memory_read", json!({(key): id}), None).unwrap();
             assert_eq!(exact.len(), RESPONSE_BUDGET);
             if key == "thread_id" {
-                // The same metadata leaves no room for even a small matching event.
-                call_raw(
-                    "memory_append",
-                    json!({"session_id": "short", "thread_id": id, "content": "test"}),
-                )
-                .unwrap();
-                let err = call_raw("memory_read", json!({"thread_id": id})).unwrap_err();
+                let args = json!({"session_id": "short", "thread_id": id, "content": "test"});
+                project.call("memory_append", args);
+                let err = project.raw("memory_read", json!({"thread_id": id}), None).unwrap_err();
                 assert!(err.contains(" 0 bytes available"));
             }
             id.pop();
-            id.push('"'); // One extra byte after escaping.
-            let result = call_raw("memory_read", json!({(key): id}));
+            id.push('"'); // One extra byte after JSON escaping.
+            let result = project.raw("memory_read", json!({(key): id}), None);
             assert!(matches!(result, Err(e) if e.contains("budget") && e.len() <= RESPONSE_BUDGET));
         }
+    }
 
-        // 1. Session read with sparse role filter + explicit end_seq hits 256 KiB budget and pages cleanly.
-        let mut seen_seqs = Vec::new();
-        let mut cursor = 0i64;
-        let mut first_read_raw = String::new();
-        let mut saw_truncated = false;
-        loop {
-            let raw = call_raw(
-                "memory_read",
-                json!({"session_id": "s1", "start_seq": cursor, "end_seq": 23, "roles": ["assistant"]}),
-            )
-            .unwrap();
-            assert!(raw.len() <= RESPONSE_BUDGET, "read payload exceeded budget: {}", raw.len());
-            assert!(raw.starts_with("{\"db_path\":"));
-            if first_read_raw.is_empty() {
-                first_read_raw = raw.clone();
-            }
-            let val: Value = serde_json::from_str(&raw).unwrap();
-            for ev in val["events"].as_array().unwrap() {
-                seen_seqs.push(ev["seq"].as_i64().unwrap());
-            }
-            if val.get("truncated") == Some(&json!(true)) {
-                saw_truncated = true;
-                assert!(val.get("next_start").is_some());
-            }
-            match val.get("next_start").and_then(Value::as_i64) {
-                Some(next) => {
-                    assert!(next > cursor);
-                    cursor = next;
-                }
-                None => break,
+    #[test]
+    fn read_resumes_at_the_first_omitted_event() {
+        let mut project = TestProject::new("pages");
+        let store = project.store();
+        let text = "p".repeat(30_000);
+        let mut expected = Vec::new();
+        for (sid, count, ts) in [("s1", 12, 1000), ("s2", 4, 2000)] {
+            store.upsert_session(sid, Some("t"), "codex", None, None, ts, None, false).unwrap();
+            for i in 0..count {
+                let seq = 2 * i;
+                store.append_event(sid, Some(seq), ts + seq, "tool_result", None, &text, None).unwrap();
+                store.append_event(sid, Some(seq + 1), ts + seq + 1, "assistant", None, &text, None).unwrap();
+                expected.push(json!([sid, seq + 1]));
             }
         }
-        assert!(saw_truncated);
-        let expected_seqs: Vec<i64> = (0..12).map(|i| i * 2 + 1).collect();
-        assert_eq!(seen_seqs, expected_seqs);
 
-        // 2. Multi-session thread read with explicit end_seq visits all 16 assistant events exactly once.
-        let mut thread_ids = Vec::new();
-        let mut offset = 0i64;
-        let mut saw_thread_truncated = false;
-        loop {
-            let raw = call_raw(
-                "memory_read",
-                json!({"thread_id": "t1", "start_seq": offset, "end_seq": 15, "roles": ["assistant"]}),
-            )
-            .unwrap();
-            assert!(raw.len() <= RESPONSE_BUDGET);
-            assert!(raw.starts_with("{\"db_path\":"));
-            let val: Value = serde_json::from_str(&raw).unwrap();
-            for ev in val["events"].as_array().unwrap() {
-                thread_ids.push((
-                    ev["session_id"].as_str().unwrap().to_string(),
-                    ev["seq"].as_i64().unwrap(),
-                ));
-            }
-            if val.get("truncated") == Some(&json!(true)) {
-                saw_thread_truncated = true;
-            }
-            match val.get("next_start").and_then(Value::as_i64) {
-                Some(next) => {
-                    assert!(next > offset);
-                    offset = next;
+        // Sparse session seqs and thread offsets must both resume without gaps or duplicates.
+        for (key, id, end, count) in [("session_id", "s1", 23, 12), ("thread_id", "t", 15, 16)] {
+            let mut seen = Vec::new();
+            let mut start = 0;
+            loop {
+                let args = json!({(key): id, "roles": ["assistant"], "start_seq": start, "end_seq": end});
+                let page = project.call("memory_read", args);
+                for event in page["events"].as_array().unwrap() {
+                    seen.push(json!([event["session_id"], event["seq"]]));
                 }
-                None => break,
+                let Some(next) = page["next_start"].as_i64() else {
+                    assert!(page.get("truncated").is_none());
+                    break;
+                };
+                assert_eq!(page["truncated"], true);
+                assert!(next > start);
+                start = next;
             }
+            assert!(start > 0);
+            assert_eq!(seen, expected[..count]);
         }
-        assert!(saw_thread_truncated);
-        assert_eq!(thread_ids.len(), 16);
-        assert_eq!(thread_ids[0], ("s1".to_string(), 1));
-        assert_eq!(thread_ids[11], ("s1".to_string(), 23));
-        assert_eq!(thread_ids[12], ("s2".to_string(), 0));
-        assert_eq!(thread_ids[15], ("s2".to_string(), 3));
 
-        // 3. Default tool cap (4000 bytes) fits all 12 tool events in one page; explicit 0 triggers budget.
-        let tools_default: Value = serde_json::from_str(
-            &call_raw(
-                "memory_read",
-                json!({"session_id": "s1", "end_seq": 23, "roles": ["tool_result"]}),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(tools_default["events"].as_array().unwrap().len(), 12);
-        assert!(tools_default.get("truncated").is_none());
-        assert!(tools_default.get("next_start").is_none());
+        let mut tools = json!({"session_id": "s1", "end_seq": 23, "roles": ["tool_result"]});
+        let page = project.call("memory_read", tools.clone());
+        assert_eq!(page["events"].as_array().unwrap().len(), 12);
+        assert!(page.get("next_start").is_none() && page.get("truncated").is_none());
+        tools["max_chars_per_event"] = json!(0);
+        let full = project.call("memory_read", tools);
+        assert_eq!(full["truncated"], true);
+        assert_eq!(full["events"][0]["content"].as_str().unwrap().len(), text.len());
+        assert!(full["next_start"].as_i64().unwrap() < 24);
 
-        let tools_uncapped_raw = call_raw(
-            "memory_read",
-            json!({"session_id": "s1", "end_seq": 23, "roles": ["tool_result"], "max_chars_per_event": 0}),
-        )
-        .unwrap();
-        assert!(tools_uncapped_raw.len() <= RESPONSE_BUDGET);
-        let tools_uncapped: Value = serde_json::from_str(&tools_uncapped_raw).unwrap();
-        assert_eq!(tools_uncapped["truncated"], true);
-        assert!(tools_uncapped["events"].as_array().unwrap().len() < 12);
-        assert!(tools_uncapped.get("next_start").is_some());
+        // A single event can exceed the budget through metadata alone.
+        let files = "f".repeat(300_000);
+        project.store().append_event("s1", Some(24), 3000, "user", None, "x", Some(&files)).unwrap();
+        let args = json!({"session_id": "s1", "start_seq": 24});
+        assert!(project.raw("memory_read", args, None).unwrap_err().contains("first event"));
+    }
 
-        // 4. Oversized single event (300 KiB files_touched) errors cleanly instead of exceeding budget.
-        assert!(call_raw("memory_read", json!({"session_id": "s-huge", "start_seq": 0})).is_err());
+    #[test]
+    fn query_bounds_rows_escaped_json_and_diagnostics() {
+        let mut project = TestProject::new("query");
+        for (sql, truncated) in [("VALUES (1),(2)", false), ("VALUES (1),(2),(3)", true)] {
+            let result = project.call("memory_query", json!({"sql": sql, "max_rows": 2}));
+            assert_eq!(result["row_count"], 2);
+            assert_eq!(result["rows"].as_array().unwrap().len(), 2);
+            assert_eq!(result.get("truncated"), truncated.then_some(&Value::Bool(true)));
+        }
 
-        // 5. Truncated memory_query payload stays <= 256 KiB, starts with `{"row_count":`, and both
-        //    truncated read/query results remain hidden from default search self-echo suppression.
-        let query_raw = call_raw(
-            "memory_query",
-            json!({"sql": "SELECT session_id, seq, content AS c1, content AS c2, content AS c3 FROM events WHERE content LIKE 'prose-%' ORDER BY id", "max_rows": 100}),
-        )
-        .unwrap();
-        assert!(query_raw.len() <= RESPONSE_BUDGET);
-        assert!(query_raw.starts_with("{\"row_count\":"));
-        let query_val: Value = serde_json::from_str(&query_raw).unwrap();
-        assert_eq!(query_val["truncated"], true);
+        // Quotes double in JSON. One 9-column row fits, two rows or 18 columns do not.
+        let columns = |n| (0..n).map(|i| format!("printf('%.*c',8000,char(34)) AS c{i}"))
+            .collect::<Vec<_>>().join(", ");
+        let sql = format!("SELECT {} FROM (VALUES(1),(2))", columns(9));
+        let raw = project.raw("memory_query", json!({"sql": sql}), None).unwrap();
+        let result: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(result["row_count"], 1);
+        assert_eq!(result["truncated"], true);
+        let sql = format!("SELECT {}", columns(18));
+        let err = project.raw("memory_query", json!({"sql": sql}), None).unwrap_err();
+        assert!(err.contains("first query row"));
 
-        let store = &cache.get_mut(&dir).unwrap().store;
-        store
-            .upsert_session("echo", None, "claude-code", None, None, 3000, None, false)
-            .unwrap();
-        store
-            .append_event("echo", Some(0), 3001, "tool_result", None, &first_read_raw, None)
-            .unwrap();
-        store
-            .append_event("echo", Some(1), 3002, "tool_result", None, &query_raw, None)
-            .unwrap();
-        assert!(store
-            .search("db_path", None, None, None, None, None, 10)
-            .unwrap()
-            .is_empty());
-        assert!(store
-            .search("row_count", None, None, None, None, None, 10)
-            .unwrap()
-            .is_empty());
+        let store = project.store();
+        store.upsert_session("echo", None, "codex", None, None, 0, None, false).unwrap();
+        store.append_event("echo", None, 1, "tool_result", None, &raw, None).unwrap();
+        assert!(store.search("row_count", None, None, None, None, None, 10).unwrap().is_empty());
 
-        let _ = std::fs::remove_dir_all(&dir);
+        // SQLite echoes the entire computed invalid path. Keep the schema hint after clipping it.
+        let sql = "SELECT json_extract('{}', replace(printf('%.*c', 100000, 'x'), 'x', '🦀'))";
+        let err = project.raw("memory_query", json!({"sql": sql}), None).unwrap_err();
+        assert!(err.len() <= RESPONSE_BUDGET && err.contains("[truncated"));
+        assert!(err.starts_with("SQL row error:") && err.ends_with(SCHEMA_SUMMARY));
+        let args = json!({"sql": "SELECT nope FROM sessions"});
+        assert!(project.raw("memory_query", args, None).unwrap_err().ends_with(SCHEMA_SUMMARY));
     }
 }

@@ -170,7 +170,7 @@ fn handle_connection(
             Err(e) => write_json(&mut stream, "500 Internal Server Error", &json!({ "error": e })),
         },
         ("POST", "/api/sql") => match store.query_read_only(&body, 200) {
-            Ok(res) => write_json(&mut stream, "200 OK", &json!(res.rows)),
+            Ok(res) => write_json(&mut stream, "200 OK", &serde_json::Value::Array(res.rows)),
             Err(e) => write_json(&mut stream, "400 Bad Request", &json!({ "error": e })),
         },
         _ => write_json(&mut stream, "404 Not Found", &json!({ "error": "not found" })),

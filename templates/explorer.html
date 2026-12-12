@@ -69,6 +69,7 @@
   </div>
   <button id="btn-sql">SQL</button>
   <button id="btn-sync">Sync</button>
+  <span id="sync-status" class="meta" role="status"></span>
 </header>
 <main>
   <aside id="sessions"></aside>
@@ -114,6 +115,7 @@ async function loadSessions() {
       <div class="sess-title">${esc(s.title || s.session_id)}</div>
       <div class="tags">
         <span class="pill">${esc(s.agent)}</span>
+        ${s.machine ? `<span class="pill" title="Source machine">${esc(s.machine)}</span>` : ""}
         ${originPill(s.origin)}
         ${s.branch ? `<span class="pill">${esc(s.branch)}</span>` : ""}
         <span>${s.event_count} ev</span>
@@ -225,9 +227,19 @@ $("btn-run-sql").onclick = async () => {
   }
 };
 $("btn-sync").onclick = async () => {
-  $("btn-sync").textContent = "Syncing…";
-  try { await api("/api/sync", { method: "POST" }); await loadInfo(); await loadSessions(); }
-  finally { $("btn-sync").textContent = "Sync"; }
+  const button = $("btn-sync"), status = $("sync-status");
+  button.disabled = true;
+  status.textContent = "Syncing…";
+  try {
+    const result = await api("/api/sync", { method: "POST" });
+    status.textContent = result.remote?.busy ? "Another sync is in progress" : "";
+    await loadInfo();
+    await loadSessions();
+  } catch (err) {
+    status.textContent = err.message;
+  } finally {
+    button.disabled = false;
+  }
 };
 
 (async () => {

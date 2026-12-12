@@ -6,10 +6,10 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::env;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 const SYNC_DEBOUNCE: Duration = Duration::from_millis(1500);
 const BG_TICK: Duration = Duration::from_secs(45);
@@ -44,134 +44,144 @@ enum SyncMode {
 }
 
 enum WorkerMsg {
-    Wake(PathBuf),
-    PushNow(PathBuf),
+    Wake { db: PathBuf, root: PathBuf, push: bool },
     Shutdown,
 }
 
+#[derive(Default)]
 struct TrackedRemote {
+    root: PathBuf,
+    store: Option<(Option<SystemTime>, Store)>,
     last_pull: Option<Instant>,
-    backoff_until: Option<Instant>,
+    retry_at: Option<Instant>,
     failures: u32,
+    wake: bool,
+    push: bool,
+}
+
+impl TrackedRemote {
+    fn run(&mut self, db: &Path, tick: bool, closing: bool) {
+        if self.retry_at.is_some_and(|until| until > Instant::now()) {
+            return;
+        }
+        let retry = self.retry_at.take().is_some();
+        let pull = (self.wake || tick || retry)
+            && self.last_pull.is_none_or(|t| t.elapsed() >= BG_PULL_INTERVAL);
+        self.wake = false;
+        if !std::mem::take(&mut self.push) && !pull && !tick && !retry && !closing {
+            return;
+        }
+        let Some(url) = remote::target() else {
+            self.store = None;
+            return;
+        };
+        let Ok(mut ctx) = ProjectContext::resolve(Some(&self.root)) else { return };
+        if ctx.db_path != db {
+            return;
+        }
+        let Some(remotes) = ctx.remotes() else {
+            self.last_pull = Some(Instant::now());
+            return;
+        };
+        let Ok(meta) = db.metadata() else {
+            self.store = None;
+            return;
+        };
+        // Reuse the T3 scan cache, but reopen a database replaced at the same path.
+        let created = meta.created().ok();
+        if created.is_none() || self.store.as_ref().is_none_or(|(stamp, _)| *stamp != created) {
+            self.store = Store::open(db).ok().map(|s| (created, s));
+        }
+        let Some((_, store)) = &mut self.store else { return };
+        let _ = sync_project_transcripts(store, &mut ctx);
+        match remote::sync_target(store, db, &remotes, &url, pull, BG_NET_TIMEOUT) {
+            Ok(stats) if stats.busy => {
+                self.retry_at = Some(Instant::now() + Duration::from_millis(500));
+            }
+            Ok(_) => {
+                self.failures = 0;
+                if pull {
+                    self.last_pull = Some(Instant::now());
+                }
+            }
+            Err(_) => {
+                let secs = (30u64 << self.failures.min(4)).min(300);
+                self.failures = self.failures.saturating_add(1);
+                self.retry_at = Some(Instant::now() + Duration::from_secs(secs));
+            }
+        }
+    }
 }
 
 struct RemoteWorker {
     tx: mpsc::Sender<WorkerMsg>,
-    handle: Option<JoinHandle<()>>,
+    done: mpsc::Receiver<()>,
 }
 
 impl RemoteWorker {
     fn start() -> Self {
-        let (tx, rx) = mpsc::channel::<WorkerMsg>();
-        let handle = thread::spawn(move || run_remote_worker(rx));
-        Self {
-            tx,
-            handle: Some(handle),
-        }
+        let (tx, rx) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        thread::spawn(move || {
+            run_remote_worker(rx);
+            let _ = finished.send(());
+        });
+        Self { tx, done }
     }
 
-    fn wake(&self, dir: PathBuf) {
-        let _ = self.tx.send(WorkerMsg::Wake(dir));
-    }
-
-    fn push_now(&self, dir: PathBuf) {
-        let _ = self.tx.send(WorkerMsg::PushNow(dir));
-    }
-
-    fn shutdown(&mut self) {
-        let _ = self.tx.send(WorkerMsg::Shutdown);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+    fn wake(&self, ctx: &ProjectContext, push: bool) {
+        let _ = self.tx.send(WorkerMsg::Wake {
+            db: ctx.db_path.clone(), root: ctx.canonical_root.clone(), push,
+        });
     }
 }
 
 impl Drop for RemoteWorker {
     fn drop(&mut self) {
-        self.shutdown();
+        // One budget for queued work, any in-flight Git command and the final flush.
+        let _ = remote::SHUTDOWN_DEADLINE.set(Instant::now() + BG_SHUTDOWN_TIMEOUT);
+        let _ = self.tx.send(WorkerMsg::Shutdown);
+        let _ = self.done.recv_timeout(BG_SHUTDOWN_TIMEOUT);
     }
 }
 
 fn run_remote_worker(rx: mpsc::Receiver<WorkerMsg>) {
     let mut tracked: HashMap<PathBuf, TrackedRemote> = HashMap::new();
-
-    let run_one = |dir: &PathBuf, tr: &mut TrackedRemote, want_pull: bool, want_push: bool, timeout: Duration| {
-        if remote::target().is_none() {
-            return;
-        }
-        let now = Instant::now();
-        if tr.backoff_until.is_some_and(|until| now < until) {
-            return;
-        }
-        let Ok(mut ctx) = ProjectContext::resolve(Some(dir)) else {
-            return;
-        };
-        if !ctx.db_path.exists() {
-            return;
-        }
-        let Ok(mut store) = Store::open(&ctx.db_path) else {
-            return;
-        };
-        let _ = sync_project_transcripts(&mut store, &mut ctx);
-        match remote::sync_remote(&store, &ctx, want_pull, want_push, timeout) {
-            Ok(_) => {
-                tr.failures = 0;
-                tr.backoff_until = None;
-                if want_pull {
-                    tr.last_pull = Some(Instant::now());
-                }
-            }
-            Err(_) => {
-                tr.failures = tr.failures.saturating_add(1);
-                let secs = (30u64 << tr.failures.saturating_sub(1).min(4)).min(300);
-                tr.backoff_until = Some(Instant::now() + Duration::from_secs(secs));
-            }
-        }
-    };
-
+    let mut next_tick = Instant::now() + BG_TICK;
+    let mut closing = false;
     loop {
-        match rx.recv_timeout(BG_TICK) {
-            Ok(WorkerMsg::Wake(dir)) => {
-                let is_new = !tracked.contains_key(&dir);
-                let tr = tracked.entry(dir.clone()).or_insert(TrackedRemote {
-                    last_pull: None,
-                    backoff_until: None,
-                    failures: 0,
-                });
-                let pull_due = is_new
-                    || tr
-                        .last_pull
-                        .map(|t| t.elapsed() >= BG_PULL_INTERVAL)
-                        .unwrap_or(true);
-                if pull_due {
-                    run_one(&dir, tr, true, true, BG_NET_TIMEOUT);
-                }
-            }
-            Ok(WorkerMsg::PushNow(dir)) => {
-                let tr = tracked.entry(dir.clone()).or_insert(TrackedRemote {
-                    last_pull: None,
-                    backoff_until: None,
-                    failures: 0,
-                });
-                tr.backoff_until = None;
-                run_one(&dir, tr, false, true, BG_NET_TIMEOUT);
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                for (dir, tr) in &mut tracked {
-                    let pull_due = tr
-                        .last_pull
-                        .map(|t| t.elapsed() >= BG_PULL_INTERVAL)
-                        .unwrap_or(true);
-                    run_one(dir, tr, pull_due, true, BG_NET_TIMEOUT);
-                }
-            }
-            Ok(WorkerMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
-                // Final fast local ingest + commit + bounded push so trailing session turns aren't lost.
-                for (dir, tr) in &mut tracked {
-                    tr.backoff_until = None;
-                    run_one(dir, tr, false, true, BG_SHUTDOWN_TIMEOUT);
-                }
+        let next = tracked.values().filter_map(|tr| tr.retry_at).fold(next_tick, Instant::min);
+        let msg = rx.recv_timeout(next.saturating_duration_since(Instant::now()));
+        closing |= matches!(msg, Err(RecvTimeoutError::Disconnected));
+        // A burst of tool calls needs one sync per database, including across worktrees.
+        for msg in msg.into_iter().chain(rx.try_iter()) {
+            let WorkerMsg::Wake { db, root, push } = msg else {
+                closing = true;
                 break;
+            };
+            let tr = tracked.entry(db).or_default();
+            tr.root = root;
+            tr.push |= push;
+            tr.wake |= !push;
+        }
+        let tick = Instant::now() >= next_tick;
+        if tick {
+            next_tick = Instant::now() + BG_TICK;
+        }
+        for (db, tr) in &mut tracked {
+            if remote::shutdown_due() {
+                return;
+            }
+            tr.run(db, tick, closing);
+        }
+        if closing {
+            // A concurrent sync might have taken its snapshot just before our last
+            // append. Retry busy databases while the single shutdown budget allows.
+            tracked.retain(|_, tr| {
+                tr.retry_at.zip(remote::SHUTDOWN_DEADLINE.get()).is_some_and(|(retry, end)| retry < *end)
+            });
+            if tracked.is_empty() {
+                return;
             }
         }
     }
@@ -182,7 +192,7 @@ pub fn run_mcp_server() -> Result<(), String> {
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     let mut cache: ProjectCache = HashMap::new();
-    let mut worker = RemoteWorker::start();
+    let worker = RemoteWorker::start();
 
     for line_res in stdin.lock().lines() {
         let line = match line_res {
@@ -222,7 +232,7 @@ pub fn run_mcp_server() -> Result<(), String> {
                     let default_dir = cache_key(&Value::Null);
                     if let Ok(ctx) = ProjectContext::resolve(Some(&default_dir)) {
                         if ctx.db_path.exists() {
-                            worker.wake(default_dir);
+                            worker.wake(&ctx, false);
                         }
                     }
                 }
@@ -268,11 +278,8 @@ pub fn run_mcp_server() -> Result<(), String> {
                     .flatten();
                 let res = dispatch_tool(&mut cache, name, &args, caller.as_deref());
                 if res.is_ok() {
-                    let key = cache_key(&args);
-                    if name == "memory_append" {
-                        worker.push_now(key);
-                    } else {
-                        worker.wake(key);
+                    if let Some(project) = cache.get(&cache_key(&args)) {
+                        worker.wake(&project.ctx, name == "memory_append");
                     }
                 }
                 match res {
@@ -306,7 +313,6 @@ pub fn run_mcp_server() -> Result<(), String> {
         write_json(&mut out, &response)?;
     }
 
-    worker.shutdown();
     Ok(())
 }
 
@@ -671,8 +677,12 @@ fn dispatch_tool(
             let title = args.get("title").and_then(Value::as_str);
             let ts = now_ms();
             let day_bucket = ts / 86_400_000;
-            let replica = remote::replica_id(&entry.store);
-            let short = &replica[..8.min(replica.len())];
+            // Serialize the ownership check and append with incoming peer imports.
+            let tx = rusqlite::Transaction::new_unchecked(
+                entry.store.conn(), rusqlite::TransactionBehavior::Immediate,
+            ).map_err(|e| format!("failed to begin append: {e}"))?;
+            let replica = remote::replica_id(&entry.store)?;
+            let short = replica.get(..8).ok_or("invalid replica ID")?;
             let default_sid = format!(
                 "manual-{}-{}@{}",
                 entry.ctx.branch.as_deref().unwrap_or("local"),
@@ -689,8 +699,8 @@ fn dispatch_tool(
                 .get("thread_id")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let session_id = match entry.store.session_machine_and_thread(requested_sid) {
-                Some((Some(_peer), parent_tid)) => {
+            let session_id = match entry.store.session_machine_and_thread(requested_sid)? {
+                Some((_peer, parent_tid)) => {
                     if effective_tid.is_none() {
                         effective_tid = parent_tid;
                     }
@@ -729,6 +739,7 @@ fn dispatch_tool(
                 content,
                 files_joined.as_deref(),
             )?;
+            tx.commit().map_err(|e| format!("failed to commit append: {e}"))?;
 
             let out = json!({
                 "ok": true,

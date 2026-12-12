@@ -32,7 +32,7 @@ This creates `<git-common-dir>/rem.db` and syncs existing transcripts; it adds n
 
 ## 4. Optional: Cross-machine sync
 
-If the user works on the same repos across several machines (e.g. local + remote T3 environments), ask for a private git repo they own and set it once per machine:
+If the user wants cross-machine sync, ask for a separate **private** Git repository they own. Explain that anyone with access to it can read synced history from every initialized project with a Git remote. Use SSH or a Git credential helper and set the URL once per machine.
 
 ```bash
 <rem> remote git@github.com:<user>/rem-memory.git

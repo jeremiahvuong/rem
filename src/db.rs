@@ -1,4 +1,4 @@
-use rusqlite::{params, types::ValueRef, Connection, OpenFlags};
+use rusqlite::{params, types::ValueRef, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const MAX_EVENT_CHARS: usize = 32_768;
 const DEFAULT_READ_EVENTS: i64 = 21;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -44,6 +44,12 @@ pub struct Store {
     db_path: PathBuf,
     ro_conn: Option<Connection>,
     pub(crate) last_t3_sync: Option<crate::t3::SyncStamp>,
+}
+
+pub(crate) enum Import {
+    Inserted,
+    Duplicate,
+    Conflict,
 }
 
 #[derive(Debug, Serialize)]
@@ -151,16 +157,15 @@ impl Store {
     }
 
     fn init_schema(&self) -> Result<(), String> {
-        let ver: i64 = self
-            .conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap_or(0);
+        let ver: i64 = self.conn.pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(|e| format!("failed to read schema version: {e}"))?;
         if ver >= SCHEMA_VERSION {
             return Ok(());
         }
 
-        self.conn
-            .execute_batch(
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("failed to start schema migration: {e}"))?;
+        tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS sessions (
                     session_id   TEXT PRIMARY KEY,
                     thread_id    TEXT,
@@ -236,15 +241,28 @@ impl Store {
                 CREATE TABLE IF NOT EXISTS remote_state (
                     id               INTEGER PRIMARY KEY CHECK (id = 1),
                     replica_id       TEXT,
+                    legacy_suffix    TEXT,
                     project_key      TEXT,
+                    target_hash      TEXT,
+                    published_oid    TEXT,
                     last_exported_id INTEGER NOT NULL DEFAULT 0,
                     export_seq       INTEGER NOT NULL DEFAULT 0,
                     meta_hash        TEXT,
-                    last_sync_ms     INTEGER NOT NULL DEFAULT 0,
                     last_error       TEXT
                 );
 
                 INSERT OR IGNORE INTO remote_state (id) VALUES (1);
+
+                CREATE TABLE IF NOT EXISTS remote_duplicates (
+                    event_id INTEGER PRIMARY KEY REFERENCES events(id)
+                );
+
+                CREATE TABLE IF NOT EXISTS remote_conflicts (
+                    machine_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    local_id   TEXT NOT NULL REFERENCES sessions(session_id),
+                    PRIMARY KEY(machine_id, session_id)
+                );
 
                 CREATE TABLE IF NOT EXISTS remote_peers (
                     machine_id    TEXT PRIMARY KEY,
@@ -257,25 +275,37 @@ impl Store {
             )
             .map_err(|e| format!("failed to initialize schema: {e}"))?;
 
-        // Safe migrations for DBs created on earlier schema versions.
-        for sql in [
-            "ALTER TABLE sessions ADD COLUMN thread_id TEXT",
-            "ALTER TABLE sessions ADD COLUMN machine_id TEXT",
-            "ALTER TABLE sessions ADD COLUMN title_custom INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE events ADD COLUMN is_remote INTEGER NOT NULL DEFAULT 0",
+        // The initial v4 schema had no replica_id. Check columns inside the migration
+        // transaction so simultaneous opens and interrupted upgrades are safe.
+        for (table, column, ty) in [
+            ("sessions", "thread_id", "TEXT"),
+            ("sessions", "machine_id", "TEXT"),
+            ("sessions", "title_custom", "INTEGER NOT NULL DEFAULT 0"),
+            ("events", "is_remote", "INTEGER NOT NULL DEFAULT 0"),
+            ("remote_state", "replica_id", "TEXT"),
+            ("remote_state", "legacy_suffix", "TEXT"),
+            ("remote_state", "target_hash", "TEXT"),
+            ("remote_state", "published_oid", "TEXT"),
         ] {
-            let _ = self.conn.execute(sql, []);
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2 COLLATE NOCASE)",
+                [table, column], |r| r.get(0),
+            ).map_err(|e| e.to_string())?;
+            if !exists {
+                tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"), [])
+                    .map_err(|e| format!("failed to migrate {table}.{column}: {e}"))?;
+            }
         }
-        self.conn
-            .execute(
-                "CREATE INDEX IF NOT EXISTS idx_sessions_thread ON sessions(thread_id)",
-                [],
-            )
-            .map_err(|e| format!("failed to create thread_id index: {e}"))?;
-        let _ = self
-            .conn
-            .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"));
-        Ok(())
+        // Older errors could contain credentials from the Git command line.
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_thread ON sessions(thread_id);
+             CREATE INDEX IF NOT EXISTS idx_events_local ON events(id) WHERE is_remote = 0;
+             UPDATE remote_state SET replica_id = COALESCE(replica_id, lower(hex(randomblob(8)))),
+                                     last_error = NULL WHERE id = 1;
+             UPDATE remote_state SET legacy_suffix = substr(replica_id, 1, 8) WHERE legacy_suffix IS NULL;",
+        ).and_then(|_| tx.pragma_update(None, "user_version", SCHEMA_VERSION))
+            .and_then(|_| tx.commit())
+            .map_err(|e| format!("failed to finish schema migration: {e}"))
     }
 
     pub fn record_and_load_roots(&mut self, current: &[PathBuf]) -> Vec<PathBuf> {
@@ -380,7 +410,7 @@ impl Store {
         Ok(())
     }
 
-    /// Commutative, order-independent upsert for a session imported from a peer machine.
+    /// Only the owning replica can correct a non-null handoff ID after T3 resolves a fork.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn merge_remote_session(
         &self,
@@ -407,7 +437,7 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(session_id) DO UPDATE SET
                     agent = CASE WHEN sessions.agent = 'remote' THEN excluded.agent ELSE sessions.agent END,
-                    thread_id = COALESCE(sessions.thread_id, excluded.thread_id),
+                    thread_id = COALESCE(excluded.thread_id, sessions.thread_id),
                     branch = CASE WHEN excluded.updated_at >= sessions.updated_at
                                   THEN COALESCE(excluded.branch, sessions.branch)
                                   ELSE COALESCE(sessions.branch, excluded.branch) END,
@@ -424,7 +454,8 @@ impl Store {
                         WHEN excluded.updated_at >= sessions.updated_at THEN excluded.title
                         ELSE sessions.title
                     END,
-                    title_custom = MAX(sessions.title_custom, excluded.title_custom)",
+                    title_custom = MAX(sessions.title_custom, excluded.title_custom)
+                 WHERE sessions.machine_id = excluded.machine_id",
             )
             .map_err(|e| format!("merge_remote_session prepare failed: {e}"))?;
         stmt.execute(params![
@@ -446,17 +477,16 @@ impl Store {
     pub(crate) fn session_machine_and_thread(
         &self,
         session_id: &str,
-    ) -> Option<(Option<String>, Option<String>)> {
+    ) -> Result<Option<(String, Option<String>)>, String> {
         self.conn
-            .prepare_cached("SELECT machine_id, thread_id FROM sessions WHERE session_id = ?1")
-            .ok()?
-            .query_row([session_id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .ok()
+            .prepare_cached("SELECT machine_id, thread_id FROM sessions
+                             WHERE session_id = ?1 AND machine_id IS NOT NULL")
+            .and_then(|mut s| s.query_row([session_id], |r| Ok((r.get(0)?, r.get(1)?))).optional())
+            .map_err(|e| format!("failed to check remote session: {e}"))
     }
 
-    /// Idempotent insert of a peer's event (`is_remote = 1`). If the row already exists locally
-    /// (re-ingested after a DB wipe, or the same transcript on two machines), the peer already has
-    /// it, so the local copy is marked remote and never exported again. Returns whether it was new.
+    /// Two offline writers can use the same (session, seq). Compare the payload before
+    /// suppressing an export. Timestamps may come from the mtime of a re-ingested file.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn append_imported_event(
         &self,
@@ -467,8 +497,9 @@ impl Store {
         tool_name: Option<&str>,
         raw_content: &str,
         files_touched: Option<&str>,
-    ) -> Result<bool, String> {
+    ) -> Result<Import, String> {
         let content = sanitize_content_cow(raw_content);
+        let files = files_touched.map(redact_secrets_cow);
         let inserted = self
             .conn
             .prepare_cached(
@@ -476,19 +507,30 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
             )
             .and_then(|mut s| {
-                s.execute(params![session_id, seq, ts, role, tool_name, content.as_ref(), files_touched])
+                s.execute(params![session_id, seq, ts, role, tool_name, content.as_ref(), files.as_deref()])
             })
             .map_err(|e| format!("append_imported_event failed: {e}"))?
             > 0;
-        if !inserted {
+        if inserted {
+            return Ok(Import::Inserted);
+        }
+        let (id, remote, same): (i64, bool, bool) = self.conn.prepare_cached(
+            "SELECT id, is_remote, role = ?3 AND tool_name IS ?4 AND content = ?5 AND files_touched IS ?6
+             FROM events WHERE session_id = ?1 AND seq = ?2",
+        ).and_then(|mut s| s.query_row(
+            params![session_id, seq, role, tool_name, content.as_ref(), files.as_deref()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )).map_err(|e| format!("compare imported event failed: {e}"))?;
+        if !same {
+            return Ok(Import::Conflict);
+        }
+        if !remote {
             self.conn
-                .prepare_cached(
-                    "UPDATE events SET is_remote = 1 WHERE session_id = ?1 AND seq = ?2 AND is_remote = 0",
-                )
-                .and_then(|mut s| s.execute(params![session_id, seq]))
+                .prepare_cached("INSERT OR IGNORE INTO remote_duplicates(event_id) VALUES (?1)")
+                .and_then(|mut s| s.execute([id]))
                 .map_err(|e| format!("mark imported duplicate failed: {e}"))?;
         }
-        Ok(inserted)
+        Ok(Import::Duplicate)
     }
 
     pub fn append_event(
@@ -502,6 +544,8 @@ impl Store {
         files_touched: Option<&str>,
     ) -> Result<i64, String> {
         let content = sanitize_content_cow(raw_content);
+        let files = files_touched.map(redact_secrets_cow);
+        let files_touched = files.as_deref();
 
         if let Some(explicit_seq) = seq {
             let mut stmt = self
@@ -951,11 +995,22 @@ fn relaxed_or_query(raw: &str) -> Option<String> {
 
 pub fn sanitize_content_cow(input: &str) -> Cow<'_, str> {
     let redacted = redact_secrets_cow(input);
-    if redacted.len() > MAX_EVENT_CHARS {
+    // A peer can already have applied the byte cap, including our truncation notice.
+    if redacted.len() > MAX_EVENT_CHARS && !already_truncated(&redacted) {
         Cow::Owned(truncate_utf8(&redacted, MAX_EVENT_CHARS))
     } else {
         redacted
     }
+}
+
+fn already_truncated(s: &str) -> bool {
+    if s.len() > MAX_EVENT_CHARS + 48 {
+        return false;
+    }
+    s.rsplit_once("\n...[truncated ").is_some_and(|(body, rest)| {
+        (MAX_EVENT_CHARS - 3..=MAX_EVENT_CHARS).contains(&body.len())
+            && rest.strip_suffix(" bytes]").is_some_and(|n| n.parse::<usize>().is_ok())
+    })
 }
 
 pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -1136,6 +1191,45 @@ pub fn redact_secrets_cow(input: &str) -> Cow<'_, str> {
 mod tests {
     use super::*;
     use std::env;
+
+    #[test]
+    fn legacy_sync_state_gets_a_stable_replica_id_and_drops_sensitive_errors() {
+        let path = env::temp_dir().join(format!("rem-legacy-{}-{}.db", std::process::id(), now_ms()));
+        Connection::open(&path).unwrap().execute_batch(
+            "CREATE TABLE remote_state (
+                id INTEGER PRIMARY KEY, project_key TEXT, last_exported_id INTEGER DEFAULT 0,
+                export_seq INTEGER DEFAULT 0, meta_hash TEXT, last_error TEXT
+             );
+             INSERT INTO remote_state (id, last_error) VALUES (1, 'legacy credentials');
+             PRAGMA user_version = 4;"
+        ).unwrap();
+        let store = Store::open(&path).unwrap();
+        let id = crate::remote::replica_id(&store).unwrap();
+        assert_eq!(id.len(), 16);
+        assert!(store.conn().query_row("SELECT last_error IS NULL FROM remote_state", [], |r| r.get::<_, bool>(0)).unwrap());
+        drop(store);
+        assert_eq!(id, crate::remote::replica_id(&Store::open(&path).unwrap()).unwrap());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn migration_failure_rolls_back_new_columns_and_schema_version() {
+        let path = env::temp_dir().join(format!("rem-migration-{}-{}.db", std::process::id(), now_ms()));
+        let conn = Connection::open(&path).unwrap();
+        // Reject the final update after the ALTER TABLE statements succeeded.
+        conn.execute_batch(
+            "CREATE TABLE remote_state (id INTEGER PRIMARY KEY, last_error TEXT);
+             INSERT INTO remote_state VALUES (1, 'previous');
+             CREATE TRIGGER reject_upgrade BEFORE UPDATE ON remote_state
+             BEGIN SELECT RAISE(ABORT, 'blocked migration'); END;
+             PRAGMA user_version = 4;"
+        ).unwrap();
+        assert!(Store::open(&path).err().unwrap().contains("blocked migration"));
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+        assert!(conn.prepare("SELECT replica_id FROM remote_state").is_err());
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn roundtrip_append_search_read_and_readonly_sql() {

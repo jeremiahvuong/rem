@@ -13,7 +13,7 @@ Specifically made in mind for [T3 Code](https://t3.codes/), however works with v
 - **Opt-in per project across git worktrees:** only `rem init` creates `<git-common-dir>/rem.db` (shared by all worktrees, invisible to `git status`; falls back to `~/.local/share/rem/<slug>-<hash>.db` for non-git dirs).
 - **Lazy incremental sync:** on read, ingests new turns from **Claude Code** (including subagents), **Codex**, and **Antigravity** (T3 provider + CLI), skipping unchanged files via `mtime + cursor`.
 - **Cross-project threads:** rem follows T3 threads and side chats this project starts in another folder. Unrelated threads in that folder stay out of project memory.
-- **Cross-machine sync (optional)** exchanges redacted turns in the background through a private Git repo configured with `rem remote <git-url>`. Projects without a Git remote stay local. Rem never pushes memory to the project's own `origin`.
+- **Cross-machine sync (optional)** exchanges redacted turns through a separate private Git repository. Projects without a Git remote stay local. Rem refuses to sync to a URL that matches one of the project's fetch or push URLs after normalization.
 - **Clean & redact:** strips T3 wrappers and duplicate handoff replays, redacts common secrets, and caps oversized blobs. A read-only lookup in T3 Code's state database identifies each fork's own thread. The handoff supplies a fallback `thread_id` when available.
 
 ## MCP
@@ -59,12 +59,20 @@ rem explorer   # optional local web UI for sessions, commands, search & read-onl
 
 `rem init` creates `<git-common-dir>/rem.db` and syncs existing transcripts without adding any files to your working tree.
 
-To share memory across machines (e.g. your laptop and remote T3 environments), create one empty **private** git repo and set it once per machine:
+### Optional cross-machine sync
+
+Create a separate, empty **private** Git repository for memory and configure it once per machine. Use SSH or a Git credential helper to keep tokens out of the URL.
 
 ```bash
 rem remote git@github.com:<you>/rem-memory.git
 ```
 
-Every `rem init`'d project then syncs in the background with the same project on your other machines (matched by its git remote URL).
+This setting applies to **all initialized projects** on the machine. Anyone with access to the memory repository can read the synced history. Redaction catches common secret patterns and can miss sensitive content.
+
+Rem matches projects by the normalized URL of `origin`, falling back to the first fetch URL. Each database publishes its own Git ref. The MCP server syncs in the background and briefly tries to finish pending work on exit. If a push fails, the next sync retries from SQLite.
+
+Use `rem sync` to sync now and `rem status` to check peers and the last error. `rem remote --off` clears the saved setting and leaves existing history intact. The `REM_REMOTE` environment variable overrides the saved setting. An empty value disables sync for that process.
+
+### Updates
 
 To update, re-run the `cargo install` command (cargo rebuilds when `main` has new commits), then restart your agents so running `rem mcp` servers pick up the new binary.

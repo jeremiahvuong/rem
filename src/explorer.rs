@@ -1,5 +1,5 @@
 use crate::db::Store;
-use crate::project::ProjectContext;
+use crate::project::{percent_decode, ProjectContext};
 use crate::remote;
 use crate::sync::sync_project_transcripts;
 use serde_json::json;
@@ -46,7 +46,9 @@ pub fn cmd_explorer(args: &[String]) -> Result<(), String> {
 
     let mut store = Store::open(&ctx.db_path)?;
     let _ = sync_project_transcripts(&mut store, &mut ctx);
-    let _ = remote::sync_remote(&store, &ctx, true, true, Duration::from_secs(10));
+    if let Err(err) = remote::sync_remote(&store, &ctx, Duration::from_secs(10)) {
+        eprintln!("rem remote warning: {err}");
+    }
 
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| format!("failed to bind 127.0.0.1:{port}: {e}"))?;
@@ -170,7 +172,10 @@ fn handle_connection(
         }
         ("POST", "/api/sync") => match sync_project_transcripts(store, ctx) {
             Ok(stats) => {
-                let remote_stats = remote::sync_remote(store, ctx, true, true, Duration::from_secs(15)).ok();
+                let remote_stats = match remote::sync_remote(store, ctx, Duration::from_secs(15)) {
+                    Ok(stats) => stats,
+                    Err(e) => return write_json(&mut stream, "502 Bad Gateway", &json!({ "error": e })),
+                };
                 write_json(
                     &mut stream,
                     "200 OK",
@@ -219,27 +224,7 @@ fn parse_query(q: &str) -> HashMap<String, String> {
             continue;
         }
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        map.insert(percent_decode(k), percent_decode(v));
+        map.insert(percent_decode(k, true), percent_decode(v, true));
     }
     map
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }

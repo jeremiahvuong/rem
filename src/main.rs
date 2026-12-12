@@ -76,7 +76,7 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
     let mut ctx = ProjectContext::resolve(dir.as_deref())?;
     let mut store = Store::open(&ctx.db_path)?;
     let sync_stats = sync_project_transcripts(&mut store, &mut ctx)?;
-    let remote_res = remote::target().map(|_| remote::sync_remote(&store, &ctx, true, true, CLI_REMOTE_TIMEOUT));
+    let remote_res = remote::target().map(|_| remote::sync_remote(&store, &ctx, CLI_REMOTE_TIMEOUT));
     let db_stats = store.stats()?;
 
     println!("Initialized rem memory pool:");
@@ -88,6 +88,7 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
         sync_stats.files_ingested, sync_stats.events_added, db_stats.sessions, db_stats.events
     );
     match remote_res {
+        Some(Ok(rs)) if rs.busy => println!("  remote       : another sync is in progress"),
         Some(Ok(rs)) => println!(
             "  remote       : imported {} events ({} peers), exported {} events",
             rs.imported_events, rs.peers_synced, rs.exported_events
@@ -124,7 +125,10 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
         stats.events_added
     );
     if remote::target().is_some() {
-        let rs = remote::sync_remote(&store, &ctx, true, true, CLI_REMOTE_TIMEOUT)?;
+        let rs = remote::sync_remote(&store, &ctx, CLI_REMOTE_TIMEOUT)?;
+        if rs.busy {
+            return Err("another remote sync is in progress, retry when it finishes".into());
+        }
         println!(
             "Remote synced: imported {} events ({} peers), exported {} events{}",
             rs.imported_events,
@@ -138,14 +142,18 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
 
 fn cmd_remote(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
-        None => println!("remote: {}", remote::target().as_deref().unwrap_or("(not configured)")),
+        None => println!("remote: {}", remote::target().as_deref().map(remote::display_target)
+            .as_deref().unwrap_or("(not configured)")),
         Some("--off") => {
             remote::set_target(None)?;
             println!("Disabled cross-machine sync.");
         }
         Some(url) if !url.starts_with('-') => {
+            if ProjectContext::resolve(None).ok().and_then(|ctx| ctx.remotes()).is_some_and(|r| r.contains(url)) {
+                eprintln!("Warning: this matches a Git remote of the current project. Rem will refuse to sync this project there.");
+            }
             remote::set_target(Some(url))?;
-            println!("Cross-machine sync repo: {url}");
+            println!("Cross-machine sync repo: {}", remote::display_target(url));
         }
         Some(other) => return Err(format!("unknown remote argument: {other}\nUsage: rem remote [<git-url>|--off]")),
     }
@@ -181,7 +189,7 @@ fn cmd_status(args: &[String]) -> Result<(), String> {
     }
     let store = Store::open(&ctx.db_path)?;
     let stats = store.stats()?;
-    let rstatus = remote::status(&store, &ctx);
+    let rstatus = remote::status(&store, &ctx)?;
     let size_bytes = fs::metadata(&ctx.db_path).map(|m| m.len()).unwrap_or(0);
     println!("initialized  : true");
     println!("db_path      : {}", ctx.db_path.display());

@@ -10,7 +10,7 @@
 //! Private schema: every failure is silent and leaves rem unchanged.
 
 use crate::db::{now_ms, open_foreign, Store};
-use crate::sync::{file_mtime_and_len, path_matches_project_cached};
+use crate::sync::{file_mtime_and_len, ProjectMatcher};
 use rusqlite::{params, Connection};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
@@ -47,30 +47,42 @@ pub(crate) struct SyncStamp {
     wal: Option<(i64, u64)>,
     data_version: i64,
     writes: u64,
+    roots: Vec<PathBuf>,
 }
 
-fn sync_stamp(conn: &Connection, path: &Path) -> Option<SyncStamp> {
+fn sync_stamp(conn: &Connection, path: &Path, roots: &[PathBuf]) -> Option<SyncStamp> {
     let db = file_mtime_and_len(path)?;
     let wal = file_mtime_and_len(Path::new(&format!("{}-wal", path.display())));
     // Same-tick writes can reuse the same WAL pages. Cache only settled snapshots.
     if now_ms() - db.0.max(wal.map_or(0, |w| w.0)) < 2_000 {
         return None;
     }
-    // data_version covers other rem processes, total_changes covers this connection.
+    // data_version covers other rem processes, total_changes covers this connection,
+    // roots invalidates the stamp on filesystem-only worktree/ownership changes.
     let data_version = conn.query_row("PRAGMA data_version", [], |r| r.get(0)).ok()?;
-    Some(SyncStamp { db, wal, data_version, writes: conn.total_changes() })
+    Some(SyncStamp {
+        db,
+        wal,
+        data_version,
+        writes: conn.total_changes(),
+        roots: roots.to_vec(),
+    })
 }
 
-/// Reconcile session IDs and return whether we adopted new threads outside `known_roots`.
-pub(crate) fn fill_and_adopt(store: &mut Store, path: &Path, known_roots: &[PathBuf]) -> bool {
-    let stamp = sync_stamp(store.conn(), path);
+/// Reconcile session IDs and return whether we adopted new threads outside this project.
+pub(crate) fn fill_and_adopt(
+    store: &mut Store,
+    path: &Path,
+    matcher: &mut ProjectMatcher<'_>,
+) -> bool {
+    let stamp = sync_stamp(store.conn(), path, &matcher.ctx().worktree_roots);
     if stamp.is_some() && stamp == store.last_t3_sync {
         return false;
     }
     store.last_t3_sync = None;
     let Some(t3) = open_foreign(path) else { return false };
     let filled = try_fill(store, &t3);
-    let adopted = try_adopt(store, &t3, known_roots);
+    let adopted = try_adopt(store, &t3, matcher);
     if filled.is_some() && adopted == Some(0) {
         // Keep the pre-scan external versions so a concurrent commit invalidates the next read.
         store.last_t3_sync = stamp.map(|s| SyncStamp { writes: store.conn().total_changes(), ..s });
@@ -141,7 +153,11 @@ fn try_fill(store: &mut Store, t3: &Connection) -> Option<usize> {
     write_pairs(store, "UPDATE sessions SET thread_id = ?2 WHERE session_id = ?1", &pairs)
 }
 
-fn try_adopt(store: &mut Store, t3: &Connection, known_roots: &[PathBuf]) -> Option<usize> {
+fn try_adopt(
+    store: &mut Store,
+    t3: &Connection,
+    matcher: &mut ProjectMatcher<'_>,
+) -> Option<usize> {
     let ids = |sql| {
         store.conn().prepare_cached(sql).ok()?
             .query_map([], |r| r.get(0)).ok()?
@@ -154,7 +170,6 @@ fn try_adopt(store: &mut Store, t3: &Connection, known_roots: &[PathBuf]) -> Opt
         return Some(0);
     }
 
-    let mut cache = HashMap::new();
     let mut candidates = Vec::new();
     let mut stmt = t3.prepare(FIRST_SENDERS).ok()?;
     let mut rows = stmt.query([]).ok()?;
@@ -166,7 +181,7 @@ fn try_adopt(store: &mut Store, t3: &Connection, known_roots: &[PathBuf]) -> Opt
             continue;
         }
         let Some(root) = text(2).filter(|s| !s.is_empty()) else { continue };
-        if path_matches_project_cached(root, known_roots, &mut cache) {
+        if matcher.matches(root) {
             continue;
         }
         // A fork can name a foreign parent before T3 publishes its native ID. That fallback
@@ -307,19 +322,21 @@ mod tests {
             }
         };
         settle();
-        assert!(!fill_and_adopt(&mut store, &state, &[]));
+        let ctx = crate::project::ProjectContext::resolve(Some(&base)).unwrap();
+        let mut matcher = ProjectMatcher::new(&ctx);
+        assert!(!fill_and_adopt(&mut store, &state, &mut matcher));
         assert!(store.last_t3_sync.is_some());
-        assert!(store.last_t3_sync == sync_stamp(store.conn(), &state));
+        assert!(store.last_t3_sync == sync_stamp(store.conn(), &state, &ctx.worktree_roots));
 
         other.upsert_session("s1", Some("fallback"), "codex", None, None, 2, None, false).unwrap();
         other.upsert_session("s2", None, "codex", None, None, 2, None, false).unwrap();
-        assert!(!fill_and_adopt(&mut store, &state, &[]));
+        assert!(!fill_and_adopt(&mut store, &state, &mut matcher));
         let count = |store: &Store, id| store.list_sessions(None, None, Some(id), None, 10).unwrap().len();
         assert_eq!(count(&store, "parent"), 1);
         t3.execute_batch(r#"UPDATE orchestration_v2_projection_provider_threads
             SET payload_json = '{"nativeThreadRef":{"nativeId":"s2"}}' WHERE thread_id = 'late';"#).unwrap();
         settle();
-        assert!(!fill_and_adopt(&mut store, &state, &[]));
+        assert!(!fill_and_adopt(&mut store, &state, &mut matcher));
         assert_eq!(count(&store, "late"), 1);
         drop(t3);
         let _ = fs::remove_dir_all(&base);
@@ -435,10 +452,11 @@ mod tests {
             .unwrap();
 
         let t3 = open_foreign(&state).unwrap();
-        let roots = vec![PathBuf::from(&proj_str)];
-        assert_eq!(try_adopt(&mut store, &t3, &roots), Some(2));
-        assert_eq!(try_adopt(&mut store, &t3, &roots), Some(1));
-        assert_eq!(try_adopt(&mut store, &t3, &roots), Some(0));
+        let ctx = crate::project::ProjectContext::resolve(Some(&proj)).unwrap();
+        let mut matcher = ProjectMatcher::new(&ctx);
+        assert_eq!(try_adopt(&mut store, &t3, &mut matcher), Some(2));
+        assert_eq!(try_adopt(&mut store, &t3, &mut matcher), Some(1));
+        assert_eq!(try_adopt(&mut store, &t3, &mut matcher), Some(0));
 
         let adopted = try_adopted_sessions(&store, &state).unwrap();
         assert_eq!(
@@ -449,6 +467,75 @@ mod tests {
             adopted.roots,
             BTreeSet::from(["/elsewhere/blog", "/elsewhere/blog-wt", "/elsewhere/scratch"].map(PathBuf::from))
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn nested_repo_adopts_only_with_lineage_and_root_change_invalidates_stamp() {
+        let base = env::temp_dir().join(format!("rem-t3-nested-{}", now_ms()));
+        let proj = base.join("proj");
+        let nested = proj.join("sub");
+        let wt2 = base.join("wt2");
+        fs::create_dir_all(proj.join(".git")).unwrap();
+        fs::write(proj.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(nested.join(".git")).unwrap();
+        fs::write(nested.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(&wt2).unwrap();
+
+        let nested_str = fs::canonicalize(&nested).unwrap().to_string_lossy().to_string();
+        let mut store = Store::open(&base.join("rem.db")).unwrap();
+        store
+            .upsert_session("s-parent", Some("parent"), "codex", None, None, 1, None, false)
+            .unwrap();
+
+        let state = base.join("statev2.sqlite");
+        Connection::open(&state)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT);
+                 CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, project_id TEXT, payload_json TEXT);
+                 CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT);
+                 CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, payload_json TEXT);
+                 INSERT INTO projection_projects VALUES ('sub', '{nested_str}');
+                 INSERT INTO orchestration_v2_projection_threads VALUES
+                    ('from-us', 'sub', '{{}}'),
+                    ('unrelated', 'sub', '{{}}');
+                 INSERT INTO orchestration_v2_projection_messages VALUES
+                    ('from-us', 'user', '1', '{{\"senderThreadId\":\"parent\"}}'),
+                    ('unrelated', 'user', '1', '{{}}');
+                 INSERT INTO orchestration_v2_projection_provider_threads VALUES
+                    ('from-us', '{{\"nativeThreadRef\":{{\"nativeId\":\"sub-1\"}}}}'),
+                    ('unrelated', '{{\"nativeThreadRef\":{{\"nativeId\":\"sub-2\"}}}}');"
+            ))
+            .unwrap();
+        fs::File::open(&state)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+
+        let mut ctx = crate::project::ProjectContext::resolve(Some(&proj)).unwrap();
+        // First pass adopts `from-us` (nested repo is foreign, not local!) and ignores `unrelated`.
+        {
+            let mut matcher = ProjectMatcher::new(&ctx);
+            assert!(fill_and_adopt(&mut store, &state, &mut matcher));
+        }
+        let adopted = try_adopted_sessions(&store, &state).unwrap();
+        assert_eq!(adopted.ids, HashSet::from(["sub-1".to_string()]));
+
+        // Second pass settles stamp.
+        {
+            let mut matcher = ProjectMatcher::new(&ctx);
+            assert!(!fill_and_adopt(&mut store, &state, &mut matcher));
+        }
+        assert!(store.last_t3_sync.is_some());
+        let old_stamp = sync_stamp(store.conn(), &state, &ctx.worktree_roots);
+        assert!(store.last_t3_sync == old_stamp);
+
+        // Changing verified roots invalidates the cached stamp even when DB/WAL did not change.
+        ctx.worktree_roots.push(fs::canonicalize(&wt2).unwrap());
+        let new_stamp = sync_stamp(store.conn(), &state, &ctx.worktree_roots);
+        assert!(store.last_t3_sync != new_stamp);
+
         let _ = fs::remove_dir_all(&base);
     }
 }

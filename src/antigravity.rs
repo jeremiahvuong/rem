@@ -11,11 +11,11 @@
 use crate::db::{now_ms, open_foreign, Store};
 use crate::sync::{
     clean_user_prompt, extract_file_paths_from_json, file_mtime_and_len, first_line_title,
-    path_matches_project_cached, save_cursor, CursorMap, SyncStats,
+    save_cursor, CursorMap, ProjectMatcher, SyncStats,
 };
 use rusqlite::Connection;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -30,30 +30,28 @@ type Event = (String, Option<String>, String, Option<String>); // (role, tool_na
 #[cfg(test)]
 pub fn sync_antigravity(
     store: &mut Store,
-    known_roots: &[PathBuf],
+    ctx: &crate::project::ProjectContext,
     home: &Path,
     stats: &mut SyncStats,
 ) -> Result<(), String> {
     let mut cursors = store.load_all_cursors();
-    let mut match_cache = HashMap::new();
+    let mut matcher = ProjectMatcher::new(ctx);
     sync_antigravity_with_cache(
         store,
-        known_roots,
+        &mut matcher,
         &HashSet::new(),
         home,
         &mut cursors,
-        &mut match_cache,
         stats,
     )
 }
 
 pub(crate) fn sync_antigravity_with_cache(
     store: &mut Store,
-    known_roots: &[PathBuf],
+    matcher: &mut ProjectMatcher<'_>,
     adopted: &HashSet<String>,
     home: &Path,
     cursors: &mut CursorMap,
-    path_match_cache: &mut HashMap<String, bool>,
     stats: &mut SyncStats,
 ) -> Result<(), String> {
     for dir in data_dirs(home) {
@@ -69,7 +67,7 @@ pub(crate) fn sync_antigravity_with_cache(
                     .unwrap_or_default()
                     .iter()
                     .filter_map(|u| u.strip_prefix("file://"))
-                    .any(|p| path_matches_project_cached(&p.replace("%20", " "), known_roots, path_match_cache));
+                    .any(|p| matcher.matches(&p.replace("%20", " ")));
             if !include {
                 continue;
             }
@@ -582,15 +580,15 @@ mod tests {
 
         let store_path = home.join("rem.db");
         let mut store = Store::open(&store_path).unwrap();
-        let roots = vec![project.clone()];
+        let ctx = crate::project::ProjectContext::resolve(Some(&project)).unwrap();
         let mut stats = SyncStats::default();
-        sync_antigravity(&mut store, &roots, &home, &mut stats).unwrap();
+        sync_antigravity(&mut store, &ctx, &home, &mut stats).unwrap();
         assert_eq!((stats.files_scanned, stats.events_added), (1, 1));
 
         // The running step finishes immediately (even within the same ms, without bumping mtime).
         insert(1, STEP_MODEL, 3, ld(20, &ld(1, b"Done: parser fixed")));
         let mut stats = SyncStats::default();
-        sync_antigravity(&mut store, &roots, &home, &mut stats).unwrap();
+        sync_antigravity(&mut store, &ctx, &home, &mut stats).unwrap();
         assert_eq!(stats.events_added, 1);
 
         let evs = store.read_session("conv-in", 0, Some(10), crate::db::ReadOptions::capped(4096), &[]).unwrap().events;
@@ -599,6 +597,71 @@ mod tests {
         let sessions = store.list_sessions(None, Some("antigravity"), None, None, 10).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].title.as_deref(), Some("Parser fix"));
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn excludes_nested_repo_workspace_and_allows_adopted_session() {
+        let home = env::temp_dir().join(format!("rem-ag-iso-{}", now_ms()));
+        let dir = home.join(".gemini/antigravity-cli");
+        let project = home.join("repo");
+        let nested = project.join("nested");
+        let foreign = home.join("other");
+        fs::create_dir_all(dir.join("conversations")).unwrap();
+        fs::create_dir_all(project.join(".git")).unwrap();
+        fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(nested.join(".git")).unwrap();
+        fs::write(nested.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(&foreign).unwrap();
+
+        let canon_proj = fs::canonicalize(&project).unwrap();
+        let canon_nested = fs::canonicalize(&nested).unwrap();
+        let canon_foreign = fs::canonicalize(&foreign).unwrap();
+
+        let summaries = Connection::open(dir.join("conversation_summaries.db")).unwrap();
+        summaries
+            .execute_batch("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT)")
+            .unwrap();
+        for (id, ws) in [
+            ("conv-local", canon_proj.display().to_string()),
+            ("conv-nested", canon_nested.display().to_string()),
+            ("conv-adopted", canon_foreign.display().to_string()),
+            ("conv-foreign", canon_foreign.display().to_string()),
+        ] {
+            summaries
+                .execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?1, ?2)",
+                    params![id, format!(r#"["file://{ws}"]"#)],
+                )
+                .unwrap();
+            let conv = Connection::open(dir.join(format!("conversations/{id}.db"))).unwrap();
+            conv.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)")
+                .unwrap();
+            conv.execute(
+                "INSERT INTO steps VALUES (0, ?1, 3, ?2)",
+                params![STEP_USER, ld(19, &ld(2, id.as_bytes()))],
+            )
+            .unwrap();
+        }
+
+        let mut store = Store::open(&home.join("rem.db")).unwrap();
+        let ctx = crate::project::ProjectContext::resolve(Some(&project)).unwrap();
+        let mut matcher = ProjectMatcher::new(&ctx);
+        let mut cursors = CursorMap::new();
+        let mut stats = SyncStats::default();
+        let adopted = HashSet::from(["conv-adopted".to_string()]);
+        sync_antigravity_with_cache(&mut store, &mut matcher, &adopted, &home, &mut cursors, &mut stats)
+            .unwrap();
+
+        let mut ids: Vec<String> = store
+            .list_sessions(None, Some("antigravity"), None, None, 10)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.session_id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["conv-adopted", "conv-local"]);
 
         let _ = fs::remove_dir_all(&home);
     }

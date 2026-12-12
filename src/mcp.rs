@@ -1,12 +1,12 @@
 use crate::db::{
-    now_ms, serialized_json_len, truncate_utf8, EventRecord, ReadOptions, Store, RESPONSE_BUDGET,
-    RESPONSE_RESERVE,
+    exec_read_only_query, now_ms, open_existing_verified, open_read_only_verified, serialized_json_len,
+    truncate_utf8, EventRecord, QueryResult, ReadOptions, Store, RESPONSE_BUDGET, RESPONSE_RESERVE,
 };
 use crate::project::ProjectContext;
 use crate::sync::sync_project_transcripts;
+use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -43,13 +43,77 @@ Then `memory_read(thread_id, roles: [\"user\", \"assistant\"])` reads a thread f
 `memory_query` runs read-only SQL for structured lookups, e.g. every user turn in a thread or sessions that touched a file. \
 Omit `branch` unless narrowing to local Claude/Codex sessions (`branch` is NULL for Antigravity and excludes adopted cross-project threads).";
 
-struct CachedProject {
+struct McpServer {
     ctx: ProjectContext,
-    store: Store,
+    store: Option<Store>,
+    ro_conn: Option<Connection>,
     last_sync: Option<Instant>,
 }
 
-type ProjectCache = HashMap<PathBuf, CachedProject>;
+impl McpServer {
+    fn new(ctx: ProjectContext) -> Self {
+        Self {
+            ctx,
+            store: None,
+            ro_conn: None,
+            last_sync: None,
+        }
+    }
+
+    fn validate_project_dir(&mut self, args: &Value) -> Result<(), String> {
+        let ctx = &mut self.ctx;
+        let Some(val) = args.get("project_dir") else {
+            return Ok(());
+        };
+        let Some(raw) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(
+                "invalid project_dir: expected a non-empty path within this project".to_string(),
+            );
+        };
+        ctx.refresh_worktrees();
+        if ctx.accepts_mcp_dir(Path::new(raw)) {
+            Ok(())
+        } else {
+            Err(format!(
+                "project_dir {} is outside the server project ({})",
+                raw,
+                ctx.canonical_root.display()
+            ))
+        }
+    }
+
+    fn open_store(
+        &mut self,
+        sync_mode: SyncMode,
+    ) -> Result<(&mut Store, &mut ProjectContext), String> {
+        let ctx = &mut self.ctx;
+        if self.store.is_none() {
+            self.store = Some(open_existing_verified(ctx)?);
+        }
+        let store = self.store.as_mut().unwrap();
+        let should_sync = match sync_mode {
+            SyncMode::Skip => false,
+            SyncMode::Force => true,
+            SyncMode::Debounced => self
+                .last_sync
+                .map(|t| t.elapsed() >= SYNC_DEBOUNCE)
+                .unwrap_or(true),
+        };
+        if should_sync {
+            let _ = sync_project_transcripts(store, ctx);
+            self.last_sync = Some(Instant::now());
+        }
+        Ok((store, ctx))
+    }
+
+    fn run_read_only_query(&mut self, sql: &str, max_rows: usize) -> Result<QueryResult, String> {
+        let conn = match &self.ro_conn {
+            Some(conn) => conn,
+            None => self.ro_conn.insert(open_read_only_verified(&self.ctx)?),
+        };
+        exec_read_only_query(conn, sql, max_rows)
+    }
+}
 
 #[derive(Copy, Clone)]
 enum SyncMode {
@@ -62,7 +126,7 @@ pub fn run_mcp_server() -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
-    let mut cache: ProjectCache = HashMap::new();
+    let mut server = ProjectContext::resolve(None).map(McpServer::new);
 
     for line_res in stdin.lock().lines() {
         let line = match line_res {
@@ -137,7 +201,11 @@ pub fn run_mcp_server() -> Result<(), String> {
                 let caller = (name == "memory_search")
                     .then(|| caller_session(&params))
                     .flatten();
-                match dispatch_tool(&mut cache, name, &args, caller.as_deref()) {
+                let result = server
+                    .as_mut()
+                    .map_err(|e| e.clone())
+                    .and_then(|s| dispatch_tool(s, name, &args, caller.as_deref()));
+                match result {
                     Ok(payload) => json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -150,7 +218,7 @@ pub fn run_mcp_server() -> Result<(), String> {
                         "id": id,
                         "result": {
                             "isError": true,
-                            // Setup errors can echo the caller's project path more than once.
+                            // Setup errors can echo a caller-supplied project path.
                             "content": [{ "type": "text", "text": truncate_utf8(&msg, 8192) }]
                         }
                     }),
@@ -189,6 +257,10 @@ fn tool_definitions() -> Value {
         "decision",
         "note"
     ]);
+    let project_dir_prop = json!({
+        "type": "string",
+        "description": "Optional directory within this server's project or one of its live worktrees; foreign paths are rejected."
+    });
     json!([
         {
             "name": "memory_list_sessions",
@@ -202,7 +274,7 @@ fn tool_definitions() -> Value {
                     "thread_id": { "type": "string" },
                     "since_hours": { "type": "number", "minimum": 0 },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 },
-                    "project_dir": { "type": "string" },
+                    "project_dir": project_dir_prop,
                     "sync": { "type": "boolean" }
                 }
             }
@@ -221,7 +293,7 @@ fn tool_definitions() -> Value {
                     "file": { "type": "string", "description": "Substring filter on files_touched." },
                     "since_hours": { "type": "number", "minimum": 0 },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 15 },
-                    "project_dir": { "type": "string" },
+                    "project_dir": project_dir_prop,
                     "sync": { "type": "boolean" }
                 }
             }
@@ -243,14 +315,14 @@ fn tool_definitions() -> Value {
                         "description": "Only return events with these roles."
                     },
                     "max_chars_per_event": { "type": "integer", "minimum": 0, "description": "Per-event cap for every role; 0 = full text. Default: full text, except tool_call/tool_result capped at 4000." },
-                    "project_dir": { "type": "string" },
+                    "project_dir": project_dir_prop,
                     "sync": { "type": "boolean" }
                 }
             }
         },
         {
             "name": "memory_query",
-            "description": format!("Read-only SQLite (~2s, 256 KiB). If truncated: true, select fewer columns or paginate with SQL. {SCHEMA_SUMMARY}"),
+            "description": format!("Read-only SQLite (~2s, 256 KiB, no writes or sync). If truncated: true, select fewer columns or paginate with SQL. {SCHEMA_SUMMARY}"),
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
@@ -258,8 +330,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "sql": { "type": "string" },
                     "max_rows": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
-                    "project_dir": { "type": "string" },
-                    "sync": { "type": "boolean" }
+                    "project_dir": project_dir_prop
                 }
             }
         },
@@ -278,61 +349,11 @@ fn tool_definitions() -> Value {
                     "agent": { "type": "string", "default": "agent" },
                     "title": { "type": "string" },
                     "files_touched": { "type": "array", "items": { "type": "string" } },
-                    "project_dir": { "type": "string" }
+                    "project_dir": project_dir_prop
                 }
             }
         }
     ])
-}
-
-fn cache_key(args: &Value) -> PathBuf {
-    if let Some(p) = args.get("project_dir").and_then(Value::as_str) {
-        return PathBuf::from(p);
-    }
-    env::var("REM_PROJECT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-}
-
-fn get_or_open<'a>(
-    cache: &'a mut ProjectCache,
-    args: &Value,
-    sync_mode: SyncMode,
-) -> Result<&'a mut CachedProject, String> {
-    let key = cache_key(args);
-    if !cache.contains_key(&key) {
-        let ctx = ProjectContext::resolve(Some(&key))?;
-        if !ctx.db_path.exists() {
-            return Err(format!(
-                "rem is not initialized for {} (no db at {}). Run `rem init` in this project to enable shared memory.",
-                ctx.canonical_root.display(),
-                ctx.db_path.display()
-            ));
-        }
-        let store = Store::open(&ctx.db_path)?;
-        cache.insert(
-            key.clone(),
-            CachedProject {
-                ctx,
-                store,
-                last_sync: None,
-            },
-        );
-    }
-    let entry = cache.get_mut(&key).unwrap();
-    let should_sync = match sync_mode {
-        SyncMode::Skip => false,
-        SyncMode::Force => true,
-        SyncMode::Debounced => entry
-            .last_sync
-            .map(|t| t.elapsed() >= SYNC_DEBOUNCE)
-            .unwrap_or(true),
-    };
-    if should_sync {
-        let _ = sync_project_transcripts(&mut entry.store, &mut entry.ctx);
-        entry.last_sync = Some(Instant::now());
-    }
-    Ok(entry)
 }
 
 /// Resolve per call: a long-lived server can span a /clear or provider handoff.
@@ -371,11 +392,12 @@ fn claude_live_session() -> Option<String> {
 }
 
 fn dispatch_tool(
-    cache: &mut ProjectCache,
+    server: &mut McpServer,
     name: &str,
     args: &Value,
     caller: Option<&str>,
 ) -> Result<String, String> {
+    server.validate_project_dir(args)?;
     let sync_mode = match args.get("sync").and_then(Value::as_bool) {
         Some(false) => SyncMode::Skip,
         Some(true) => SyncMode::Force,
@@ -384,7 +406,7 @@ fn dispatch_tool(
 
     match name {
         "memory_list_sessions" => {
-            let entry = get_or_open(cache, args, sync_mode)?;
+            let (store, ctx) = server.open_store(sync_mode)?;
             let branch = args.get("branch").and_then(Value::as_str);
             let agent = args.get("agent").and_then(Value::as_str);
             let thread_id = args.get("thread_id").and_then(Value::as_str);
@@ -393,12 +415,10 @@ fn dispatch_tool(
                 .and_then(Value::as_f64)
                 .map(|h| now_ms() - (h * 3_600_000.0) as i64);
             let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(20);
-            let sessions = entry
-                .store
-                .list_sessions(branch, agent, thread_id, since_ms, limit)?;
+            let sessions = store.list_sessions(branch, agent, thread_id, since_ms, limit)?;
             let out = json!({
-                "db_path": entry.ctx.db_path,
-                "canonical_root": entry.ctx.canonical_root,
+                "db_path": ctx.db_path,
+                "canonical_root": ctx.canonical_root,
                 "sessions": sessions
             });
             serde_json::to_string(&out).map_err(|e| e.to_string())
@@ -408,7 +428,7 @@ fn dispatch_tool(
                 .get("query")
                 .and_then(Value::as_str)
                 .ok_or("missing required argument: query")?;
-            let entry = get_or_open(cache, args, sync_mode)?;
+            let (store, ctx) = server.open_store(sync_mode)?;
             let branch = args.get("branch").and_then(Value::as_str);
             let role = args.get("role").and_then(Value::as_str);
             let file = args.get("file").and_then(Value::as_str);
@@ -417,18 +437,15 @@ fn dispatch_tool(
                 .and_then(Value::as_f64)
                 .map(|h| now_ms() - (h * 3_600_000.0) as i64);
             let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(15);
-            let hits = entry
-                .store
-                .search(query, branch, role, file, since_ms, caller, limit)?;
+            let hits = store.search(query, branch, role, file, since_ms, caller, limit)?;
             // Antigravity and adopted sessions have no local branch, so `branch` silently hides them.
             let branch_hid_matches = hits.is_empty()
                 && branch.is_some()
-                && !entry
-                    .store
+                && !store
                     .search(query, None, role, file, since_ms, caller, 1)?
                     .is_empty();
             let mut out = json!({
-                "db_path": entry.ctx.db_path,
+                "db_path": ctx.db_path,
                 "query": query,
                 "hits": hits
             });
@@ -446,7 +463,7 @@ fn dispatch_tool(
             if session_id.is_none() && thread_id.is_none() {
                 return Err("missing required argument: session_id or thread_id".to_string());
             }
-            let entry = get_or_open(cache, args, sync_mode)?;
+            let (store, ctx) = server.open_store(sync_mode)?;
             let start_seq = args
                 .get("start_seq")
                 .and_then(Value::as_i64)
@@ -464,7 +481,7 @@ fn dispatch_tool(
                 .and_then(Value::as_u64)
                 .map(|n| n as usize);
             let mut resp = ReadResponse {
-                db_path: &entry.ctx.db_path,
+                db_path: &ctx.db_path,
                 end_seq,
                 events: &[],
                 next_start: None,
@@ -482,11 +499,9 @@ fn dispatch_tool(
                 max_bytes: Some(remaining.saturating_sub(RESPONSE_RESERVE)),
             };
             let page = if let Some(tid) = thread_id {
-                entry.store.read_thread(tid, start_seq, end_seq, opts, &roles)?
+                store.read_thread(tid, start_seq, end_seq, opts, &roles)?
             } else {
-                entry
-                    .store
-                    .read_session(session_id.unwrap(), start_seq, end_seq, opts, &roles)?
+                store.read_session(session_id.unwrap(), start_seq, end_seq, opts, &roles)?
             };
             resp.events = &page.events;
             resp.next_start = page.next_start;
@@ -498,11 +513,9 @@ fn dispatch_tool(
                 .get("sql")
                 .and_then(Value::as_str)
                 .ok_or("missing required argument: sql")?;
-            let entry = get_or_open(cache, args, sync_mode)?;
             let max_rows = args.get("max_rows").and_then(Value::as_u64).unwrap_or(100) as usize;
-            let res = entry
-                .store
-                .query_read_only(sql, max_rows)
+            let res = server
+                .run_read_only_query(sql, max_rows)
                 .map_err(|e| format!("{e}. {SCHEMA_SUMMARY}"))?;
             let mut out = json!({"row_count": res.rows.len()});
             out["rows"] = Value::Array(res.rows);
@@ -516,8 +529,8 @@ fn dispatch_tool(
                 .get("content")
                 .and_then(Value::as_str)
                 .ok_or("missing required argument: content")?;
-            let entry = get_or_open(cache, args, SyncMode::Skip)?;
-            entry.ctx.refresh_git_head();
+            let (store, ctx) = server.open_store(SyncMode::Skip)?;
+            ctx.refresh_git_head();
             let role = args
                 .get("role")
                 .and_then(Value::as_str)
@@ -528,7 +541,7 @@ fn dispatch_tool(
             let day_bucket = ts / 86_400_000;
             let default_sid = format!(
                 "manual-{}-{}",
-                entry.ctx.branch.as_deref().unwrap_or("local"),
+                ctx.branch.as_deref().unwrap_or("local"),
                 day_bucket
             );
             let session_id = args
@@ -547,17 +560,17 @@ fn dispatch_tool(
                 })
                 .filter(|s| !s.is_empty());
 
-            entry.store.upsert_session(
+            store.upsert_session(
                 session_id,
                 args.get("thread_id").and_then(Value::as_str),
                 agent,
-                entry.ctx.branch.as_deref(),
-                entry.ctx.git_sha.as_deref(),
+                ctx.branch.as_deref(),
+                ctx.git_sha.as_deref(),
                 ts,
                 title,
                 title.is_some(),
             )?;
-            let seq = entry.store.append_event(
+            let seq = store.append_event(
                 session_id,
                 None,
                 ts,
@@ -569,7 +582,7 @@ fn dispatch_tool(
 
             let out = json!({
                 "ok": true,
-                "db_path": entry.ctx.db_path,
+                "db_path": ctx.db_path,
                 "session_id": session_id,
                 "seq": seq,
                 "role": role
@@ -594,26 +607,29 @@ mod tests {
 
     struct TestProject {
         dir: PathBuf,
-        cache: ProjectCache,
+        server: McpServer,
     }
 
     impl TestProject {
         fn new(name: &str) -> Self {
-            let dir = env::temp_dir().join(format!("rem-{name}-{}", now_ms()));
-            let store = Store::open(&dir.join("rem.db")).unwrap();
-            let ctx = ProjectContext::resolve(Some(&dir)).unwrap();
-            let entry = CachedProject { ctx, store, last_sync: None };
-            Self { cache: HashMap::from([(dir.clone(), entry)]), dir }
+            let dir = crate::project::tests::temp_dir(name);
+            let mut ctx = ProjectContext::resolve(Some(&dir)).unwrap();
+            ctx.db_path = dir.join("rem.db");
+            ctx.db_is_override = true;
+            let store = crate::db::open_or_init_verified(&ctx).unwrap();
+            let mut server = McpServer::new(ctx);
+            server.store = Some(store);
+            Self { dir, server }
         }
 
         fn store(&self) -> &Store {
-            &self.cache[&self.dir].store
+            self.server.store.as_ref().unwrap()
         }
 
         fn raw(&mut self, name: &str, mut args: Value, caller: Option<&str>) -> Result<String, String> {
             args["project_dir"] = json!(self.dir);
             args["sync"] = json!(false);
-            let text = dispatch_tool(&mut self.cache, name, &args, caller)?;
+            let text = dispatch_tool(&mut self.server, name, &args, caller)?;
             // Check the actual serialized payload and the prefixes used to suppress self-echoes.
             let prefix = match name {
                 "memory_read" => "{\"db_path\":",
@@ -632,7 +648,8 @@ mod tests {
 
     impl Drop for TestProject {
         fn drop(&mut self) {
-            self.cache.clear();
+            self.server.ro_conn = None;
+            self.server.store = None;
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
@@ -924,5 +941,90 @@ mod tests {
         assert!(err.starts_with("SQL row error:") && err.ends_with(SCHEMA_SUMMARY));
         let args = json!({"sql": "SELECT nope FROM sessions"});
         assert!(project.raw("memory_query", args, None).unwrap_err().ends_with(SCHEMA_SUMMARY));
+    }
+
+    #[test]
+    fn scope_is_checked_before_open_and_tracks_live_worktrees() {
+        use crate::project::tests::{git, temp_dir};
+        let base = temp_dir("mcp-scope");
+        let repo = base.join("repo");
+        let wt = base.join("linked");
+        git(&repo, &["init", "-q"]);
+        let ctx = ProjectContext::resolve(Some(&repo)).unwrap();
+        let mut server = McpServer::new(ctx);
+        for tool in tool_definitions().as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            let err =
+                dispatch_tool(&mut server, name, &json!({"project_dir":base}), None).unwrap_err();
+            assert!(err.contains("outside the server project"), "{name}: {err}");
+        }
+        for bad in [
+            json!(""),
+            json!("   "),
+            json!("."),
+            json!(repo.join("missing")),
+            json!(123),
+        ] {
+            assert!(server
+                .validate_project_dir(&json!({"project_dir":bad}))
+                .is_err());
+        }
+        assert!(server.store.is_none() && server.ro_conn.is_none());
+
+        let args = json!({"project_dir":wt});
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--orphan",
+                "-b",
+                "linked",
+                wt.to_str().unwrap(),
+            ],
+        );
+        server.validate_project_dir(&args).unwrap();
+        git(
+            &repo,
+            &["worktree", "remove", "--force", wt.to_str().unwrap()],
+        );
+        git(&wt, &["init", "-q"]);
+        assert!(server.validate_project_dir(&args).is_err());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn memory_query_never_opens_a_writer_or_migrates() {
+        use rusqlite::hooks::{AuthContext, Authorization};
+
+        let dir = crate::project::tests::temp_dir("mcp-readonly");
+        let mut ctx = ProjectContext::resolve(Some(&dir)).unwrap();
+        ctx.db_path = dir.join("legacy.db");
+        ctx.db_is_override = false;
+        let db = Connection::open(&ctx.db_path).unwrap();
+        db.execute_batch("PRAGMA user_version = 3").unwrap();
+        let mut server = McpServer::new(ctx);
+        let args = json!({"sql":"SELECT 1 AS n","sync":true});
+        let out = dispatch_tool(&mut server, "memory_query", &args, None).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap()["rows"][0]["n"],
+            1
+        );
+        assert!(server.store.is_none() && server.last_sync.is_none());
+        let ro = server.ro_conn.take().unwrap();
+        assert!(ro.is_readonly(rusqlite::DatabaseName::Main).unwrap());
+        assert!(ro.execute_batch("PRAGMA query_only = OFF").is_err());
+        // Inspect the setting only after detaching this test connection from the server.
+        ro.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert!(ro
+            .query_row("PRAGMA query_only", [], |r| r.get::<_, bool>(0))
+            .unwrap());
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

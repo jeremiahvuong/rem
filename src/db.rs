@@ -1048,6 +1048,34 @@ fn is_contraction_apostrophe(slice: &[u8], qpos: usize) -> bool {
     !is_lit_prefix && sfx_ok
 }
 
+fn is_non_quote_apostrophe(line: &[u8], qpos: usize, opening: bool) -> bool {
+    if is_contraction_apostrophe(line, qpos) {
+        return true;
+    }
+    let after = &line[qpos + 1..];
+    let id_len = after
+        .iter()
+        .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_')
+        .count();
+    if id_len > 0 && after.get(id_len) != Some(&b'\'') {
+        let prev = qpos.checked_sub(1).map(|k| line[k]);
+        if matches!(prev, Some(b'&' | b'<'))
+            || &after[..id_len] == b"static"
+            || (prev.is_some_and(horizontal) && {
+                let before = line[..qpos].trim_ascii_end();
+                before.ends_with(b"mut") || before.ends_with(b"+") || before.ends_with(b":")
+            })
+        {
+            return true;
+        }
+    }
+    opening
+        && qpos >= 2
+        && line[qpos - 1].eq_ignore_ascii_case(&b's')
+        && line[qpos - 2].is_ascii_alphabetic()
+        && after.first().is_none_or(|&b| !is_word_byte(b))
+}
+
 #[derive(Clone, Copy, Default)]
 struct QuoteState {
     stack: [(u8, usize, bool); 8],
@@ -2149,8 +2177,8 @@ fn classify_wrapped_line(
     line_end: usize,
     saw_body: bool,
     prev_len: usize,
-    short_chunks: &mut usize,
-    short_bytes: &mut usize,
+    has_bracket_prefix: bool,
+    short_state: &mut (usize, usize),
 ) -> (u8, usize, usize, bool) {
     let line = &s[line_start..line_end];
     let trimmed = line.trim_ascii();
@@ -2239,23 +2267,25 @@ fn classify_wrapped_line(
                     }
                 }
             }
-            match plain_quote {
-                Some((pq, pw)) if c == pq && w == pw => {
-                    plain_quote = None;
-                    quoted_closer = None;
-                }
-                None if !(c == b'\''
-                    && w == 1
-                    && is_contraction_apostrophe(line, j - line_start)) =>
-                {
-                    plain_quote = Some((c, w));
-                    if c == b'\'' {
-                        q_brace = brace;
-                        q_bracket = bracket;
+            let skip_apos = c == b'\''
+                && w == 1
+                && is_non_quote_apostrophe(line, j - line_start, plain_quote.is_none());
+            if !skip_apos {
+                match plain_quote {
+                    Some((pq, pw)) if c == pq && w == pw => {
+                        plain_quote = None;
                         quoted_closer = None;
                     }
+                    None => {
+                        plain_quote = Some((c, w));
+                        if c == b'\'' {
+                            q_brace = brace;
+                            q_bracket = bracket;
+                            quoted_closer = None;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         if in_armor_quote.is_some() {
@@ -2277,20 +2307,17 @@ fn classify_wrapped_line(
                     if header_end.is_some() {
                         return (1, line_end, 0, true);
                     }
-                    let is_prefix = c == b']' && {
-                        let pre = s[line_start..j].trim_ascii_start();
-                        !pre.is_empty()
-                            && !pre.iter().any(|b| {
-                                b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'(' | b'[' | b'{')
-                            })
-                            && (pre == b"\x1b"
-                                || (s.get(next).is_some_and(|&b| horizontal(b)) && {
-                                    let aft = scan(s, next, horizontal);
-                                    s.get(aft).is_some_and(|&b| {
-                                        is_word_byte(b) || matches!(b, b'"' | b'\'' | b'[' | b'{')
-                                    })
-                                }))
-                    };
+                    let is_prefix = c == b']'
+                        && ((j > line_start && s[j - 1] == 0x1b) || {
+                            let pre = s[line_start..j].trim_ascii_start();
+                            !pre.is_empty()
+                                && (pre.iter().all(|b| b.is_ascii_digit() || *b == b'%')
+                                    || (has_bracket_prefix
+                                        && !pre.iter().any(|b| {
+                                            b.is_ascii_whitespace()
+                                                || matches!(b, b'"' | b'\'' | b'(' | b'[' | b'{' | b']')
+                                        })))
+                        });
                     if !is_prefix {
                         return (4, line_start, 0, true);
                     }
@@ -2410,9 +2437,9 @@ fn classify_wrapped_line(
                 let kind = if strong || (has_body && short_q) {
                     3
                 } else if short_q {
-                    *short_chunks += 1;
-                    *short_bytes += tok.len;
-                    if *short_chunks >= 2 && *short_bytes >= 24 {
+                    short_state.0 += 1;
+                    short_state.1 += tok.len;
+                    if short_state.0 >= 2 && short_state.1 >= 24 {
                         3
                     } else {
                         2
@@ -2471,7 +2498,8 @@ fn classify_wrapped_line(
     }
 }
 
-fn extend_wrapped_truncated_pem(s: &[u8], partial: usize) -> usize {
+fn extend_wrapped_truncated_pem(bytes: &[u8], base: usize, partial: usize) -> usize {
+    let s = &bytes[base..];
     let mut nl_rel = None;
     let (mut brace, mut bracket) = (0usize, 0usize);
     for (k, &b) in s[partial..].iter().enumerate().take(128) {
@@ -2499,13 +2527,27 @@ fn extend_wrapped_truncated_pem(s: &[u8], partial: usize) -> usize {
     let Some(nl_rel) = nl_rel else {
         return partial;
     };
+    let begin_line_start = bytes[..base]
+        .iter()
+        .rposition(|&b| matches!(b, b'\n' | b'\r'))
+        .map_or(0, |n| n + 1);
+    let has_bracket_prefix = bytes[begin_line_start..base]
+        .iter()
+        .position(|&b| b == b']')
+        .is_some_and(|rb| {
+            let pre = bytes[begin_line_start..begin_line_start + rb].trim_ascii_start();
+            !pre.is_empty()
+                && !pre.iter().any(|b| {
+                    b.is_ascii_whitespace()
+                        || matches!(b, b'"' | b'\'' | b'(' | b'[' | b'{' | b']')
+                })
+        });
     let mut pos = partial + nl_rel;
     let mut saw_body = false;
     let mut best_end = partial;
     let mut prev_len = 0usize;
     let mut pending_headers = 0usize;
-    let mut short_chunks = 0usize;
-    let mut short_bytes = 0usize;
+    let mut short_state = (0usize, 0usize);
     let mut interrupted = false;
 
     while pos < s.len() {
@@ -2525,8 +2567,8 @@ fn extend_wrapped_truncated_pem(s: &[u8], partial: usize) -> usize {
             line_end,
             saw_body,
             prev_len,
-            &mut short_chunks,
-            &mut short_bytes,
+            has_bracket_prefix,
+            &mut short_state,
         );
         match kind {
             4 => break,
@@ -2716,7 +2758,7 @@ fn pem_end(
         if let Some(end_pos) = find_matching_pem_end(s, partial, end, marker) {
             return Some(end_pos);
         }
-        let ext = extend_wrapped_truncated_pem(s, partial);
+        let ext = extend_wrapped_truncated_pem(bytes, base, partial);
         if ext > partial {
             return Some(ext);
         }
@@ -4105,9 +4147,10 @@ mod tests {
             "1] k = \"-----BEGIN PGP PRIVATE KEY BLOCK-----\"\n2] k += \"Version: GnuPG\", \"Comment: \\\"prod\\\" 50%] key\"\n3] k += \"\\n\"\n4] k += \"lQOYBFCANARY1234567890abcdef1234567890\"\n5] KEEP".to_string(),
             format!("chunks.append(\"-----BEGIN PGP PRIVATE KEY BLOCK-----\")\nchunks.extend([\"Comment: 50%] prod\"])\nchunks.extend([\"\\n\"])\nchunks.extend([\"{a}\", \"/Ab+9xQk1\"])\nKEEP"),
             "chunks.append(\"-----BEGIN PRIVATE KEY-----\")\nchunks.extend([\"AbZg1234Ef\", \"GhIj5678Kl\"])\nchunks.extend([\"MnOp9012Qr\", \"StUv3456Wx\"])\nKEEP".to_string(),
-            format!("12:00:01] k = \"-----BEGIN PRIVATE KEY-----\"\n12:00:02] k += \"{a}\"\n12:00:03] k += \"{c}\"\nKEEP"),
-            format!("\x1b]133;A\x07$ k=\"-----BEGIN PRIVATE KEY-----\"\n\x1b]133;A\x07$ k+=\"{a}\"\n\x1b]133;A\x07$ k+=\"{c}\"\nKEEP"),
-            format!("echo \"-----BEGIN PRIVATE KEY-----\" > k\necho \"{a}\" >> k\nlog(\"done }}\")\necho \"{c}\" >> k\nKEEP"),
+            format!("12:00:01] $ echo \"-----BEGIN PRIVATE KEY-----\" > k\n12:00:02] $ echo \"{a}\" >> k\n12:00:03] # rotated\n12:00:04] $ echo \"{c}\" >> k\nKEEP"),
+            format!("1] echo \"-----BEGIN PRIVATE KEY-----\" > k\n2] echo \"{a}\" >> k\n3] # rotated\n4] echo \"{c}\" >> k\n5] KEEP"),
+            format!("\x1b]133;D;0\x07\x1b]133;A\x07$ k=\"-----BEGIN PRIVATE KEY-----\"\n\x1b]133;D;0\x07\x1b]133;A\x07$ k+=\"{a}\"\n\x1b]133;D;0\x07\x1b]133;A\x07$ k+=\"{c}\"\nKEEP"),
+            format!("let mut k = String::from(\"-----BEGIN PRIVATE KEY-----\");\nk += \"{a}\";\nlet _tag: &'static str = \"done }}\";\nk += \"{c}\";\nKEEP"),
             "chunks.append(\"-----BEGIN PRIVATE KEY-----\")\nchunks.extend([\"MIIE1234567890abcdef1234567890ab\", \"0123456789abcdef0123456789abcdef\"])\nKEEP".to_string(),
             format!("echo \"-----BEGIN PRIVATE KEY-----\" > k\n{{ echo \"${{P1:-\"{a}\"}}\" >> k; }}\necho \"{c}\" >> k\nKEEP"),
             format!("let k = \"-----BEGIN PRIVATE KEY-----\\n\";\nk += \"{a}\\n\";\nk += \"/Ab+9xQk1\\n\";\nKEEP"),
@@ -4206,8 +4249,12 @@ mod tests {
                 "return k; } const cert = \"MIIDXTCC",
             ),
             (
-                format!("fn key() -> &'static str {{\n  let mut k = String::from(\"-----BEGIN PRIVATE KEY-----\");\n  k += \"{a}\";\n  k.leak() as &'static str }}\nconst CERT: &str = \"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\";"),
-                "const CERT: &str = \"MIIDXTCC",
+                format!("fn key() -> &'static str {{\n  let mut k = String::from(\"-----BEGIN PRIVATE KEY-----\");\n  k += \"{a}\";\n  k.leak() as &'static str }} // it's done\nconst CERT: &'static str = \"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\";"),
+                "const CERT: &'static str = \"MIIDXTCC",
+            ),
+            (
+                format!("xs = [\n  wrap(\"-----BEGIN PRIVATE KEY-----\")\n  + wrap(\"{a}\"),\n  None] or [\"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\"]"),
+                "or [\"MIIDXTCC",
             ),
             (
                 format!("{{\n  let k = \"-----BEGIN PRIVATE KEY-----\";\n  k += \"{a}\";\n}} const cert = \"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\";"),

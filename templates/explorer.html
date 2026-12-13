@@ -69,6 +69,7 @@
   </div>
   <button id="btn-sql">SQL</button>
   <button id="btn-sync">Sync</button>
+  <span id="sync-status" class="meta" role="status"></span>
 </header>
 <main>
   <aside id="sessions"></aside>
@@ -114,6 +115,7 @@ async function loadSessions() {
       <div class="sess-title">${esc(s.title || s.session_id)}</div>
       <div class="tags">
         <span class="pill">${esc(s.agent)}</span>
+        ${s.machine ? `<span class="pill" title="Source machine">${esc(s.machine)}</span>` : ""}
         ${originPill(s.origin)}
         ${s.branch ? `<span class="pill">${esc(s.branch)}</span>` : ""}
         <span>${s.event_count} ev</span>
@@ -214,8 +216,8 @@ $("btn-sql").onclick = () => { $("sql-box").classList.toggle("open"); $("btn-sql
 $("btn-run-sql").onclick = async () => {
   $("sql-status").textContent = "running…";
   try {
-    const rows = await api("/api/sql", { method: "POST", body: $("sql-input").value });
-    $("sql-status").textContent = `${rows.length} rows`;
+    const { rows, truncated } = await api("/api/sql?meta=1", { method: "POST", body: $("sql-input").value });
+    $("sql-status").textContent = `${rows.length} ${rows.length === 1 ? "row" : "rows"}${truncated ? " · results truncated" : ""}`;
     if (!rows.length) { $("sql-out").innerHTML = `<div class="empty">0 rows</div>`; return; }
     const cols = Object.keys(rows[0]);
     $("sql-out").innerHTML = `<table><thead><tr>${cols.map(c => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>` +
@@ -225,9 +227,21 @@ $("btn-run-sql").onclick = async () => {
   }
 };
 $("btn-sync").onclick = async () => {
-  $("btn-sync").textContent = "Syncing…";
-  try { await api("/api/sync", { method: "POST" }); await loadInfo(); await loadSessions(); }
-  finally { $("btn-sync").textContent = "Sync"; }
+  const button = $("btn-sync"), status = $("sync-status");
+  button.disabled = true;
+  status.textContent = "Syncing…";
+  try {
+    const result = await api("/api/sync", { method: "POST" });
+    status.textContent = result.warning || (result.remote?.busy ? "Another sync is in progress" : "");
+    await loadInfo();
+    await loadSessions();
+  } catch (err) {
+    status.textContent = err.message;
+    // A remote error can follow a successful local import.
+    await Promise.allSettled([loadInfo(), loadSessions()]);
+  } finally {
+    button.disabled = false;
+  }
 };
 
 (async () => {

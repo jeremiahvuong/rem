@@ -1,5 +1,6 @@
-use crate::db::Store;
-use crate::project::ProjectContext;
+use crate::db::{open_existing_verified, ReadOptions, Store};
+use crate::project::{percent_decode, ProjectContext};
+use crate::remote;
 use crate::sync::sync_project_transcripts;
 use serde_json::json;
 use std::collections::HashMap;
@@ -7,6 +8,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 const EXPLORER_HTML: &str = include_str!("../templates/explorer.html");
 
@@ -34,16 +36,11 @@ pub fn cmd_explorer(args: &[String]) -> Result<(), String> {
     }
 
     let mut ctx = ProjectContext::resolve(dir.as_deref())?;
-    if !ctx.db_path.exists() {
-        return Err(format!(
-            "rem is not initialized for {} (no db at {}). Run `rem init` first.",
-            ctx.canonical_root.display(),
-            ctx.db_path.display()
-        ));
-    }
-
-    let mut store = Store::open(&ctx.db_path)?;
+    let mut store = open_existing_verified(&ctx)?;
     let _ = sync_project_transcripts(&mut store, &mut ctx);
+    if let Err(err) = remote::sync_remote(&store, &ctx, Duration::from_secs(10)) {
+        eprintln!("rem remote warning: {err}");
+    }
 
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| format!("failed to bind 127.0.0.1:{port}: {e}"))?;
@@ -86,15 +83,17 @@ fn handle_connection(
 ) -> Result<(), String> {
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line).map_err(|e| e.to_string())? == 0 {
+    if reader
+        .read_line(&mut request_line)
+        .map_err(|e| e.to_string())?
+        == 0
+    {
         return Ok(());
     }
-    let parts: Vec<&str> = request_line.split_whitespace().collect();
-    if parts.len() < 2 {
+    let mut parts = request_line.split_whitespace();
+    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
         return write_response(&mut stream, "400 Bad Request", "text/plain", b"bad request");
-    }
-    let method = parts[0];
-    let target = parts[1];
+    };
 
     let mut content_length: usize = 0;
     loop {
@@ -111,11 +110,9 @@ fn handle_connection(
     }
 
     let mut body_bytes = vec![0u8; content_length];
-    if content_length > 0 {
-        reader
-            .read_exact(&mut body_bytes)
-            .map_err(|e| e.to_string())?;
-    }
+    reader
+        .read_exact(&mut body_bytes)
+        .map_err(|e| e.to_string())?;
     let body = String::from_utf8_lossy(&body_bytes);
 
     let (path, query_str) = target.split_once('?').unwrap_or((target, ""));
@@ -144,19 +141,28 @@ fn handle_connection(
         }
         ("GET", "/api/search") => {
             let q = params.get("q").map(String::as_str).unwrap_or("");
-            let role = params.get("role").map(String::as_str).filter(|s| !s.is_empty());
+            let role = params
+                .get("role")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty());
             match store.search(q, None, role, None, None, None, 50) {
                 Ok(hits) => write_json(&mut stream, "200 OK", &json!(hits)),
                 Err(e) => write_json(&mut stream, "400 Bad Request", &json!({ "error": e })),
             }
         }
         ("GET", "/api/read") => {
-            let start = params.get("start").and_then(|s| s.parse().ok()).unwrap_or(0);
-            let end = params.get("end").and_then(|s| s.parse().ok()).unwrap_or(start + 200);
+            let start = params
+                .get("start")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let end = params
+                .get("end")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(start + 200);
             let res = if let Some(tid) = params.get("thread_id") {
-                store.read_thread(tid, start, Some(end), 16_384, &[])
+                store.read_thread(tid, start, Some(end), ReadOptions::capped(16_384), &[])
             } else if let Some(sid) = params.get("session_id") {
-                store.read_session(sid, start, Some(end), 16_384, &[])
+                store.read_session(sid, start, Some(end), ReadOptions::capped(16_384), &[])
             } else {
                 Err("missing session_id or thread_id".to_string())
             };
@@ -166,18 +172,51 @@ fn handle_connection(
             }
         }
         ("POST", "/api/sync") => match sync_project_transcripts(store, ctx) {
-            Ok(stats) => write_json(&mut stream, "200 OK", &json!(stats)),
-            Err(e) => write_json(&mut stream, "500 Internal Server Error", &json!({ "error": e })),
+            Ok(stats) => {
+                let remote_stats = match remote::sync_remote(store, ctx, Duration::from_secs(15)) {
+                    Ok(stats) => stats.unwrap_or_default(),
+                    Err(e) => {
+                        return write_json(&mut stream, "502 Bad Gateway", &json!({ "error": e }))
+                    }
+                };
+                write_json(
+                    &mut stream,
+                    "200 OK",
+                    &json!({
+                        "files_scanned": stats.files_scanned,
+                        "files_ingested": stats.files_ingested,
+                        "events_added": stats.events_added,
+                        "warning": stats.warning,
+                        "remote": remote_stats
+                    }),
+                )
+            }
+            Err(e) => write_json(
+                &mut stream,
+                "500 Internal Server Error",
+                &json!({ "error": e }),
+            ),
         },
         ("POST", "/api/sql") => match store.query_read_only(&body, 200) {
-            Ok(rows) => write_json(&mut stream, "200 OK", &json!(rows)),
+            Ok(res) if params.get("meta").is_some_and(|v| v == "1") => {
+                write_json(&mut stream, "200 OK", &res)
+            }
+            Ok(res) => write_json(&mut stream, "200 OK", &res.rows),
             Err(e) => write_json(&mut stream, "400 Bad Request", &json!({ "error": e })),
         },
-        _ => write_json(&mut stream, "404 Not Found", &json!({ "error": "not found" })),
+        _ => write_json(
+            &mut stream,
+            "404 Not Found",
+            &json!({ "error": "not found" }),
+        ),
     }
 }
 
-fn write_json(stream: &mut TcpStream, status: &str, val: &serde_json::Value) -> Result<(), String> {
+fn write_json(
+    stream: &mut TcpStream,
+    status: &str,
+    val: &impl serde::Serialize,
+) -> Result<(), String> {
     let bytes = serde_json::to_vec(val).map_err(|e| e.to_string())?;
     write_response(stream, status, "application/json; charset=utf-8", &bytes)
 }
@@ -192,39 +231,19 @@ fn write_response(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(header.as_bytes()).map_err(|e| e.to_string())?;
+    stream
+        .write_all(header.as_bytes())
+        .map_err(|e| e.to_string())?;
     stream.write_all(body).map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())
 }
 
 fn parse_query(q: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for pair in q.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        map.insert(percent_decode(k), percent_decode(v));
-    }
-    map
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    q.split('&')
+        .filter(|p| !p.is_empty())
+        .map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (percent_decode(k, true), percent_decode(v, true))
+        })
+        .collect()
 }

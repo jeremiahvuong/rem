@@ -1,0 +1,209 @@
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+fn home(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rem-{name}-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+fn rem(home: &Path, cwd: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rem"));
+    cmd.current_dir(cwd)
+        .env("HOME", home)
+        .env("T3CODE_HOME", home.join(".t3"));
+    for key in [
+        "REM_PROJECT_DIR",
+        "REM_DB_PATH",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+fn run(cmd: &mut Command) {
+    let output = cmd.output().unwrap();
+    assert!(output.status.success(), "{cmd:?}: {output:?}");
+}
+
+fn mcp(cmd: &mut Command, name: &str, args: Value) -> Value {
+    let mut child = cmd
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                     "params":{"name":name,"arguments":args}});
+    writeln!(child.stdin.take().unwrap(), "{req}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    response.get("result").expect("MCP result").clone()
+}
+
+#[test]
+fn launch_directory_and_overrides_pin_cli_and_mcp_to_one_project() {
+    let home = home("scope");
+    let a = home.join("a");
+    let b = home.join("b");
+    for repo in [&a, &b] {
+        run(Command::new("git").args(["init", "-q"]).arg(repo));
+        run(rem(&home, repo).arg("init"));
+    }
+
+    let list = |cmd: &mut Command, dir: &Path| {
+        mcp(
+            cmd,
+            "memory_list_sessions",
+            json!({"project_dir":dir,"sync":false}),
+        )
+    };
+    assert_eq!(list(&mut rem(&home, &a), &b)["isError"], true);
+    let pinned = || {
+        let mut cmd = rem(&home, &b);
+        cmd.env("REM_PROJECT_DIR", &a);
+        cmd
+    };
+    let ok = list(&mut pinned(), &a);
+    let data: Value = serde_json::from_str(ok["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(data["canonical_root"], json!(a));
+    assert_eq!(list(&mut pinned(), &b)["isError"], true);
+
+    let db = home.join("shared.db");
+    let shared = |cwd: &Path| {
+        let mut cmd = rem(&home, cwd);
+        cmd.env("REM_DB_PATH", &db);
+        cmd
+    };
+    // An initialized default DB keeps its owner when copied to a custom path.
+    let default = a.join(".git/rem.db");
+    fs::copy(&default, &db).unwrap();
+    run(shared(&a).arg("sync"));
+    // Even a legacy DB with no owner row belongs to the Git directory containing it.
+    Connection::open(&default)
+        .unwrap()
+        .execute_batch("DROP TABLE db_meta; PRAGMA user_version = 3")
+        .unwrap();
+    let reject = |path: &Path, args: &[&str]| {
+        let out = rem(&home, &b)
+            .env("REM_DB_PATH", path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("different project"),
+            "{out:?}"
+        );
+    };
+    reject(&default, &["init"]);
+    assert_eq!(list(&mut shared(&a), Path::new("/"))["isError"], true);
+    for args in [&["init"][..], &["sync"], &["search", "hello"], &["status"]] {
+        reject(&db, args);
+    }
+    let query = mcp(&mut shared(&b), "memory_query", json!({"sql":"SELECT 1"}));
+    assert_eq!(query["isError"], true);
+    run(shared(&a).arg("sync"));
+    fs::remove_dir_all(home).unwrap();
+}
+
+fn rollout(home: &Path, cwd: &Path, id: &str) {
+    let dir = home.join(".codex/sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let meta = json!({"type":"session_meta","payload":{"id":id,"cwd":cwd}});
+    let turn = json!({"type":"response_item","payload":{"type":"message","role":"user",
+                    "content":[{"type":"input_text","text":id}]}});
+    fs::write(
+        dir.join(format!("rollout-{id}.jsonl")),
+        format!("{meta}\n{turn}\n"),
+    )
+    .unwrap();
+}
+
+fn events(db: &Path) -> Vec<String> {
+    let conn = Connection::open(db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT content FROM events ORDER BY id")
+        .unwrap();
+    stmt.query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn sync_ignores_legacy_roots_after_a_worktree_is_reused() {
+    let home = home("reuse");
+    let repo = home.join("repo");
+    let slot = home.join("slot");
+    run(Command::new("git").args(["init", "-q"]).arg(&repo));
+    run(Command::new("git")
+        .current_dir(&repo)
+        .args(["worktree", "add", "-q", "--orphan", "-b", "linked"])
+        .arg(&slot));
+    rollout(&home, &slot, "before");
+    run(rem(&home, &repo).arg("init"));
+    let db = repo.join(".git/rem.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS known_roots(root TEXT PRIMARY KEY)")
+        .unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO known_roots VALUES ('/'), (?1)",
+        [slot.to_str().unwrap()],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Once the checkout disappears, a path alone cannot authorize unsynced turns.
+    rollout(&home, &slot, "unsynced");
+    run(Command::new("git")
+        .current_dir(&repo)
+        .args(["worktree", "remove", "--force"])
+        .arg(&slot));
+    run(rem(&home, &repo).arg("sync"));
+    assert_eq!(events(&db), ["before"]);
+
+    run(Command::new("git").args(["init", "-q"]).arg(&slot));
+    rollout(&home, &slot, "foreign");
+    rollout(&home, &home, "unrelated");
+    rollout(&home, &repo, "local");
+    run(rem(&home, &repo).arg("sync"));
+    assert_eq!(events(&db), ["before", "local"]);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn detached_git_dir_requires_an_explicit_work_tree_for_markerless_paths() {
+    let home = home("gitenv");
+    let repo = home.join("repo");
+    let wt = home.join("markerless");
+    run(Command::new("git").args(["init", "-q"]).arg(&repo));
+    fs::create_dir(&wt).unwrap();
+    rollout(&home, &home, "unrelated");
+    rollout(&home, &wt, "explicit");
+    for explicit in [false, true] {
+        let db = home.join(format!("override-{explicit}.db"));
+        let mut cmd = rem(&home, &home);
+        cmd.env("GIT_DIR", repo.join(".git"))
+            .env("REM_DB_PATH", &db);
+        if explicit {
+            cmd.env("GIT_WORK_TREE", &wt);
+        }
+        run(cmd.arg("init"));
+        assert_eq!(
+            events(&db),
+            if explicit { vec!["explicit"] } else { vec![] }
+        );
+    }
+    fs::remove_dir_all(home).unwrap();
+}

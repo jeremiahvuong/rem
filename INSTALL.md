@@ -4,7 +4,7 @@ Instructions for an agent installing `rem` for a user. Run each step, check its 
 
 ## 1. Install the binary
 
-Requires Rust. If `cargo --version` fails, ask the user to install it from https://rustup.rs (don't run the installer without their OK).
+Check `rustc --version` for Rust 1.89 or later. If Rust is missing or too old, ask the user to install or update it from https://rustup.rs (don't run the installer without their OK).
 
 ```bash
 cargo install --git https://github.com/jeremiahvuong/rem --locked
@@ -30,7 +30,15 @@ Register `rem` once, globally, as a stdio server: command `<rem>`, args `["mcp"]
 
 This creates `<git-common-dir>/rem.db` and syncs existing transcripts; it adds no files to the working tree. Run it once per repo; its worktrees share the database.
 
-## 4. Finish
+## 4. Optional: Cross-machine sync
+
+If the user wants cross-machine sync, check for Git 2.31 or later and ask for a separate **private** Git repository they own. Explain that anyone with access to it can read synced history from every initialized project with a Git remote. Use SSH or a Git credential helper and set the URL once per machine.
+
+```bash
+<rem> remote git@github.com:<user>/rem-memory.git
+```
+
+## 5. Finish
 
 Tell the user to restart their agents so new sessions load the `rem` MCP tools.
 
@@ -41,5 +49,7 @@ Re-run the install command; cargo rebuilds when `main` has new commits, and `car
 ```bash
 cargo install --git https://github.com/jeremiahvuong/rem --locked
 ```
+
+When upgrading from 1.1.0 with `REM_DB_PATH`, run `<rem> init` once from the original project with the same override. This binds the database to the project and preserves existing events. Default databases upgrade automatically.
 
 Then restart agents so running `rem mcp` servers load the new binary.

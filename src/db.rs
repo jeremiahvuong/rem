@@ -19,7 +19,7 @@ pub const RESPONSE_BUDGET: usize = 256 * 1024;
 pub const RESPONSE_RESERVE: usize = 64;
 const DEFAULT_READ_EVENTS: i64 = 21;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 pub(crate) fn native_session_id(id: &str) -> &str {
     id.rsplit_once(":local:")
@@ -504,6 +504,9 @@ impl Store {
                     last_exported_id INTEGER NOT NULL DEFAULT 0,
                     export_seq       INTEGER NOT NULL DEFAULT 0,
                     meta_hash        TEXT,
+                    meta_gen         INTEGER NOT NULL DEFAULT 1,
+                    exported_meta_gen INTEGER NOT NULL DEFAULT 0,
+                    exported_label   TEXT,
                     last_error       TEXT
                 );
 
@@ -544,6 +547,13 @@ impl Store {
             ("remote_state", "legacy_suffix", "TEXT"),
             ("remote_state", "target_hash", "TEXT"),
             ("remote_state", "published_oid", "TEXT"),
+            ("remote_state", "meta_gen", "INTEGER NOT NULL DEFAULT 1"),
+            (
+                "remote_state",
+                "exported_meta_gen",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            ("remote_state", "exported_label", "TEXT"),
         ] {
             let exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2 COLLATE NOCASE)",
@@ -590,6 +600,31 @@ impl Store {
                     ) AND machine_id IS NULL AND thread_id IS NOT NEW.thread_id;
                  END;"
             )).map_err(|e| format!("creating manual link trigger failed: {e}"))?;
+        }
+        // Mirror the local rows and fields selected by remote::metadata.
+        for (name, action) in [
+            ("sessions_ai", "INSERT ON sessions WHEN NEW.machine_id IS NULL"),
+            ("sessions_au", "UPDATE ON sessions
+                WHEN (OLD.machine_id IS NULL OR NEW.machine_id IS NULL)
+                AND (OLD.session_id IS NOT NEW.session_id OR OLD.thread_id IS NOT NEW.thread_id
+                  OR OLD.agent IS NOT NEW.agent OR OLD.branch IS NOT NEW.branch
+                  OR OLD.git_sha IS NOT NEW.git_sha OR OLD.started_at IS NOT NEW.started_at
+                  OR OLD.updated_at IS NOT NEW.updated_at OR OLD.title IS NOT NEW.title
+                  OR OLD.title_custom IS NOT NEW.title_custom OR OLD.machine_id IS NOT NEW.machine_id)"),
+            ("sessions_ad", "DELETE ON sessions WHEN OLD.machine_id IS NULL"),
+            ("adopted_ai", "INSERT ON adopted_threads WHEN NEW.is_remote = 0"),
+            ("adopted_au", "UPDATE ON adopted_threads
+                WHEN (OLD.is_remote = 0 OR NEW.is_remote = 0)
+                AND (OLD.thread_id IS NOT NEW.thread_id OR OLD.origin_root IS NOT NEW.origin_root
+                  OR OLD.is_remote IS NOT NEW.is_remote)"),
+            ("adopted_ad", "DELETE ON adopted_threads WHEN OLD.is_remote = 0"),
+            ("local_fork_events_ai", "INSERT ON events WHEN NEW.session_id GLOB '*:local:????????'"),
+        ] {
+            tx.execute_batch(&format!(
+                "DROP TRIGGER IF EXISTS remote_meta_{name};
+                 CREATE TRIGGER remote_meta_{name} AFTER {action}
+                 BEGIN UPDATE remote_state SET meta_gen = meta_gen + 1 WHERE id = 1; END;"
+            )).map_err(|e| format!("creating remote metadata trigger failed: {e}"))?;
         }
         if ver > 0 && !snapshot {
             // Snapshot once, before any live cursor can advance or be reset.

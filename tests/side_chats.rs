@@ -611,6 +611,110 @@ fn antigravity_honors_t3code_home() {
 }
 
 #[test]
+fn replay_survives_shifted_ordinals_and_byte_offsets() {
+    let turn = |text, sec| format!("{}\n", json!({
+        "type":"response_item","timestamp":format!("2026-12-05T10:00:0{sec}Z"),
+        "payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}
+    }));
+    let a = turn("A", 1);
+    let ignored = json!({"type":"event_msg","payload":{"type":"task_started"}}).to_string();
+    let skip = format!("{ignored:width$}\n", width = a.len() - 1);
+    assert_eq!(a.len(), skip.len());
+    let tail = turn("B", 2) + &turn("C", 3);
+    let cases = [
+        ("skip", a.as_str(), skip.as_str(), "ABCD"),
+        ("restore", &skip, &a, "BCAD"),
+        ("drop", &a, "", "ABCD"),
+    ];
+    for (id, before, after, expected) in cases {
+        for version in [6, 7] {
+            let home = std::env::temp_dir().join(format!("rem-shift-{id}-{version}-{}", std::process::id()));
+            fs::create_dir_all(home.join("project")).unwrap();
+            let logs = home.join(".codex/sessions");
+            fs::create_dir_all(&logs).unwrap();
+            let path = logs.join("rollout.jsonl");
+            let meta = json!({"type":"session_meta","payload":{"id":id,"cwd":home.join("project")}});
+            fs::write(&path, format!("{meta}\n{before}{tail}")).unwrap();
+            let linked = logs.join("rollout-linked.jsonl");
+            if version == 6 {
+                let turns = [("user", "X"), ("user", "Y"), ("user", "Z")];
+                rollout(&home, "two", "project", &turns);
+                rollout(&home, "linked", "project", &turns);
+                let root = home.join("project").canonicalize().unwrap();
+                let encoded = root.to_string_lossy().replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+                let dir = home.join(".claude/projects").join(encoded);
+                fs::create_dir_all(&dir).unwrap();
+                let mut file = fs::File::create(dir.join("claude.jsonl")).unwrap();
+                for (_, text) in turns {
+                    writeln!(file, "{}", json!({"type":"user","cwd":root,
+                        "message":{"role":"user","content":text}})).unwrap();
+                }
+            }
+            // Dropping A and adding D leaves the length unchanged.
+            fs::File::open(&path).unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)).unwrap();
+            let db = sync(&home, "init");
+            let hints = home.join("rem.db.hints");
+            if version == 6 {
+                assert_eq!(read_session_contents(&db, "claude"), ["X", "Y", "Z"]);
+                db.execute_batch("DROP TABLE transcript_events; DROP TABLE transcript_files;
+                    DROP TABLE legacy_cursors; PRAGMA user_version=6;").unwrap();
+                fs::remove_file(&hints).unwrap();
+                // Neither the migration nor an unchanged sync creates source links.
+                for _ in 0..2 {
+                    drop(sync(&home, "sync"));
+                    assert!(!db.prepare("SELECT 1 FROM transcript_events").unwrap().exists([]).unwrap());
+                }
+                // Attributed slots stay resolved even when this file disappears.
+                writeln!(OpenOptions::new().append(true).open(&linked).unwrap(), "{{}}").unwrap();
+                drop(sync(&home, "sync"));
+                fs::remove_file(linked).unwrap();
+            }
+            let tmp = logs.join("replacement");
+            fs::write(&tmp, format!("{meta}\n{after}{tail}{}", turn("D", 4))).unwrap();
+            fs::rename(tmp, &path).unwrap();
+            for pass in 0..2 {
+                if pass == 1 {
+                    db.execute("UPDATE ingest_cursors SET mtime_ms=0 WHERE file_path=?1",
+                        [path.to_str().unwrap()]).unwrap();
+                    fs::remove_file(&hints).unwrap();
+                }
+                drop(sync(&home, "sync"));
+                assert_eq!(read_session_contents(&db, id).concat(), expected, "{id} v{version}");
+            }
+            drop(db);
+            fs::remove_dir_all(home).unwrap();
+        }
+    }
+}
+
+#[test]
+fn shifted_legacy_turn_cannot_borrow_from_another_file_in_the_same_session() {
+    let home = std::env::temp_dir().join(format!("rem-shared-shift-{}", std::process::id()));
+    fs::create_dir_all(home.join("project")).unwrap();
+    let logs = home.join(".codex/sessions");
+    let item = json!({"type":"response_item","timestamp":"2026-12-05T10:00:02Z",
+        "payload":{"type":"message","role":"user","content":"B"}});
+    rollout_file(&home, "a", "one", "project", &[("user", "A")]);
+    writeln!(OpenOptions::new().append(true).open(logs.join("rollout-a.jsonl")).unwrap(), "{item}").unwrap();
+    let db = sync(&home, "init");
+    // The old writer advanced b's cursor despite collisions at both ordinals.
+    rollout_file(&home, "b", "one", "project", &[]);
+    let b = logs.join("rollout-b.jsonl");
+    db.execute("INSERT INTO ingest_cursors VALUES (?1, 1, 0, 2)", [b.to_str().unwrap()]).unwrap();
+    db.execute_batch("DROP TABLE transcript_events; DROP TABLE transcript_files;
+        DROP TABLE legacy_cursors; PRAGMA user_version=6;").unwrap();
+    writeln!(OpenOptions::new().append(true).open(&b).unwrap(), "{item}").unwrap();
+    for _ in 0..2 {
+        drop(sync(&home, "sync"));
+        assert_eq!(contents(&db), ["A", "B", "B"]);
+        db.execute("UPDATE ingest_cursors SET mtime_ms=0", []).unwrap();
+    }
+    drop(db);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn replacement_aligned_at_the_old_newline_starts_at_zero() {
     let home = std::env::temp_dir().join(format!("rem-replace-{}", std::process::id()));
     fs::create_dir_all(home.join("project")).unwrap();

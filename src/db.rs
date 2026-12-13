@@ -5,7 +5,7 @@ use rusqlite::{params, types::ValueRef, Connection, OpenFlags, OptionalExtension
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -275,7 +275,11 @@ pub(crate) struct Transcript<'a> {
     path: &'a str,
     file_id: Option<i64>,
     legacy_end: i64,
+    pub rollouts: Option<&'a crate::sync::LegacyRollouts>,
     has_links: bool,
+    // Only a replay from the beginning may search by provider timestamp.
+    // Each old event can account for at most one occurrence in this pass.
+    remaining: Option<HashSet<i64>>,
     // Under the file write lock, later ordinals cannot collide with existing slots.
     local_tail: Option<(String, i64)>,
     pub next_seq: i64,
@@ -283,7 +287,10 @@ pub(crate) struct Transcript<'a> {
 
 impl<'a> Transcript<'a> {
     pub fn new(store: &'a Store, path: &'a str, next_seq: i64) -> Self {
-        Self { store, path, file_id: None, legacy_end: 0, has_links: false, local_tail: None, next_seq }
+        Self {
+            store, path, file_id: None, legacy_end: 0, rollouts: None,
+            has_links: false, remaining: None, local_tail: None, next_seq,
+        }
     }
 
     fn file_id(&mut self) -> rusqlite::Result<i64> {
@@ -303,6 +310,17 @@ impl<'a> Transcript<'a> {
              ) FROM transcript_files WHERE path = ?1",
         )?.query_row([self.path], |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?)))?;
         self.legacy_end = end.unwrap_or(i64::MAX);
+        // Only the first full replay of a known Codex file can claim a
+        // shifted legacy ordinal. Never search the already consumed prefix.
+        if self.has_links || self.next_seq != 0 || end.is_none_or(|n| n == 0) {
+            self.rollouts = None;
+        }
+        if self.has_links && self.next_seq == 0 {
+            let mut stmt = conn.prepare_cached("SELECT event_id FROM transcript_events WHERE file_id = ?1")?;
+            let ids = stmt.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
+            self.has_links = !ids.is_empty();
+            self.remaining = Some(ids);
+        }
         self.file_id = Some(id);
         Ok(id)
     }
@@ -340,28 +358,57 @@ impl<'a> Transcript<'a> {
         let target = local.as_deref().unwrap_or(sid);
         let mut conflict = false;
         if self.has_links {
-            // A header rewrite can move the same record. Older links have only
-            // the byte position (or step index), so require that exact position.
+            // A header edit moves offsets. An ignored line can change ordinals.
+            // Prefer the earlier of two identical candidates so the next
+            // occurrence can still match the later one. Pin the ordinal index
+            // to prevent SQLite scanning a range of positions for each turn.
+            // If both move, require an explicit timestamp as well as the payload.
             let mut stmt = db.prepare_cached(
-                "SELECT id, is_remote, ts, tool_name, files_touched, role = ?6 AND content = ?7
+                "SELECT id, is_remote, ts, tool_name, files_touched, role = ?6 AND content = ?7,
+                        x.anchored, x.aligned
                  FROM (
-                    SELECT event_id FROM transcript_events WHERE file_id = ?1 AND ordinal = ?3 AND part = ?2
+                    SELECT event_id, 1 AS anchored, position = ?4 AS aligned
+                    FROM transcript_events INDEXED BY idx_transcript_ordinal
+                    WHERE file_id = ?1 AND ordinal = ?3 AND part = ?2 AND position <= ?4
                     UNION ALL
-                    SELECT event_id FROM transcript_events WHERE file_id = ?1 AND position = ?4 AND part = ?2 AND ordinal IS NULL
+                    SELECT event_id, 1, 0 FROM transcript_events
+                    WHERE file_id = ?1 AND position = ?4 AND part = ?2 AND ordinal IS NOT ?3
+                    UNION ALL
+                    SELECT event_id, 1, 0 FROM transcript_events INDEXED BY idx_transcript_ordinal
+                    WHERE file_id = ?1 AND ordinal = ?3 AND part = ?2 AND position > ?4
+                    UNION ALL
+                    SELECT t.event_id, 0, 0 FROM events e CROSS JOIN transcript_events t ON t.event_id = e.id
+                    WHERE e.ts = ?9 AND t.file_id = ?1 AND t.part = ?2 AND t.ordinal IS NOT ?3 AND t.position != ?4
                  ) x CROSS JOIN events ON id = x.event_id
                  WHERE session_id IN (?5, ?8)",
             )?;
-            let mut rows = stmt.query(params![file, part, seq, position, sid, role, text.content, target])?;
+            let replay_ts = self.remaining.as_ref().and(timestamp);
+            let mut rows = stmt.query(params![file, part, seq, position, sid, role, text.content, target, replay_ts])?;
             while let Some(row) = rows.next()? {
+                let id = row.get(0)?;
+                if self.remaining.as_ref().is_some_and(|ids| !ids.contains(&id)) {
+                    continue;
+                }
                 let remote = row.get::<_, bool>(1)?;
                 if row.get::<_, bool>(5)? && text.matches(row, timestamp, remote)? {
+                    if let Some(ids) = &mut self.remaining {
+                        ids.remove(&id);
+                        self.has_links = !ids.is_empty();
+                    }
+                    if !row.get::<_, bool>(7)? {
+                        // Keep the link in sync with the cursor so a later append
+                        // cannot reuse this turn at its former ordinal.
+                        drop(rows);
+                        db.prepare_cached(
+                            "UPDATE transcript_events SET position = ?2, ordinal = ?3 WHERE event_id = ?1",
+                        )?.execute(params![id, position, seq])?;
+                    }
                     return Ok(0);
                 }
-                conflict |= fork && !remote;
+                conflict |= fork && !remote && row.get::<_, bool>(6)?;
             }
         }
-        // Claim an unlinked historical turn only at its exact file ordinal.
-        // A note in this slot may have displaced an identical later message.
+        // Prefer the original ordinal for unlinked historical turns.
         let mut existing = None;
         if !conflict && (fork || (occupied && seq < self.legacy_end)) {
             let mut stmt = db.prepare_cached(
@@ -384,6 +431,11 @@ impl<'a> Transcript<'a> {
             return Err(AppendError::Conflict(format!(
                 "unresolved local turn conflict in {} at {seq}", redact_secrets_cow(target)
             )));
+        }
+        if existing.is_none() && !fork && part == 0 {
+            if let (Some(rollouts), Some(at)) = (self.rollouts, timestamp) {
+                existing = self.shifted_legacy_codex(rollouts, sid, at, &role, &text)?;
+            }
         }
         let id = if let Some(id) = existing {
             id
@@ -415,6 +467,49 @@ impl<'a> Transcript<'a> {
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?.execute(params![id, file, position, part, seq])?;
         Ok(usize::from(existing.is_none()))
+    }
+
+    // Unchanged logs can still lack links after upgrading. Only Codex emitted
+    // a single part per record. Require one matching timestamp and payload,
+    // and reject any ordinal another saved file could own. A note occupying
+    // the expected slot can mean a repeated turn was previously skipped.
+    fn shifted_legacy_codex(
+        &self, rollouts: &crate::sync::LegacyRollouts, sid: &str, ts: i64, role: &str, text: &EventText<'_>,
+    ) -> rusqlite::Result<Option<i64>> {
+        let mut stmt = self.store.conn().prepare_cached(
+            "SELECT e.id, e.is_remote, e.ts, e.tool_name, e.files_touched, e.seq
+             FROM events e INDEXED BY idx_events_ts
+             JOIN sessions s ON s.session_id = e.session_id AND s.agent = 'codex'
+             LEFT JOIN transcript_events x ON x.event_id = e.id
+             WHERE e.session_id = ?1 AND e.ts = ?2 AND e.role = ?3 AND e.content = ?4
+               AND e.seq < ?5 AND e.seq != ?6 AND NOT e.is_remote AND x.event_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM events WHERE session_id = ?1 AND seq = ?6
+                               AND role IN ('handoff','decision','note'))",
+        )?;
+        let mut rows = stmt.query(params![sid, ts, role, text.content, self.legacy_end, self.next_seq])?;
+        let Some(row) = rows.next()? else { return Ok(None) };
+        let id = row.get(0)?;
+        let seq = row.get::<_, i64>(5)?;
+        if !text.matches(row, Some(ts), false)? || rows.next()?.is_some() {
+            return Ok(None);
+        }
+        let mut others = self.store.conn().prepare_cached(
+            "SELECT l.file_path, c.mtime_ms, c.byte_offset FROM legacy_cursors l
+             LEFT JOIN ingest_cursors c ON c.file_path = l.file_path AND c.next_seq = l.next_seq AND c.mtime_ms != 0
+             LEFT JOIN transcript_files f ON f.path = l.file_path
+             WHERE l.file_path != ?1 AND l.next_seq > ?2 AND NOT EXISTS (
+                SELECT 1 FROM transcript_events WHERE file_id = f.id AND ordinal = ?2 AND part = 0
+             )",
+        )?;
+        let mut cursors = others.query(params![self.path, seq])?;
+        while let Some(row) = cursors.next()? {
+            let path: String = row.get(0)?;
+            let saved = row.get::<_, Option<i64>>(1)?.zip(row.get(2)?);
+            if rollouts.could_own(Path::new(&path), sid, saved) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(id))
     }
 }
 
@@ -466,8 +561,20 @@ impl Store {
     }
 
     fn init_schema(&self) -> Result<(), String> {
+        const POSITION_INDEX: &str =
+            "CREATE INDEX IF NOT EXISTS idx_transcript_position ON transcript_events(file_id, position, part)";
         let ver: i64 = self.conn.pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(|e| format!("failed to read schema version: {e}"))?;
+        // The first v7 build indexed only the pre-ordinal links.
+        if ver == 7 && self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_index_list('transcript_events')
+                           WHERE name = 'idx_transcript_position' AND partial)",
+            [], |r| r.get::<_, bool>(0),
+        ).map_err(|e| e.to_string())? {
+            self.conn.execute_batch(&format!(
+                "BEGIN IMMEDIATE; DROP INDEX idx_transcript_position; {POSITION_INDEX}; COMMIT;"
+            )).map_err(|e| format!("upgrading transcript position index failed: {e}"))?;
+        }
         if ver >= SCHEMA_VERSION {
             return Ok(());
         }
@@ -656,11 +763,11 @@ impl Store {
                  UPDATE remote_state SET legacy_suffix = substr(replica_id, 1, 8) WHERE legacy_suffix IS NULL;",
             ).map_err(|e| format!("failed to migrate remote state: {e}"))?;
         }
-        tx.execute_batch(
+        tx.execute_batch(&format!(
             "CREATE INDEX IF NOT EXISTS idx_sessions_thread ON sessions(thread_id);
-             CREATE INDEX IF NOT EXISTS idx_transcript_position ON transcript_events(file_id, position, part) WHERE ordinal IS NULL;
+             {POSITION_INDEX};
              CREATE INDEX IF NOT EXISTS idx_transcript_ordinal ON transcript_events(file_id, ordinal, part);"
-        ).map_err(|e| e.to_string())?;
+        )).map_err(|e| e.to_string())?;
         // Only inferred owners follow a provider. T3 also corrects local forks
         // when the native session belongs to a peer.
         for (name, action) in [("insert", "INSERT"), ("update", "UPDATE OF thread_id")] {
@@ -2487,6 +2594,73 @@ mod tests {
         assert_eq!(upsert("manual", "agent").as_deref(), Some("side"));
         store.conn().execute("UPDATE sessions SET thread_id = ''", []).unwrap();
         assert_eq!(upsert("filled", "codex").as_deref(), Some("filled"));
+    }
+
+    #[test]
+    fn replay_keeps_repeated_turns_when_ordinals_or_headers_move() {
+        let store = Store::in_memory();
+        store.upsert_session("s", None, "codex", None, None, 1, None, false).unwrap();
+        let replay = |lines: &[(u64, &str)]| {
+            let mut source = Transcript::new(&store, "log", 0);
+            lines.iter().map(|&(pos, text)| {
+                let event = ("user".into(), None, text.into(), None);
+                source.ingest("s", pos, None, 1, [event]).unwrap()
+            }).sum::<usize>()
+        };
+        assert_eq!(replay(&[(100, "B"), (200, "B")]), 2);
+        // Mix a pre-ordinal position link with a v7 link. The newly emitted
+        // first line shifts both ordinals, then a larger header moves offsets.
+        store.conn().execute("UPDATE transcript_events SET ordinal = NULL WHERE position = 100", []).unwrap();
+        assert_eq!(replay(&[(0, "A"), (100, "B"), (200, "B")]), 1);
+        assert_eq!(replay(&[(100, "A"), (200, "B"), (300, "B")]), 0);
+        assert_eq!(replay(&[(200, "B"), (300, "B")]), 0);
+        assert_eq!(replay(&[(200, "B"), (300, "B"), (400, "B")]), 1);
+        // Without a timestamp, matching text alone cannot recover a moved turn.
+        assert_eq!(replay(&[(500, "X"), (600, "Y"), (700, "Z"), (800, "B")]), 4);
+    }
+
+    #[test]
+    fn replay_never_reuses_a_timestamp_match_or_crosses_parts() {
+        let store = Store::in_memory();
+        store.upsert_session("s", None, "claude-code", None, None, 1, None, false).unwrap();
+        let line = |source: &mut Transcript, pos, texts: &[&str]| {
+            let parts = texts.iter().map(|text| ("user".into(), None, text.to_string(), None));
+            source.ingest("s", pos, Some(42), 1, parts).unwrap()
+        };
+        assert_eq!(line(&mut Transcript::new(&store, "log", 0), 10, &["A", "B"]), 2);
+        // The first B is new, even though part 1 already contains B at the same time.
+        for expected in [1, 0] {
+            let mut source = Transcript::new(&store, "log", 0);
+            assert_eq!(line(&mut source, 10, &["B", "B"]), expected);
+            assert_eq!(line(&mut source, 20, &["B"]), expected);
+        }
+        let mut resumed = Transcript::new(&store, "log", 3);
+        assert_eq!(line(&mut resumed, 30, &["B"]), 1);
+        assert_eq!(line(&mut Transcript::new(&store, "other", 0), 10, &["B"]), 1);
+    }
+
+    #[test]
+    fn shifted_legacy_replay_does_not_claim_ambiguous_turns() {
+        for case in ["other file", "note", "past cursor", "repeated timestamp"] {
+            let store = Store::in_memory();
+            store.upsert_session("s", None, "codex", None, None, 1, None, false).unwrap();
+            let end = if case == "past cursor" { 1 } else { 3 };
+            store.conn().execute("INSERT INTO legacy_cursors VALUES ('log', ?1)", [end]).unwrap();
+            if case == "other file" {
+                store.conn().execute("INSERT INTO legacy_cursors VALUES ('other', 2)", []).unwrap();
+            }
+            let role = if case == "note" { "note" } else { "user" };
+            store.append_event("s", None, 1, role, None, "A", None).unwrap();
+            store.append_event("s", None, 2, "user", None, "B", None).unwrap();
+            if case == "repeated timestamp" {
+                store.append_event("s", None, 2, "user", None, "B", None).unwrap();
+            }
+            let rollouts = crate::sync::LegacyRollouts::default();
+            let mut source = Transcript::new(&store, "log", 0);
+            source.rollouts = Some(&rollouts);
+            let event = ("user".into(), None, "B".into(), None);
+            assert_eq!(source.ingest("s", 100, Some(2), 3, [event]).unwrap(), 1, "{case}");
+        }
     }
 
     #[test]

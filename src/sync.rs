@@ -5,6 +5,7 @@ use crate::project::ProjectContext;
 use rusqlite::{params, Connection, Transaction};
 use serde::Serialize;
 use serde_json::Value;
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
@@ -235,6 +236,7 @@ impl Jsonl {
         store: &Store,
         cursors: &mut CursorMap,
         stats: &mut SyncStats,
+        rollouts: Option<&LegacyRollouts>,
         read: impl FnOnce(&mut BufReader<File>, &mut Cursor, &mut Transcript) -> Result<usize, AppendError>,
     ) -> Result<(), AppendError> {
         if let Some(old) = cursors.get(&self.key) {
@@ -244,6 +246,7 @@ impl Jsonl {
         }
         let tx = store.conn().unchecked_transaction()?;
         let mut source = Transcript::new(store, &self.key, self.cursor.seq);
+        source.rollouts = rollouts;
         let added = read(&mut self.reader, &mut self.cursor, &mut source)?;
         self.cursor.seq = source.next_seq;
         if self.cursor.seq == 0 {
@@ -480,7 +483,7 @@ fn ingest_claude_file(
         }
     }
     let fallback_sid = path.file_stem().and_then(|s| s.to_str()).unwrap_or("claude-session");
-    log.ingest(store, cursors, stats, |reader, cursor, source| {
+    log.ingest(store, cursors, stats, None, |reader, cursor, source| {
         let mut buf = Vec::new();
         let mut added_here = 0usize;
         let mut sessions: HashMap<String, PendingSession> = HashMap::new();
@@ -743,14 +746,12 @@ fn sync_codex(
         return Ok(());
     }
 
-    let mut files = Vec::new();
-    collect_jsonl_recursive(&sessions_root, &mut files);
-
-    let adopted = CodexIds::new(adopted);
+    let mut scan = CodexScan::new(adopted);
+    collect_jsonl_recursive(&sessions_root, &mut scan.rollouts.files);
     let mut skipped = Vec::new();
-    let result = files.into_iter().try_for_each(|path| {
+    let result = scan.rollouts.files.iter().try_for_each(|path| {
         stats.files_scanned += 1;
-        let result = ingest_codex_file(store, matcher, &adopted, &path, cursors, &mut skipped, stats);
+        let result = ingest_codex_file(store, matcher, &scan, path, cursors, &mut skipped, stats);
         stats.finish_file(result)
     });
     flush_skipped_cursors(store, cursors, skipped, stats)?;
@@ -785,21 +786,59 @@ fn rollout_id(stem: &str) -> &str {
 // Parsed an eligible file with no events. A skip has seq 0, a real ordinal starts at 0.
 const EMPTY_INGESTED: i64 = -1;
 
-struct CodexIds<'a> {
+struct CodexScan<'a> {
     exact: &'a HashSet<String>,
     hashes: HashSet<u64>,
+    rollouts: LegacyRollouts,
 }
 
-impl<'a> CodexIds<'a> {
+impl<'a> CodexScan<'a> {
     fn new(exact: &'a HashSet<String>) -> Self {
-        Self { exact, hashes: exact.iter().map(hints::hash).collect() }
+        Self { exact, hashes: exact.iter().map(hints::hash).collect(), rollouts: LegacyRollouts::default() }
     }
+}
+
+// A pre-link cursor did not record the session. Only inspect headers from
+// this scan, and only when an old turn would otherwise be ambiguous.
+#[derive(Default)]
+pub(crate) struct LegacyRollouts {
+    files: Vec<PathBuf>,
+    headers: OnceCell<HashMap<PathBuf, OnceCell<Option<String>>>>,
+}
+
+impl LegacyRollouts {
+    pub(crate) fn could_own(&self, path: &Path, sid: &str, saved: Option<(i64, u64)>) -> bool {
+        if path.extension().is_some_and(|ext| ext == "db")
+            || path.ancestors().any(|dir| dir.ends_with(".claude/projects"))
+        {
+            return false;
+        }
+        let headers = self.headers.get_or_init(|| {
+            self.files.iter().cloned().map(|p| (p, OnceCell::new())).collect()
+        });
+        let Some(header) = headers.get(path) else { return true };
+        let id = header.get_or_init(|| {
+            if file_mtime_and_len(path)? != saved? { return None }
+            let mut line = String::new();
+            BufReader::new(File::open(path).ok()?).read_line(&mut line).ok()?;
+            let meta: Value = serde_json::from_str(&line).ok()?;
+            if !line.ends_with('\n') || meta["type"] != "session_meta" { return None }
+            codex_meta_id(&meta["payload"]).map(str::to_owned)
+        });
+        id.as_deref().is_none_or(|other| other == sid)
+    }
+}
+
+fn codex_meta_id(payload: &Value) -> Option<&str> {
+    ["id", "session_id"].into_iter()
+        .filter_map(|k| payload[k].as_str().map(str::trim))
+        .find(|s| !s.is_empty())
 }
 
 fn ingest_codex_file(
     store: &mut Store,
     matcher: &mut ProjectMatcher<'_>,
-    adopted: &CodexIds<'_>,
+    scan: &CodexScan<'_>,
     path: &Path,
     cursors: &mut CursorMap,
     skipped_cursors: &mut Vec<(String, Cursor)>,
@@ -807,7 +846,7 @@ fn ingest_codex_file(
 ) -> Result<(), AppendError> {
     // A hash can trigger a header check. Only the actual ID or cwd grants access.
     let Some(mut log) = Jsonl::open(path, cursors, |old| {
-        old.codex_id_hash.is_none_or(|id| adopted.hashes.contains(&id))
+        old.codex_id_hash.is_none_or(|id| scan.hashes.contains(&id))
     }) else { return Ok(()) };
     let mut buf = Vec::new();
     let Some(first) = next_line(&mut log.reader, &mut buf, &mut log.cursor) else {
@@ -817,15 +856,13 @@ fn ingest_codex_file(
     let payload = &meta["payload"];
     let valid = meta["type"] == "session_meta" && payload.is_object();
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("codex-session");
-    let meta_id = ["id", "session_id"].into_iter()
-        .filter_map(|k| payload[k].as_str().map(str::trim))
-        .find(|s| !s.is_empty());
+    let meta_id = codex_meta_id(payload);
     // Preserve the historical session key for ID-less logs. Only discovery uses the suffix.
     let sid = meta_id.unwrap_or(stem);
     if is_manual_session_id(sid) { return Ok(()) }
     let provider_id = meta_id.unwrap_or_else(|| rollout_id(stem));
     log.cursor.codex_id_hash = Some(hints::hash(if valid { provider_id } else { "" }));
-    let eligible = valid && (adopted.exact.contains(provider_id) || payload["cwd"].as_str()
+    let eligible = valid && (scan.exact.contains(provider_id) || payload["cwd"].as_str()
         .is_some_and(|cwd| matcher.matches(cwd)));
     if !eligible {
         // An outage or malformed replacement can't advance a previously ingested file.
@@ -846,7 +883,7 @@ fn ingest_codex_file(
 
     let branch = payload["git"]["branch"].as_str();
     let git_sha = payload["git"]["commit_hash"].as_str();
-    log.ingest(store, cursors, stats, |reader, cursor, source| {
+    log.ingest(store, cursors, stats, Some(&scan.rollouts), |reader, cursor, source| {
         let mut added_here = 0usize;
         let mut session_ensured = false;
         let mut session_max_ts = 0i64;
@@ -1362,7 +1399,7 @@ mod tests {
         ingest_codex_file(
             &mut store,
             &mut matcher,
-            &CodexIds::new(&HashSet::new()),
+            &CodexScan::new(&HashSet::new()),
             &log_path,
             &mut cursors,
             &mut skipped,
@@ -1416,7 +1453,7 @@ mod tests {
         let (mut cursors, mut stats) = (CursorMap::new(), SyncStats::default());
         let mut ingest = |store: &mut Store, adopted: &HashSet<String>, cursors: &mut CursorMap| {
             let mut skipped = Vec::new();
-            ingest_codex_file(store, &mut matcher, &CodexIds::new(adopted), &log, cursors, &mut skipped, &mut stats).unwrap();
+            ingest_codex_file(store, &mut matcher, &CodexScan::new(adopted), &log, cursors, &mut skipped, &mut stats).unwrap();
             cursors.extend(skipped);
         };
 
@@ -1445,7 +1482,7 @@ mod tests {
         let ingest = |store: &mut Store| {
             let mut cursors = store.load_all_cursors().unwrap();
             let mut matcher = ProjectMatcher::new(&ctx);
-            ingest_codex_file(store, &mut matcher, &CodexIds::new(&HashSet::from([id.to_string()])), &log,
+            ingest_codex_file(store, &mut matcher, &CodexScan::new(&HashSet::from([id.to_string()])), &log,
                 &mut cursors, &mut Vec::new(), &mut SyncStats::default()).unwrap();
         };
         ingest(&mut store);
@@ -1712,7 +1749,7 @@ mod tests {
         let mut stats = SyncStats::default();
         let ctx = ProjectContext::resolve(Some(&base)).unwrap();
         let mut matcher = ProjectMatcher::new(&ctx);
-        ingest_codex_file(&mut store, &mut matcher, &CodexIds::new(&HashSet::new()), &log_path, &mut cursors, &mut skipped, &mut stats).unwrap();
+        ingest_codex_file(&mut store, &mut matcher, &CodexScan::new(&HashSet::new()), &log_path, &mut cursors, &mut skipped, &mut stats).unwrap();
 
         // Previously the image-only message and image-only tool output were dropped (1 event).
         assert_eq!(stats.events_added, 3);

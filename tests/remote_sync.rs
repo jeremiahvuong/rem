@@ -214,9 +214,6 @@ fn rewritten_fork_does_not_block_other_files_providers_or_publication() {
         [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
     ).unwrap();
     let before = cursor();
-    // Insert a changed first turn before failing on the second. Its link, event,
-    // session update and FTS entry must all roll back with this file.
-    fs::write(&log, first.replace("previous", "transient") + &turn("shorter")).unwrap();
     fs::write(dir.join("z.jsonl"), turn("other Claude turn")).unwrap();
     let codex = p.0.join(".codex/sessions");
     fs::create_dir_all(&codex).unwrap();
@@ -224,11 +221,19 @@ fn rewritten_fork_does_not_block_other_files_providers_or_publication() {
     let item = json!({"type":"response_item","payload":{"type":"message","role":"user",
         "content":[{"type":"input_text","text":"Codex turn"}]}});
     fs::write(codex.join("rollout-cx.jsonl"), format!("{meta}\n{item}\n")).unwrap();
-    for _ in 0..2 {
+    // First insert a changed turn, then move the original turn. Both the
+    // insert and the link update must roll back when the local fork conflicts.
+    for prefix in [first.replace("previous", "transient"), format!("{{}}\n{first}")] {
+        fs::write(&log, prefix + &turn("shorter")).unwrap();
         let output = p.rem("sync").output().unwrap();
         assert!(output.status.success(), "{output:?}");
         assert!(String::from_utf8_lossy(&output.stderr).contains("unresolved local turn conflict"));
         assert_eq!(cursor(), before);
+        let position: i64 = db.query_row(
+            "SELECT position FROM transcript_events JOIN events ON id=event_id WHERE content='previous'",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(position, 0);
         let published: i64 = db.query_row("SELECT export_seq FROM remote_state", [], |r| r.get(0)).unwrap();
         assert_eq!(published, 4);
         let links: i64 = db.query_row("SELECT count(*) FROM transcript_events", [], |r| r.get(0)).unwrap();

@@ -1769,7 +1769,8 @@ fn armor_metadata_end(
                             || s[after..].starts_with(b"||")
                             || matches!(s.get(after), Some(b'|' | b'>'))
                             || (s.get(after) == Some(&b'<')
-                                && matches!(s.get(after + 1), Some(b' ' | b'\t' | b'/')))
+                                && next_unescaped_byte(s, after + 1)
+                                    .is_some_and(|(ch, _)| matches!(ch, b' ' | b'\t' | b'/')))
                         {
                             clipped = Some(end);
                             no_cont_until = [0; 2];
@@ -2175,7 +2176,8 @@ fn classify_wrapped_line(
     let mut best_len = 0usize;
     let mut tok = PemTok::default();
     let mut prev_byte = None::<u8>;
-    let mut saw_header_or_empty = false;
+    let mut header_end: Option<usize> = None;
+    let mut saw_armor_header = false;
 
     while j < line_end {
         let Some((c, next)) = next_unescaped_byte(s, j) else {
@@ -2190,17 +2192,21 @@ fn classify_wrapped_line(
         }
         if matches!(c, b'"' | b'\'') && next <= line_end {
             // Never cross into a sibling JSON/YAML property (`"key": "..."`, `\"key\":`, or `key: "..."`).
-            let colon_after = next < line_end
-                && next_unescaped_byte(s, scan(s, next, horizontal))
-                    .is_some_and(|(ch, _)| ch == b':');
-            if s[line_start..j].trim_ascii_end().ends_with(b":") || colon_after {
-                return (4, line_start, 0, true);
+            if !saw_armor_header {
+                let colon_after = next < line_end
+                    && next_unescaped_byte(s, scan(s, next, horizontal))
+                        .is_some_and(|(ch, _)| ch == b':');
+                if s[line_start..j].trim_ascii_end().ends_with(b":") || colon_after {
+                    return (4, line_start, 0, true);
+                }
             }
-            if next < line_end
-                && (next_unescaped_byte(s, next).is_some_and(|(q2, _)| q2 == c)
-                    || armor_header(&s[next..line_end]))
-            {
-                saw_header_or_empty = true;
+            if next < line_end {
+                if armor_header(&s[next..line_end]) {
+                    saw_armor_header = true;
+                    header_end.get_or_insert(next);
+                } else if next_unescaped_byte(s, next).is_some_and(|(q2, _)| q2 == c) {
+                    header_end.get_or_insert(next);
+                }
             }
         }
         if base64_byte(c) {
@@ -2319,19 +2325,18 @@ fn classify_wrapped_line(
             has_unmatched_closer(line, best_end - line_start),
         );
     }
-    let unmatched_closer = has_unmatched_closer(trimmed, 0);
-    if saw_header_or_empty {
-        return (1, line_end, 0, unmatched_closer);
+    if let Some(he) = header_end {
+        return (1, line_end, 0, has_unmatched_closer(line, he - line_start));
     }
     let mut et = trimmed.len();
     while et > 0 && matches!(trimmed[et - 1], b';' | b',' | b')') {
         et -= 1;
     }
-    let edge_closer = unmatched_closer
-        && (trimmed.starts_with(b"}")
-            || trimmed.starts_with(b"]")
-            || trimmed[..et].ends_with(b"}")
-            || trimmed[..et].ends_with(b"]"));
+    let edge_closer = trimmed.starts_with(b"}")
+        || trimmed.starts_with(b"]")
+        || (et > 0
+            && matches!(trimmed[et - 1], b'}' | b']')
+            && has_unmatched_closer(&trimmed[..et], et - 1));
     let yaml_list_key = !armor_header(trimmed) && {
         let k = trimmed
             .iter()
@@ -3987,8 +3992,8 @@ mod tests {
             format!("echo \"-----BEGIN PRIVATE KEY-----\" > ${{KEY_FILE}}\necho \"{a}\" >> ${{KEY_FILE}}\necho \"QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJC==\" >> ${{KEY_FILE}}\nKEEP"),
             format!("10: k = \"-----BEGIN PRIVATE KEY-----\"\n11: k += \"{a}\"\n12: k += \"{c}\"\n13: KEEP"),
             format!("worker: echo \"-----BEGIN PRIVATE KEY-----\" > k\nworker: echo \"{a}\" >> k\nWarning: disk almost full\nworker: echo \"{c}\" >> k\nKEEP"),
-            format!("echo \"-----BEGIN PRIVATE KEY-----\" > k\necho \"{a}\" >> k\n100%] done\necho \"{c}\" >> k; }}\nKEEP"),
-            format!("1] k = \"-----BEGIN PRIVATE KEY-----\"\n2] k += \"{a}\"\n3] k += \"{c}\"\n4] KEEP"),
+            format!("echo \"-----BEGIN PRIVATE KEY-----\" > k\necho \"{a}\" >> k\n75%] [ok]\necho \"{c}\" >> k; }}\nKEEP"),
+            "1] k = \"-----BEGIN PGP PRIVATE KEY BLOCK-----\"\n2] k += \"Comment: \\\"prod\\\" key\"\n3] k += \"\"\n4] k += \"lQOYBFCANARY1234567890abcdef1234567890\"\n5] KEEP".to_string(),
             format!("chunks.append(\"-----BEGIN PRIVATE KEY-----\")\nchunks.extend([\"{a}\"])\nchunks.extend([\"{c}\"])\nKEEP"),
             format!("echo \"-----BEGIN PRIVATE KEY-----\" > k\n{{ echo \"${{P1:-\"{a}\"}}\" >> k; }}\necho \"{c}\" >> k\nKEEP"),
             format!("let k = \"-----BEGIN PRIVATE KEY-----\\n\";\nk += \"{a}\\n\";\nk += \"/Ab+9xQk1\\n\";\nKEEP"),
@@ -4007,6 +4012,7 @@ mod tests {
                     && !out.contains("F6pXJfPX")
                     && !out.contains("3oq3IrW==")
                     && !out.contains("QkJCQkJC")
+                    && !out.contains("Ab+9xQk1")
                     && !out.contains("-----END "),
                 "leaked key body for {input:?} -> {out:?}"
             );

@@ -159,7 +159,7 @@ impl ProjectContext {
     }
 
     pub(crate) fn remotes(&self) -> Option<ProjectRemotes> {
-        read_remotes(&self.git.as_ref()?.common_dir, &self.canonical_root)
+        read_remotes(self.git.as_ref()?)
     }
 }
 
@@ -593,61 +593,86 @@ pub(crate) fn git_for_dir(dir: &Path) -> Command {
     cmd
 }
 
-fn read_remotes(common_dir: &Path, root: &Path) -> Option<ProjectRemotes> {
-    // Only the remote sync path needs this. Let Git handle quoted values, comments and includes.
-    let out = git_for_dir(common_dir)
-        .args([
+fn read_remotes(repo: &GitRepo) -> Option<ProjectRemotes> {
+    // All worktrees publish the same database. Use one identity from the
+    // primary checkout, but protect destinations from every live checkout.
+    let mut main = repo.common_dir.clone();
+    let mut linked = Vec::new();
+    for root in repo.live_roots() {
+        match repo_at(&root) {
+            RepoAt::Checkout(dir) if dir != repo.common_dir => linked.push((dir, root)),
+            _ => main = root,
+        }
+    }
+    let mut urls = Vec::new();
+    let mut key = None;
+    for (dir, root) in std::iter::once((repo.common_dir.clone(), main)).chain(linked) {
+        let git = |args: &[&str]| {
+            let out = git_for_dir(&dir)
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .ok()?;
+            out.status
+                .success()
+                .then(|| String::from_utf8(out.stdout).ok())?
+        };
+        let config = git(&[
             "config",
-            "--local",
             "--includes",
+            "--show-scope",
             "--null",
             "--get-regexp",
-            r"^remote\..*\.(url|pushurl)$",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let config = String::from_utf8_lossy(&out.stdout);
-    let (mut first, mut origin) = (None, None);
-    let mut urls = Vec::new();
-    let mut names = std::collections::BTreeSet::new();
-    for (name, url) in config.split('\0').filter_map(|s| s.split_once('\n')) {
-        if url.is_empty() {
+            r"^(remote\..*\.(url|pushurl)|url\..*\.(insteadof|pushinsteadof))$",
+        ])?;
+        let mut entries = config.split_terminator('\0');
+        let mut names = std::collections::BTreeSet::new();
+        let (mut first, mut origin) = (None, None);
+        let mut rewrites = false;
+        while let Some(scope) = entries.next() {
+            let (name, url) = entries.next()?.split_once('\n')?;
+            if name.starts_with("url.") {
+                rewrites = true;
+                continue;
+            }
+            if url.is_empty() {
+                continue;
+            }
+            let (remote, field) = name.strip_prefix("remote.")?.rsplit_once('.')?;
+            names.insert(remote);
+            // Inherited remotes are guarded but cannot opt a project into sync.
+            if scope == "local" && field == "url" {
+                first.get_or_insert(url);
+                if remote == "origin" {
+                    origin.get_or_insert(url);
+                }
+            }
+            urls.push(normalize_git_url(url, &root));
+        }
+        if dir == repo.common_dir {
+            let primary = origin.or(first)?;
+            // --get-url resolves insteadOf without contacting the remote.
+            let resolved;
+            let fetch = if rewrites {
+                resolved = git(&["ls-remote", "--get-url", "--", primary])?;
+                resolved.trim()
+            } else {
+                primary
+            };
+            key = project_key(&normalize_git_url(fetch, &root));
+        }
+        if !rewrites {
             continue;
         }
-        names.insert(name.strip_prefix("remote.")?.rsplit_once('.')?.0);
-        if name.ends_with(".url") {
-            first.get_or_insert(urls.len());
-            if name == "remote.origin.url" {
-                origin.get_or_insert(urls.len());
+        for name in names {
+            let fetch = git(&["remote", "get-url", "--all", "--", name])?;
+            let push = git(&["remote", "get-url", "--push", "--all", "--", name])?;
+            for url in fetch.lines().chain(push.lines()) {
+                urls.push(normalize_git_url(url, &root));
             }
         }
-        urls.push(normalize_git_url(url, root));
     }
-    let key = project_key(&urls[origin.or(first)?])?;
-    // Preserve the existing project key. Expanded URLs are only used to
-    // prevent publishing to any of the project's fetch or push destinations.
-    for name in names {
-        for push in [false, true] {
-            let mut cmd = git_for_dir(common_dir);
-            cmd.args(["remote", "get-url", "--all"]);
-            if push {
-                cmd.arg("--push");
-            }
-            let out = cmd.args(["--", name]).output().ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            urls.extend(
-                String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .map(|url| normalize_git_url(url, root)),
-            );
-        }
-    }
-    Some(ProjectRemotes { key, urls })
+    Some(ProjectRemotes { key: key?, urls })
 }
 
 // A plus is literal in a Git path and represents a space in an Explorer query.

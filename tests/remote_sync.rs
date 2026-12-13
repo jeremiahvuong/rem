@@ -338,15 +338,19 @@ fn rewritten_fork_does_not_block_other_files_providers_or_publication() {
 fn git_rewrites_cannot_publish_to_a_project_remote() {
     let p = Project::new("rewrite-destination");
     let dir = p.0.canonicalize().unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        out.stdout
+    };
     let code = dir.join("code.git");
     let memory = dir.join("memory.git");
     for repo in [&code, &memory] {
-        assert!(Command::new("git")
-            .args(["init", "-q", "--bare"])
-            .arg(repo)
-            .status()
-            .unwrap()
-            .success());
+        git(&["init", "-q", "--bare", repo.to_str().unwrap()]);
     }
     let config = dir.join("rewrites");
     fs::write(
@@ -374,12 +378,7 @@ fn git_rewrites_cannot_publish_to_a_project_remote() {
         (code_url, "short:code.git"),
         (code_url, "publish:code.git"),
     ] {
-        assert!(Command::new("git")
-            .current_dir(&dir)
-            .args(["remote", "set-url", "origin", origin])
-            .status()
-            .unwrap()
-            .success());
+        git(&["remote", "set-url", "origin", origin]);
         let out = sync(target);
         assert!(
             !out.status.success()
@@ -387,16 +386,28 @@ fn git_rewrites_cannot_publish_to_a_project_remote() {
             "{origin} -> {target}: {out:?}"
         );
     }
+    // Even a sync started in the primary checkout must guard linked worktrees.
+    git(&["remote", "set-url", "origin", "team:code.git"]);
+    git(&["config", "extensions.worktreeConfig", "true"]);
+    git(&[
+        "worktree", "add", "-q", "--orphan", "-b", "linked", "linked",
+    ]);
+    let rewrite = format!("url.{}/.pushInsteadOf", dir.display());
+    for (key, value) in [("remote.publish.url", code_url), (&rewrite, "team:")] {
+        git(&["-C", "linked", "config", "--worktree", key, value]);
+        let out = sync(code_url);
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("project's own remote"),
+            "{key}: {out:?}"
+        );
+        git(&["-C", "linked", "config", "--worktree", "--unset", key]);
+    }
     let out = sync("short:memory.git");
     assert!(out.status.success(), "{out:?}");
     for (repo, empty) in [(&code, true), (&memory, false)] {
-        let refs = Command::new("git")
-            .current_dir(repo)
-            .args(["for-each-ref", "refs/rem"])
-            .output()
-            .unwrap();
-        assert!(refs.status.success());
-        assert_eq!(refs.stdout.is_empty(), empty);
+        let refs = git(&["-C", repo.to_str().unwrap(), "for-each-ref", "refs/rem"]);
+        assert_eq!(refs.is_empty(), empty);
     }
 }
 

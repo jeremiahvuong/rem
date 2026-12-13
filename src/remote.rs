@@ -1312,6 +1312,28 @@ mod tests {
     }
 
     #[test]
+    fn sync_uses_the_repository_behind_an_alias() {
+        let base = mk_tmp("alias");
+        let url = bare(&base);
+        let new = |name, host| {
+            let m = Machine::new(&base, name, "team:app.git", "cache");
+            crate::project::tests::git(
+                &base.join(name),
+                &["config", &format!("url.https://{host}/.insteadOf"), "team:"],
+            );
+            m
+        };
+        let a = new("a", "one.invalid");
+        let b = new("b", "two.invalid");
+        let clone = Machine::new(&base, "c", "https://one.invalid/app.git", "cache");
+        a.add("s", 0, "project one");
+        a.sync(&url);
+        assert_eq!(b.sync(&url).imported_events, 0);
+        assert_eq!(clone.sync(&url).imported_events, 1);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn machines_exchange_events_metadata_and_legacy_sessions() {
         let base = mk_tmp("roundtrip");
         let url = bare(&base);

@@ -87,9 +87,11 @@ rem remote git@github.com:<you>/rem-memory.git
 
 This setting applies to **all initialized projects** on the machine. Anyone with access to the memory repository can read the synced history. Redaction catches common secret patterns and can miss sensitive content.
 
-Before syncing, rem checks both fetch and push destinations after Git applies `insteadOf` and `pushInsteadOf` rules. It refuses a match with a project remote. Identical notes written offline at different times are kept separately. Identical copies at the same position and millisecond can look like one note.
+Before syncing, rem checks both fetch and push destinations after Git applies `insteadOf` and `pushInsteadOf` rules. It refuses a match with a project remote in any verified worktree.
 
-Rem matches projects by the normalized URL of `origin`, falling back to the first fetch URL. Separate clones with the same URL share memory when synced to the same private repository. Each database publishes its own Git ref. The MCP server syncs in the background and briefly tries to finish pending work on exit. If a push fails, the next sync retries from SQLite.
+Rem identifies a project by the primary checkout's resolved, normalized fetch URL for `origin`, falling back to the first repository fetch URL. Clones with the same resolved URL share memory. If an earlier 1.2.0 prerelease synced under an alias that resolves to a different project key, upgrade and sync each machine to republish its local history. The old refs stay separate.
+
+Each database publishes its own Git ref. Identical notes written offline at different times are kept separately. Copies at the same position and millisecond can look like one note. The MCP server syncs in the background and briefly tries to finish pending work on exit. If a push fails, the next sync retries from SQLite.
 
 Use `rem sync` to sync now and `rem status` to check peers and the last error. `rem remote --off` clears the saved setting and leaves existing history intact. The `REM_REMOTE` environment variable overrides the saved setting. An empty value disables sync for that process.
 

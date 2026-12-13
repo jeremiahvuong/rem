@@ -2170,6 +2170,8 @@ fn classify_wrapped_line(
     let mut in_armor_quote: Option<(u8, usize)> = None;
     let mut plain_quote: Option<(u8, usize)> = None;
     let (mut brace, mut bracket) = (0usize, 0usize);
+    let (mut q_brace, mut q_bracket) = (0usize, 0usize);
+    let mut quoted_closer: Option<(u8, usize, usize, bool)> = None;
 
     while j < line_end {
         let Some((c, next)) = next_unescaped_byte(s, j) else {
@@ -2238,12 +2240,20 @@ fn classify_wrapped_line(
                 }
             }
             match plain_quote {
-                Some((pq, pw)) if c == pq && w == pw => plain_quote = None,
+                Some((pq, pw)) if c == pq && w == pw => {
+                    plain_quote = None;
+                    quoted_closer = None;
+                }
                 None if !(c == b'\''
                     && w == 1
                     && is_contraction_apostrophe(line, j - line_start)) =>
                 {
                     plain_quote = Some((c, w));
+                    if c == b'\'' {
+                        q_brace = brace;
+                        q_bracket = bracket;
+                        quoted_closer = None;
+                    }
                 }
                 _ => {}
             }
@@ -2269,11 +2279,32 @@ fn classify_wrapped_line(
                     }
                     let is_prefix = c == b']' && {
                         let pre = s[line_start..j].trim_ascii_start();
-                        !pre.is_empty() && pre.iter().all(|b| b.is_ascii_digit() || *b == b'%')
+                        !pre.is_empty()
+                            && !pre.iter().any(|b| {
+                                b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'(' | b'[' | b'{')
+                            })
+                            && (pre == b"\x1b"
+                                || (s.get(next).is_some_and(|&b| horizontal(b)) && {
+                                    let aft = scan(s, next, horizontal);
+                                    s.get(aft).is_some_and(|&b| {
+                                        is_word_byte(b) || matches!(b, b'"' | b'\'' | b'[' | b'{')
+                                    })
+                                }))
                     };
                     if !is_prefix {
                         return (4, line_start, 0, true);
                     }
+                }
+                _ => {}
+            }
+        } else if plain_quote.is_some_and(|(pq, _)| pq == b'\'') {
+            match c {
+                b'{' => q_brace += 1,
+                b'}' if q_brace > 0 => q_brace -= 1,
+                b'[' => q_bracket += 1,
+                b']' if q_bracket > 0 => q_bracket -= 1,
+                b'}' | b']' => {
+                    quoted_closer.get_or_insert((best_kind, best_end, best_len, header_end.is_some()));
                 }
                 _ => {}
             }
@@ -2400,6 +2431,17 @@ fn classify_wrapped_line(
         prev_byte = if c == b'=' { Some(b'=') } else { Some(c) };
         j = next_j;
     }
+    if plain_quote.is_some_and(|(pq, _)| pq == b'\'') {
+        if let Some((bk, be, bl, had_hdr)) = quoted_closer {
+            return if bk > 0 {
+                (bk, be, bl, true)
+            } else if had_hdr {
+                (1, line_end, 0, true)
+            } else {
+                (4, line_start, 0, true)
+            };
+        }
+    }
     if best_kind > 0 {
         return (best_kind, best_end, best_len, false);
     }
@@ -2494,13 +2536,7 @@ fn extend_wrapped_truncated_pem(s: &[u8], partial: usize) -> usize {
                 prev_len = tok_len;
                 interrupted = false;
             }
-            2 => {
-                prev_len = tok_len;
-                if saw_body {
-                    best_end = tok_end;
-                    interrupted = false;
-                }
-            }
+            2 => prev_len = tok_len,
             1 if !saw_body && pending_headers < 8 => {
                 pending_headers += 1;
             }
@@ -4069,6 +4105,8 @@ mod tests {
             "1] k = \"-----BEGIN PGP PRIVATE KEY BLOCK-----\"\n2] k += \"Version: GnuPG\", \"Comment: \\\"prod\\\" 50%] key\"\n3] k += \"\\n\"\n4] k += \"lQOYBFCANARY1234567890abcdef1234567890\"\n5] KEEP".to_string(),
             format!("chunks.append(\"-----BEGIN PGP PRIVATE KEY BLOCK-----\")\nchunks.extend([\"Comment: 50%] prod\"])\nchunks.extend([\"\\n\"])\nchunks.extend([\"{a}\", \"/Ab+9xQk1\"])\nKEEP"),
             "chunks.append(\"-----BEGIN PRIVATE KEY-----\")\nchunks.extend([\"AbZg1234Ef\", \"GhIj5678Kl\"])\nchunks.extend([\"MnOp9012Qr\", \"StUv3456Wx\"])\nKEEP".to_string(),
+            format!("12:00:01] k = \"-----BEGIN PRIVATE KEY-----\"\n12:00:02] k += \"{a}\"\n12:00:03] k += \"{c}\"\nKEEP"),
+            format!("\x1b]133;A\x07$ k=\"-----BEGIN PRIVATE KEY-----\"\n\x1b]133;A\x07$ k+=\"{a}\"\n\x1b]133;A\x07$ k+=\"{c}\"\nKEEP"),
             format!("echo \"-----BEGIN PRIVATE KEY-----\" > k\necho \"{a}\" >> k\nlog(\"done }}\")\necho \"{c}\" >> k\nKEEP"),
             "chunks.append(\"-----BEGIN PRIVATE KEY-----\")\nchunks.extend([\"MIIE1234567890abcdef1234567890ab\", \"0123456789abcdef0123456789abcdef\"])\nKEEP".to_string(),
             format!("echo \"-----BEGIN PRIVATE KEY-----\" > k\n{{ echo \"${{P1:-\"{a}\"}}\" >> k; }}\necho \"{c}\" >> k\nKEEP"),
@@ -4166,6 +4204,10 @@ mod tests {
             (
                 format!("{{\n  let k = \"-----BEGIN PRIVATE KEY-----\";\n  k += \"{a}\";\n  return k; }} const cert = \"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\";"),
                 "return k; } const cert = \"MIIDXTCC",
+            ),
+            (
+                format!("fn key() -> &'static str {{\n  let mut k = String::from(\"-----BEGIN PRIVATE KEY-----\");\n  k += \"{a}\";\n  k.leak() as &'static str }}\nconst CERT: &str = \"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\";"),
+                "const CERT: &str = \"MIIDXTCC",
             ),
             (
                 format!("{{\n  let k = \"-----BEGIN PRIVATE KEY-----\";\n  k += \"{a}\";\n}} const cert = \"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\";"),

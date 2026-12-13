@@ -335,6 +335,72 @@ fn rewritten_fork_does_not_block_other_files_providers_or_publication() {
 }
 
 #[test]
+fn git_rewrites_cannot_publish_to_a_project_remote() {
+    let p = Project::new("rewrite-destination");
+    let dir = p.0.canonicalize().unwrap();
+    let code = dir.join("code.git");
+    let memory = dir.join("memory.git");
+    for repo in [&code, &memory] {
+        assert!(Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .arg(repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let config = dir.join("rewrites");
+    fs::write(
+        &config,
+        format!(
+            // publish:code.git fetches from memory but pushes to the project.
+            "[url \"{}/\"]\n    insteadOf = short:\n    pushInsteadOf = publish:\n\
+             [url \"{}\"]\n    insteadOf = publish:code.git\n",
+            dir.display(),
+            memory.display()
+        ),
+    )
+    .unwrap();
+    let sync = |target: &str| {
+        p.rem("sync")
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .env("REM_REMOTE", target)
+            .output()
+            .unwrap()
+    };
+    let code_url = code.to_str().unwrap();
+    for (origin, target) in [
+        ("short:code.git", code_url),
+        ("publish:code.git", code_url),
+        (code_url, "short:code.git"),
+        (code_url, "publish:code.git"),
+    ] {
+        assert!(Command::new("git")
+            .current_dir(&dir)
+            .args(["remote", "set-url", "origin", origin])
+            .status()
+            .unwrap()
+            .success());
+        let out = sync(target);
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("project's own remote"),
+            "{origin} -> {target}: {out:?}"
+        );
+    }
+    let out = sync("short:memory.git");
+    assert!(out.status.success(), "{out:?}");
+    for (repo, empty) in [(&code, true), (&memory, false)] {
+        let refs = Command::new("git")
+            .current_dir(repo)
+            .args(["for-each-ref", "refs/rem"])
+            .output()
+            .unwrap();
+        assert!(refs.status.success());
+        assert_eq!(refs.stdout.is_empty(), empty);
+    }
+}
+
+#[test]
 fn relative_git_environment_cannot_redirect_a_pinned_projects_remote() {
     let project = Project::new("pinned");
     let caller = Project::new("caller");

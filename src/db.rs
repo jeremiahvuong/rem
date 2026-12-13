@@ -167,14 +167,21 @@ impl<'a> EventText<'a> {
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
+        // Manual turns have a real append time, including notes in pre-v7 provider sessions.
+        let manual = is_manual_session_id(sid) || matches!(role, "handoff" | "decision" | "note");
         Ok(self
-            .matches(row, Some(ts), true)?
+            .matches(row, Some(ts), !manual)?
             .then_some((row.get(0)?, row.get(1)?)))
     }
 
     // The SQL lookup checks role and content. Provider timestamps identify distinct
     // local turns, but a replay's fallback file mtime is not an event timestamp.
-    fn matches(&self, row: &rusqlite::Row, ts: Option<i64>, peer: bool) -> rusqlite::Result<bool> {
+    fn matches(
+        &self,
+        row: &rusqlite::Row,
+        ts: Option<i64>,
+        allow_mtime_difference: bool,
+    ) -> rusqlite::Result<bool> {
         // Older databases stored raw tool names and paths. Compare them in
         // memory so the original append-only rows remain untouched.
         let matches = |index, field: Option<&str>| -> rusqlite::Result<bool> {
@@ -183,7 +190,7 @@ impl<'a> EventText<'a> {
                 || old.as_deref().map(redact_secrets_cow).as_deref() == field)
         };
         let at = row.get::<_, i64>(2)?;
-        if ts.is_some_and(|t| t != at) && (!peer || self.lossy()) {
+        if ts.is_some_and(|t| t != at) && (!allow_mtime_difference || self.lossy()) {
             return Ok(false);
         }
         Ok(matches(3, self.tool.as_deref())? && matches(4, self.files.as_deref())?)

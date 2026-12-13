@@ -140,6 +140,13 @@ impl ProjectContext {
                 .all(|dir| matches!(repo_at(dir), RepoAt::Absent))
     }
 
+    pub(crate) fn missing_project_dir(&self, path: &Path) -> bool {
+        path.is_absolute()
+            && !path.is_dir()
+            && canonicalize_best_effort(path)
+                .is_some_and(|p| self.worktree_roots.iter().any(|root| p.starts_with(root)))
+    }
+
     pub fn accepts_mcp_dir(&self, path: &Path) -> bool {
         // A bare repo can identify the server, but is never a transcript root.
         self.owns(path)
@@ -166,6 +173,56 @@ impl ProjectRemotes {
     pub fn contains(&self, target: &str) -> bool {
         let norm = normalize_git_url(target, Path::new(""));
         self.urls.contains(&norm)
+    }
+
+    /// Resolve the destination in the bare cache's Git context. A temporary
+    /// remote lets Git apply both insteadOf and pushInsteadOf without saving
+    /// the URL or making a network request.
+    pub fn check_destination(&self, cache: &Path, target: &str) -> Result<(), String> {
+        const SAME: &str = "Choose a separate private Git repository for memory sync. This target is the project's own remote.";
+        const UNKNOWN: &str = "Could not verify Git sync destination";
+        if self.contains(target) {
+            return Err(SAME.into());
+        }
+        if target.contains(['\r', '\n']) {
+            return Err(UNKNOWN.into());
+        }
+        let probe = format!("rem-check-{}", std::process::id());
+        let out = git_for_dir(cache)
+            .env("LC_ALL", "C")
+            .env("REM_CHECK_URL", target)
+            .arg(format!("--config-env=remote.{probe}.url=REM_CHECK_URL"))
+            .args(["remote", "-v"])
+            .output()
+            .map_err(|_| UNKNOWN)?;
+        if !out.status.success() {
+            return Err(UNKNOWN.into());
+        }
+        let mut fetch = false;
+        let mut push = false;
+        for line in std::str::from_utf8(&out.stdout)
+            .map_err(|_| UNKNOWN)?
+            .lines()
+        {
+            let Some((name, entry)) = line.split_once('\t') else {
+                continue;
+            };
+            if name != probe && name != target {
+                continue;
+            }
+            let (url, kind) = entry.rsplit_once(" (").ok_or(UNKNOWN)?;
+            if self.contains(url) {
+                return Err(SAME.into());
+            }
+            if name == probe {
+                fetch |= kind == "fetch)";
+                push |= kind == "push)";
+            }
+        }
+        if !fetch || !push {
+            return Err(UNKNOWN.into());
+        }
+        Ok(())
     }
 }
 
@@ -555,10 +612,12 @@ fn read_remotes(common_dir: &Path, root: &Path) -> Option<ProjectRemotes> {
     let config = String::from_utf8_lossy(&out.stdout);
     let (mut first, mut origin) = (None, None);
     let mut urls = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
     for (name, url) in config.split('\0').filter_map(|s| s.split_once('\n')) {
         if url.is_empty() {
             continue;
         }
+        names.insert(name.strip_prefix("remote.")?.rsplit_once('.')?.0);
         if name.ends_with(".url") {
             first.get_or_insert(urls.len());
             if name == "remote.origin.url" {
@@ -568,6 +627,26 @@ fn read_remotes(common_dir: &Path, root: &Path) -> Option<ProjectRemotes> {
         urls.push(normalize_git_url(url, root));
     }
     let key = project_key(&urls[origin.or(first)?])?;
+    // Preserve the existing project key. Expanded URLs are only used to
+    // prevent publishing to any of the project's fetch or push destinations.
+    for name in names {
+        for push in [false, true] {
+            let mut cmd = git_for_dir(common_dir);
+            cmd.args(["remote", "get-url", "--all"]);
+            if push {
+                cmd.arg("--push");
+            }
+            let out = cmd.args(["--", name]).output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            urls.extend(
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(|url| normalize_git_url(url, root)),
+            );
+        }
+    }
     Some(ProjectRemotes { key, urls })
 }
 

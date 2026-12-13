@@ -274,9 +274,7 @@ impl Remote {
                 return Err(format!("failed to lock {}: {e}", path.display()))
             }
         }
-        let result = if self.project.contains(&self.url) {
-            Err("Choose a separate private Git repository for memory sync. This target is the project's own remote.".into())
-        } else {
+        let result = {
             // Use SQLite's bounded page cache for sequential scans, then restore the reader's settings.
             let conn = store.conn();
             let mmap = conn
@@ -309,6 +307,7 @@ impl Remote {
                 .map_err(|e| format!("failed to create {}: {e}", self.git.display()))?;
             git(&self.git, &["init", "--bare", "-q"], None, LOCAL_TIMEOUT)?;
         }
+        self.project.check_destination(&self.git, &self.url)?;
         let mut stats = RemoteSyncStats::default();
         let mut state = load_state(store)?;
         let target = format!("{:016x}", fnv1a_64(display_target(&self.url).as_bytes()));
@@ -1658,17 +1657,25 @@ mod tests {
         let url = bare(&base);
         let new = |dir| Machine::new(&base, dir, "git@github.com:org/app", "cache");
         let (a, b, c) = (new("a"), new("b"), new("c"));
-        for (m, turn) in [(&a, "from a"), (&b, "from b")] {
+        for (m, turn, at) in [(&a, "from a", 101), (&b, "from b", 102)] {
             m.store.conn().execute_batch(
                 "CREATE TRIGGER no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'updated an event'); END;"
             ).unwrap();
+            // The first decision was copied. The next two were made independently.
+            let sid = "rem~t~T";
+            m.store.seed_session(sid, Some("T"), "agent", 100);
+            for ts in [100, at] {
+                m.store
+                    .append_event(sid, None, ts, "decision", None, "approved", None)
+                    .unwrap();
+            }
             m.add("identical", 0, "same");
             m.add("named", 0, "shared opening");
             m.add("named", 1, turn);
             m.add("named", 2, &format!("{turn} again"));
         }
         a.sync(&url);
-        assert_eq!(b.sync(&url).exported_events, 2);
+        assert_eq!(b.sync(&url).exported_events, 3);
         a.sync(&url);
         c.sync(&url);
         a.add("named", 3, "later update");
@@ -1682,9 +1689,14 @@ mod tests {
             assert_eq!(m.sync(&url).imported_events, 0);
             assert_eq!(
                 count(&m.store, "SELECT count(DISTINCT content) FROM events"),
-                7
+                8
             );
-            assert_eq!(count(&m.store, "SELECT count(*) FROM events"), 7);
+            assert_eq!(count(&m.store, "SELECT count(*) FROM events"), 10);
+            assert_eq!(
+                count(&m.store, "SELECT count(DISTINCT ts) FROM events JOIN sessions USING (session_id)
+                 WHERE thread_id='T' AND role='decision' AND content='approved' AND ts IN (100,101,102)"),
+                3
+            );
         }
         let _ = fs::remove_dir_all(&base);
     }

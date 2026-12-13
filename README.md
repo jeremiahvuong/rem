@@ -55,6 +55,8 @@ Starts a zero-dependency local web UI (`127.0.0.1`) to browse project memory dir
 
 > **Installing with an agent?** Point it at [INSTALL.md](https://raw.githubusercontent.com/jeremiahvuong/rem/main/INSTALL.md); it covers T3 Code (including the agents it launches), Claude Code, and Codex.
 
+Building rem requires Rust 1.89 or later.
+
 ```bash
 cargo install --git https://github.com/jeremiahvuong/rem --locked
 ```
@@ -69,19 +71,23 @@ rem explorer   # optional local web UI for sessions, commands, search & read-onl
 
 `rem init` creates `<git-common-dir>/rem.db` and syncs existing transcripts without adding any files to your working tree.
 
+If a Claude or Codex log points to a missing project folder, rem checks again on later syncs. Once the folder returns, rem verifies that it still belongs to the project before importing the log.
+
 To speed up restarts, rem keeps a disposable `rem.db.hints` file beside the database. It contains hashes of cursor metadata, session IDs and sampled log bytes. SQLite keeps the actual progress. You can delete the cache at any time. Without matching hints, rem checks skipped Codex headers again and replays changed JSONL files.
 
 rem treats a log with unchanged size and millisecond modification time as unchanged. Before resuming a growing log, it checks up to 4 KiB at each end of the previously read portion and the inode on Unix. An in-place edit confined to the unsampled middle can go undetected.
 
 ### Optional cross-machine sync
 
-Create a separate, empty **private** Git repository for memory and configure it once per machine. Use SSH or a Git credential helper to keep tokens out of the URL.
+Create a separate, empty **private** Git repository for memory and configure it once per machine. Use Git 2.31 or later and SSH or a Git credential helper to keep tokens out of the URL.
 
 ```bash
 rem remote git@github.com:<you>/rem-memory.git
 ```
 
 This setting applies to **all initialized projects** on the machine. Anyone with access to the memory repository can read the synced history. Redaction catches common secret patterns and can miss sensitive content.
+
+Before syncing, rem checks both fetch and push destinations after Git applies `insteadOf` and `pushInsteadOf` rules. It refuses a match with a project remote. Identical notes written offline at different times are kept separately. Identical copies at the same position and millisecond can look like one note.
 
 Rem matches projects by the normalized URL of `origin`, falling back to the first fetch URL. Separate clones with the same URL share memory when synced to the same private repository. Each database publishes its own Git ref. The MCP server syncs in the background and briefly tries to finish pending work on exit. If a push fails, the next sync retries from SQLite.
 
@@ -90,3 +96,5 @@ Use `rem sync` to sync now and `rem status` to check peers and the last error. `
 ### Updates
 
 To update, re-run the `cargo install` command (cargo rebuilds when `main` has new commits), then restart your agents so running `rem mcp` servers pick up the new binary.
+
+**Upgrading from 1.1.0 with `REM_DB_PATH`?** Run `rem init` once in the original project with the same `REM_DB_PATH` before restarting agents. This binds the existing database to that project and preserves its events. Default databases upgrade automatically on the next write. `memory_query` never upgrades a database.

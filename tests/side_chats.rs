@@ -27,11 +27,7 @@ fn sync_with_t3(home: &Path, t3: Option<&Path>, cmd: &str) -> Connection {
     if let Some(dir) = t3 {
         command.env("T3CODE_HOME", dir);
     }
-    let output = command
-        .arg(cmd)
-        .arg(home.join("project"))
-        .output()
-        .unwrap();
+    let output = command.arg(cmd).arg(home.join("project")).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     Connection::open(home.join("rem.db")).unwrap()
 }
@@ -98,8 +94,13 @@ fn first_and_second_replay_match_raw_legacy_tool_fields_without_hints() {
     let clean = "sk-proj-[REDACTED]";
     let write_call = |f: &mut fs::File, name: &str, path: &str| {
         let args = json!({"path":path}).to_string();
-        writeln!(f, "{}", json!({"type":"response_item","payload":{
-            "type":"function_call","name":name,"arguments":args}})).unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({"type":"response_item","payload":{
+            "type":"function_call","name":name,"arguments":args}})
+        )
+        .unwrap();
         format!("{name}: {args}").replace(raw, clean)
     };
     // Before v7 the content was sanitized, but tool names and paths could be raw.
@@ -109,22 +110,32 @@ fn first_and_second_replay_match_raw_legacy_tool_fields_without_hints() {
          INSERT INTO sessions(session_id, agent, started_at, updated_at) VALUES ('one', 'codex', 1, 3);",
     ).unwrap();
     let mut starts = Vec::new();
-    for (seq, (name, path)) in [("read","src"), ("read",raw), (raw,"src")].into_iter().enumerate() {
+    for (seq, (name, path)) in [("read", "src"), ("read", raw), (raw, "src")]
+        .into_iter()
+        .enumerate()
+    {
         starts.push(file.metadata().unwrap().len());
         let text = write_call(&mut file, name, path);
         db.execute(
             "INSERT INTO events(session_id,seq,ts,role,tool_name,content,files_touched)
              VALUES ('one',?1,?1+10,'tool_call',?2,?3,?4)",
             rusqlite::params![seq, name, text, path],
-        ).unwrap();
+        )
+        .unwrap();
     }
-    db.execute("INSERT INTO ingest_cursors VALUES (?1, ?2, 0, 3)",
-        rusqlite::params![log.to_str().unwrap(), file.metadata().unwrap().len()]).unwrap();
+    db.execute(
+        "INSERT INTO ingest_cursors VALUES (?1, ?2, 0, 3)",
+        rusqlite::params![log.to_str().unwrap(), file.metadata().unwrap().len()],
+    )
+    .unwrap();
     let hints = home.join("rem.db.hints");
-    let history = || db.query_row(
+    let history =
+        || {
+            db.query_row(
         "SELECT group_concat(id || ':' || ts || ':' || tool_name || ':' || files_touched, '|')
          FROM (SELECT * FROM events WHERE seq < 3 ORDER BY seq)", [], |r| r.get::<_, String>(0),
-    ).unwrap();
+    ).unwrap()
+        };
     let before = history();
     for _ in 0..2 {
         // Changing mtime must not turn a fallback timestamp into a distinct call.
@@ -133,8 +144,13 @@ fn first_and_second_replay_match_raw_legacy_tool_fields_without_hints() {
         drop(sync(&home, "sync"));
         assert_eq!(contents(&db).len(), 3);
         assert_eq!(history(), before);
-        let actual = db.prepare("SELECT position FROM transcript_events ORDER BY ordinal").unwrap()
-            .query_map([], |r| r.get::<_, u64>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        let actual = db
+            .prepare("SELECT position FROM transcript_events ORDER BY ordinal")
+            .unwrap()
+            .query_map([], |r| r.get::<_, u64>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         assert_eq!(actual, starts);
         fs::remove_file(&hints).unwrap();
     }
@@ -143,8 +159,11 @@ fn first_and_second_replay_match_raw_legacy_tool_fields_without_hints() {
     drop(sync(&home, "sync"));
     assert_eq!(contents(&db).len(), 4);
     assert_eq!(history(), before);
-    assert!(db.prepare("SELECT 1 FROM events WHERE seq=3 AND tool_name=?1 AND files_touched=?1")
-        .unwrap().exists([clean]).unwrap());
+    assert!(db
+        .prepare("SELECT 1 FROM events WHERE seq=3 AND tool_name=?1 AND files_touched=?1")
+        .unwrap()
+        .exists([clean])
+        .unwrap());
     drop(db);
     fs::remove_dir_all(home).unwrap();
 }
@@ -194,12 +213,21 @@ fn v6_cursors_are_snapshotted_once() {
             export_seq=42, last_exported_id=17, published_oid='oid', last_error='transient';
          INSERT INTO adopted_threads VALUES ('local','/here',0),('peer','/there',1);
          INSERT INTO ingest_cursors VALUES ('empty', 10, 1, -1), ('skipped', 10, 1, 0);",
-    ).unwrap();
+    )
+    .unwrap();
     let scalar = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
-    let query = call(&home, "one", "memory_query", json!({"sql":"SELECT count(*) FROM events", "sync":true}));
+    let query = call(
+        &home,
+        "one",
+        "memory_query",
+        json!({"sql":"SELECT count(*) FROM events", "sync":true}),
+    );
     assert_eq!(query["row_count"], 1);
     assert_eq!(scalar("PRAGMA user_version"), 6);
-    assert_eq!(scalar("SELECT count(*) FROM sqlite_master WHERE name='transcript_files'"), 0);
+    assert_eq!(
+        scalar("SELECT count(*) FROM sqlite_master WHERE name='transcript_files'"),
+        0
+    );
     let note = call(&home, "one", "memory_append", json!({"content":"early"}));
     assert_eq!(note["session_id"], "rem~s~one");
     db.execute("DELETE FROM ingest_cursors", []).unwrap();
@@ -208,10 +236,18 @@ fn v6_cursors_are_snapshotted_once() {
     drop(sync(&home, "sync"));
     assert_eq!(contents(&db), ["first"]);
     assert_eq!(scalar("PRAGMA user_version"), 7);
-    assert_eq!(scalar("SELECT count(*) FROM remote_state WHERE replica_id='0123456789abcdef'
+    assert_eq!(
+        scalar(
+            "SELECT count(*) FROM remote_state WHERE replica_id='0123456789abcdef'
         AND legacy_suffix='aaaaaaaa' AND export_seq=42 AND last_exported_id=17
-        AND published_oid='oid' AND last_error='transient'"), 1);
-    assert_eq!(scalar("SELECT count(*) FROM adopted_threads WHERE is_remote=(thread_id='peer')"), 2);
+        AND published_oid='oid' AND last_error='transient'"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar("SELECT count(*) FROM adopted_threads WHERE is_remote=(thread_id='peer')"),
+        2
+    );
     assert_eq!(
         scalar("SELECT count(*) FROM legacy_cursors WHERE next_seq = 0"),
         2
@@ -544,16 +580,29 @@ fn adopted_codex_catches_up_after_missing_or_empty_t3() {
         let state = setup_side_chat(&home, "two");
         rollout(&home, "one", "project", &[("user", "Parent")]);
         rollout(&home, "two", "elsewhere", &[("user", "Before")]);
-        assert_eq!(read_session_contents(&sync(&home, "init"), "two"), ["Before"]);
+        assert_eq!(
+            read_session_contents(&sync(&home, "init"), "two"),
+            ["Before"]
+        );
 
         let backup = state.with_extension("bak");
         fs::rename(&state, &backup).unwrap();
         if outage == "empty" {
             fs::copy(&backup, &state).unwrap();
-            Connection::open(&state).unwrap()
-                .execute("DELETE FROM orchestration_v2_projection_provider_threads", []).unwrap();
+            Connection::open(&state)
+                .unwrap()
+                .execute(
+                    "DELETE FROM orchestration_v2_projection_provider_threads",
+                    [],
+                )
+                .unwrap();
         }
-        rollout(&home, "two", "elsewhere", &[("assistant", "During"), ("user", "Still offline")]);
+        rollout(
+            &home,
+            "two",
+            "elsewhere",
+            &[("assistant", "During"), ("user", "Still offline")],
+        );
         rollout(&home, "three", "elsewhere", &[("user", "New session")]);
         let logs = home.join(".codex/sessions");
         fs::rename(logs.join("rollout-three.jsonl"), logs.join("custom.jsonl")).unwrap();
@@ -563,13 +612,20 @@ fn adopted_codex_catches_up_after_missing_or_empty_t3() {
         drop(db);
 
         fs::rename(backup, &state).unwrap();
-        Connection::open(&state).unwrap().execute(
-            r#"INSERT INTO orchestration_v2_projection_provider_threads VALUES
-               ('side', '{"nativeThreadRef":{"nativeId":"three","strength":"strong"}}')"#, []
-        ).unwrap();
+        Connection::open(&state)
+            .unwrap()
+            .execute(
+                r#"INSERT INTO orchestration_v2_projection_provider_threads VALUES
+               ('side', '{"nativeThreadRef":{"nativeId":"three","strength":"strong"}}')"#,
+                [],
+            )
+            .unwrap();
         rollout(&home, "two", "elsewhere", &[("assistant", "After")]);
         let db = sync(&home, "sync");
-        assert_eq!(read_session_contents(&db, "two"), ["Before", "During", "Still offline", "After"]);
+        assert_eq!(
+            read_session_contents(&db, "two"),
+            ["Before", "During", "Still offline", "After"]
+        );
         assert_eq!(read_session_contents(&db, "three"), ["New session"]);
         drop(db);
         fs::remove_dir_all(home).unwrap();
@@ -590,20 +646,38 @@ fn antigravity_honors_t3code_home() {
     ] {
         fs::create_dir_all(dir.join("conversations")).unwrap();
         let summaries = Connection::open(dir.join("conversation_summaries.db")).unwrap();
-        summaries.execute_batch("CREATE TABLE conversation_summaries (conversation_id, title, workspace_uris)").unwrap();
+        summaries
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (conversation_id, title, workspace_uris)",
+            )
+            .unwrap();
         let uris = json!([format!("file://{}", project.display())]).to_string();
-        summaries.execute("INSERT INTO conversation_summaries VALUES (?1, '', ?2)", [id, &uris]).unwrap();
+        summaries
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, '', ?2)",
+                [id, &uris],
+            )
+            .unwrap();
         let conv = Connection::open(dir.join("conversations").join(format!("{id}.db"))).unwrap();
         // User step, protobuf field 19.2 contains "ok".
-        conv.execute_batch("CREATE TABLE steps (idx, step_type, status, step_payload);
-                            INSERT INTO steps VALUES (0, 14, 3, X'9A010412026F6B');").unwrap();
+        conv.execute_batch(
+            "CREATE TABLE steps (idx, step_type, status, step_payload);
+                            INSERT INTO steps VALUES (0, 14, 3, X'9A010412026F6B');",
+        )
+        .unwrap();
     }
     for t3 in [Some(custom.as_path()), Some(Path::new("   ")), None] {
         let db = sync_with_t3(&home, t3, "init");
         let custom_selected = t3 == Some(custom.as_path());
         assert_eq!(read_session_contents(&db, "cli"), ["ok"]);
-        assert_eq!(read_session_contents(&db, "default").is_empty(), custom_selected);
-        assert_eq!(read_session_contents(&db, "custom").is_empty(), !custom_selected);
+        assert_eq!(
+            read_session_contents(&db, "default").is_empty(),
+            custom_selected
+        );
+        assert_eq!(
+            read_session_contents(&db, "custom").is_empty(),
+            !custom_selected
+        );
         drop(db);
         fs::remove_file(home.join("rem.db")).unwrap();
     }
@@ -612,10 +686,15 @@ fn antigravity_honors_t3code_home() {
 
 #[test]
 fn replay_survives_shifted_ordinals_and_byte_offsets() {
-    let turn = |text, sec| format!("{}\n", json!({
-        "type":"response_item","timestamp":format!("2026-12-05T10:00:0{sec}Z"),
-        "payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}
-    }));
+    let turn = |text, sec| {
+        format!(
+            "{}\n",
+            json!({
+                "type":"response_item","timestamp":format!("2026-12-05T10:00:0{sec}Z"),
+                "payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}
+            })
+        )
+    };
     let a = turn("A", 1);
     let ignored = json!({"type":"event_msg","payload":{"type":"task_started"}}).to_string();
     let skip = format!("{ignored:width$}\n", width = a.len() - 1);
@@ -628,12 +707,14 @@ fn replay_survives_shifted_ordinals_and_byte_offsets() {
     ];
     for (id, before, after, expected) in cases {
         for version in [6, 7] {
-            let home = std::env::temp_dir().join(format!("rem-shift-{id}-{version}-{}", std::process::id()));
+            let home = std::env::temp_dir()
+                .join(format!("rem-shift-{id}-{version}-{}", std::process::id()));
             fs::create_dir_all(home.join("project")).unwrap();
             let logs = home.join(".codex/sessions");
             fs::create_dir_all(&logs).unwrap();
             let path = logs.join("rollout.jsonl");
-            let meta = json!({"type":"session_meta","payload":{"id":id,"cwd":home.join("project")}});
+            let meta =
+                json!({"type":"session_meta","payload":{"id":id,"cwd":home.join("project")}});
             fs::write(&path, format!("{meta}\n{before}{tail}")).unwrap();
             let linked = logs.join("rollout-linked.jsonl");
             if version == 6 {
@@ -641,32 +722,52 @@ fn replay_survives_shifted_ordinals_and_byte_offsets() {
                 rollout(&home, "two", "project", &turns);
                 rollout(&home, "linked", "project", &turns);
                 let root = home.join("project").canonicalize().unwrap();
-                let encoded = root.to_string_lossy().replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+                let encoded = root
+                    .to_string_lossy()
+                    .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
                 let dir = home.join(".claude/projects").join(encoded);
                 fs::create_dir_all(&dir).unwrap();
                 let mut file = fs::File::create(dir.join("claude.jsonl")).unwrap();
                 for (_, text) in turns {
-                    writeln!(file, "{}", json!({"type":"user","cwd":root,
-                        "message":{"role":"user","content":text}})).unwrap();
+                    writeln!(
+                        file,
+                        "{}",
+                        json!({"type":"user","cwd":root,
+                        "message":{"role":"user","content":text}})
+                    )
+                    .unwrap();
                 }
             }
             // Dropping A and adding D leaves the length unchanged.
-            fs::File::open(&path).unwrap()
-                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)).unwrap();
+            fs::File::open(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+                .unwrap();
             let db = sync(&home, "init");
             let hints = home.join("rem.db.hints");
             if version == 6 {
                 assert_eq!(read_session_contents(&db, "claude"), ["X", "Y", "Z"]);
-                db.execute_batch("DROP TABLE transcript_events; DROP TABLE transcript_files;
-                    DROP TABLE legacy_cursors; PRAGMA user_version=6;").unwrap();
+                db.execute_batch(
+                    "DROP TABLE transcript_events; DROP TABLE transcript_files;
+                    DROP TABLE legacy_cursors; PRAGMA user_version=6;",
+                )
+                .unwrap();
                 fs::remove_file(&hints).unwrap();
                 // Neither the migration nor an unchanged sync creates source links.
                 for _ in 0..2 {
                     drop(sync(&home, "sync"));
-                    assert!(!db.prepare("SELECT 1 FROM transcript_events").unwrap().exists([]).unwrap());
+                    assert!(!db
+                        .prepare("SELECT 1 FROM transcript_events")
+                        .unwrap()
+                        .exists([])
+                        .unwrap());
                 }
                 // Attributed slots stay resolved even when this file disappears.
-                writeln!(OpenOptions::new().append(true).open(&linked).unwrap(), "{{}}").unwrap();
+                writeln!(
+                    OpenOptions::new().append(true).open(&linked).unwrap(),
+                    "{{}}"
+                )
+                .unwrap();
                 drop(sync(&home, "sync"));
                 fs::remove_file(linked).unwrap();
             }
@@ -675,12 +776,19 @@ fn replay_survives_shifted_ordinals_and_byte_offsets() {
             fs::rename(tmp, &path).unwrap();
             for pass in 0..2 {
                 if pass == 1 {
-                    db.execute("UPDATE ingest_cursors SET mtime_ms=0 WHERE file_path=?1",
-                        [path.to_str().unwrap()]).unwrap();
+                    db.execute(
+                        "UPDATE ingest_cursors SET mtime_ms=0 WHERE file_path=?1",
+                        [path.to_str().unwrap()],
+                    )
+                    .unwrap();
                     fs::remove_file(&hints).unwrap();
                 }
                 drop(sync(&home, "sync"));
-                assert_eq!(read_session_contents(&db, id).concat(), expected, "{id} v{version}");
+                assert_eq!(
+                    read_session_contents(&db, id).concat(),
+                    expected,
+                    "{id} v{version}"
+                );
             }
             drop(db);
             fs::remove_dir_all(home).unwrap();
@@ -696,19 +804,34 @@ fn shifted_legacy_turn_cannot_borrow_from_another_file_in_the_same_session() {
     let item = json!({"type":"response_item","timestamp":"2026-12-05T10:00:02Z",
         "payload":{"type":"message","role":"user","content":"B"}});
     rollout_file(&home, "a", "one", "project", &[("user", "A")]);
-    writeln!(OpenOptions::new().append(true).open(logs.join("rollout-a.jsonl")).unwrap(), "{item}").unwrap();
+    writeln!(
+        OpenOptions::new()
+            .append(true)
+            .open(logs.join("rollout-a.jsonl"))
+            .unwrap(),
+        "{item}"
+    )
+    .unwrap();
     let db = sync(&home, "init");
     // The old writer advanced b's cursor despite collisions at both ordinals.
     rollout_file(&home, "b", "one", "project", &[]);
     let b = logs.join("rollout-b.jsonl");
-    db.execute("INSERT INTO ingest_cursors VALUES (?1, 1, 0, 2)", [b.to_str().unwrap()]).unwrap();
-    db.execute_batch("DROP TABLE transcript_events; DROP TABLE transcript_files;
-        DROP TABLE legacy_cursors; PRAGMA user_version=6;").unwrap();
+    db.execute(
+        "INSERT INTO ingest_cursors VALUES (?1, 1, 0, 2)",
+        [b.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute_batch(
+        "DROP TABLE transcript_events; DROP TABLE transcript_files;
+        DROP TABLE legacy_cursors; PRAGMA user_version=6;",
+    )
+    .unwrap();
     writeln!(OpenOptions::new().append(true).open(&b).unwrap(), "{item}").unwrap();
     for _ in 0..2 {
         drop(sync(&home, "sync"));
         assert_eq!(contents(&db), ["A", "B", "B"]);
-        db.execute("UPDATE ingest_cursors SET mtime_ms=0", []).unwrap();
+        db.execute("UPDATE ingest_cursors SET mtime_ms=0", [])
+            .unwrap();
     }
     drop(db);
     fs::remove_dir_all(home).unwrap();
@@ -723,7 +846,12 @@ fn replacement_aligned_at_the_old_newline_starts_at_zero() {
     let logs = home.join(".codex/sessions");
     let path = logs.join("rollout-old.jsonl");
     let off = fs::metadata(&path).unwrap().len() as usize;
-    rollout(&home, "new", "project", &[("user", "bravo"), ("user", "charlie")]);
+    rollout(
+        &home,
+        "new",
+        "project",
+        &[("user", "bravo"), ("user", "charlie")],
+    );
     fs::rename(logs.join("rollout-new.jsonl"), &path).unwrap();
     assert_eq!(fs::read(&path).unwrap()[off - 1], b'\n');
     let db = sync(&home, "sync");
@@ -742,8 +870,14 @@ fn cold_append_preserves_cursor_layout_and_events() {
     let snapshot = |db: &Connection| {
         let number = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!(number("PRAGMA user_version"), 7);
-        assert_eq!(number("SELECT count(*) FROM pragma_table_info('ingest_cursors')"), 4);
-        (number("PRAGMA schema_version"), number("SELECT id FROM events WHERE seq = 0"))
+        assert_eq!(
+            number("SELECT count(*) FROM pragma_table_info('ingest_cursors')"),
+            4
+        );
+        (
+            number("PRAGMA schema_version"),
+            number("SELECT id FROM events WHERE seq = 0"),
+        )
     };
     let original = snapshot(&db);
     drop(db);
@@ -762,7 +896,10 @@ fn cold_append_preserves_cursor_layout_and_events() {
     let db = sync(&home, "sync");
     assert_eq!(fs::read_to_string(cache).unwrap(), "unrelated file");
     assert_eq!(snapshot(&db), original);
-    assert_eq!(read_session_contents(&db, "old"), ["Before", "After", "Missing", "Unavailable"]);
+    assert_eq!(
+        read_session_contents(&db, "old"),
+        ["Before", "After", "Missing", "Unavailable"]
+    );
     drop(db);
     fs::remove_dir_all(home).unwrap();
 }

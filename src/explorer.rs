@@ -83,7 +83,11 @@ fn handle_connection(
 ) -> Result<(), String> {
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line).map_err(|e| e.to_string())? == 0 {
+    if reader
+        .read_line(&mut request_line)
+        .map_err(|e| e.to_string())?
+        == 0
+    {
         return Ok(());
     }
     let parts: Vec<&str> = request_line.split_whitespace().collect();
@@ -141,15 +145,24 @@ fn handle_connection(
         }
         ("GET", "/api/search") => {
             let q = params.get("q").map(String::as_str).unwrap_or("");
-            let role = params.get("role").map(String::as_str).filter(|s| !s.is_empty());
+            let role = params
+                .get("role")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty());
             match store.search(q, None, role, None, None, None, 50) {
                 Ok(hits) => write_json(&mut stream, "200 OK", &json!(hits)),
                 Err(e) => write_json(&mut stream, "400 Bad Request", &json!({ "error": e })),
             }
         }
         ("GET", "/api/read") => {
-            let start = params.get("start").and_then(|s| s.parse().ok()).unwrap_or(0);
-            let end = params.get("end").and_then(|s| s.parse().ok()).unwrap_or(start + 200);
+            let start = params
+                .get("start")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let end = params
+                .get("end")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(start + 200);
             let res = if let Some(tid) = params.get("thread_id") {
                 store.read_thread(tid, start, Some(end), ReadOptions::capped(16_384), &[])
             } else if let Some(sid) = params.get("session_id") {
@@ -166,7 +179,9 @@ fn handle_connection(
             Ok(stats) => {
                 let remote_stats = match remote::sync_remote(store, ctx, Duration::from_secs(15)) {
                     Ok(stats) => stats.unwrap_or_default(),
-                    Err(e) => return write_json(&mut stream, "502 Bad Gateway", &json!({ "error": e })),
+                    Err(e) => {
+                        return write_json(&mut stream, "502 Bad Gateway", &json!({ "error": e }))
+                    }
                 };
                 write_json(
                     &mut stream,
@@ -180,7 +195,11 @@ fn handle_connection(
                     }),
                 )
             }
-            Err(e) => write_json(&mut stream, "500 Internal Server Error", &json!({ "error": e })),
+            Err(e) => write_json(
+                &mut stream,
+                "500 Internal Server Error",
+                &json!({ "error": e }),
+            ),
         },
         ("POST", "/api/sql") => match store.query_read_only(&body, 200) {
             Ok(res) if params.get("meta").is_some_and(|v| v == "1") => {
@@ -189,11 +208,19 @@ fn handle_connection(
             Ok(res) => write_json(&mut stream, "200 OK", &res.rows),
             Err(e) => write_json(&mut stream, "400 Bad Request", &json!({ "error": e })),
         },
-        _ => write_json(&mut stream, "404 Not Found", &json!({ "error": "not found" })),
+        _ => write_json(
+            &mut stream,
+            "404 Not Found",
+            &json!({ "error": "not found" }),
+        ),
     }
 }
 
-fn write_json(stream: &mut TcpStream, status: &str, val: &impl serde::Serialize) -> Result<(), String> {
+fn write_json(
+    stream: &mut TcpStream,
+    status: &str,
+    val: &impl serde::Serialize,
+) -> Result<(), String> {
     let bytes = serde_json::to_vec(val).map_err(|e| e.to_string())?;
     write_response(stream, status, "application/json; charset=utf-8", &bytes)
 }
@@ -208,7 +235,9 @@ fn write_response(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(header.as_bytes()).map_err(|e| e.to_string())?;
+    stream
+        .write_all(header.as_bytes())
+        .map_err(|e| e.to_string())?;
     stream.write_all(body).map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())
 }

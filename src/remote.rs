@@ -29,7 +29,9 @@ const COMPACT_BATCH: usize = 48;
 pub(crate) static SHUTDOWN_DEADLINE: OnceLock<Instant> = OnceLock::new();
 
 pub(crate) fn shutdown_due() -> bool {
-    SHUTDOWN_DEADLINE.get().is_some_and(|d| *d <= Instant::now() + Duration::from_millis(100))
+    SHUTDOWN_DEADLINE
+        .get()
+        .is_some_and(|d| *d <= Instant::now() + Duration::from_millis(100))
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -97,7 +99,9 @@ struct State {
 pub fn data_dir() -> PathBuf {
     match env::var("REM_DATA_DIR") {
         Ok(d) if !d.trim().is_empty() => PathBuf::from(d.trim()),
-        _ => PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into())).join(".local/share/rem"),
+        _ => {
+            PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into())).join(".local/share/rem")
+        }
     }
 }
 
@@ -127,7 +131,9 @@ pub fn set_target(url: Option<&str>) -> Result<(), String> {
     let cfg = data_dir().join("remote");
     match url.map(str::trim).filter(|u| !u.is_empty()) {
         None => match fs::remove_file(&cfg) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("failed to clear {}: {e}", cfg.display())),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("failed to clear {}: {e}", cfg.display()))
+            }
             _ => Ok(()),
         },
         Some(u) => {
@@ -151,10 +157,16 @@ fn machine_label() -> Option<String> {
     static LABEL: OnceLock<Option<String>> = OnceLock::new();
     LABEL
         .get_or_init(|| {
-            let raw = env::var("HOSTNAME").ok().filter(|h| !h.trim().is_empty()).or_else(|| {
-                let out = Command::new("hostname").stdin(Stdio::null()).output().ok()?;
-                Some(String::from_utf8_lossy(&out.stdout).into_owned())
-            })?;
+            let raw = env::var("HOSTNAME")
+                .ok()
+                .filter(|h| !h.trim().is_empty())
+                .or_else(|| {
+                    let out = Command::new("hostname")
+                        .stdin(Stdio::null())
+                        .output()
+                        .ok()?;
+                    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+                })?;
             let host = raw.trim();
             let host = host.strip_suffix(".local").unwrap_or(host);
             (!host.is_empty()).then(|| host.chars().take(48).collect())
@@ -172,12 +184,23 @@ pub fn print_status(store: &Store, ctx: &ProjectContext) -> Result<(), String> {
     let st = load_state(store)?;
     let project = ctx.remotes().map(|r| r.key);
     println!("remote       : {}", display_target(&url));
-    println!("project_key  : {}", project.as_deref().unwrap_or("- (no git remote; not synced)"));
-    println!("replica_id   : {} (exported {} events)", st.replica, st.export_seq);
+    println!(
+        "project_key  : {}",
+        project
+            .as_deref()
+            .unwrap_or("- (no git remote; not synced)")
+    );
+    println!(
+        "replica_id   : {} (exported {} events)",
+        st.replica, st.export_seq
+    );
     let err = |e: rusqlite::Error| format!("failed to read remote peers: {e}");
-    let mut stmt = store.conn().prepare(
-        "SELECT machine_id, label, last_event_id FROM remote_peers ORDER BY synced_at DESC",
-    ).map_err(err)?;
+    let mut stmt = store
+        .conn()
+        .prepare(
+            "SELECT machine_id, label, last_event_id FROM remote_peers ORDER BY synced_at DESC",
+        )
+        .map_err(err)?;
     let mut rows = stmt.query([]).map_err(err)?;
     while let Some(row) = rows.next().map_err(err)? {
         let id: String = row.get(0).map_err(err)?;
@@ -208,33 +231,57 @@ pub(crate) struct Remote {
     timeout: Duration,
 }
 
-pub fn sync_remote(store: &Store, ctx: &ProjectContext, timeout: Duration) -> Result<Option<RemoteSyncStats>, String> {
-    Remote::configured(ctx, timeout).map(|remote| remote.sync(store, true)).transpose()
+pub fn sync_remote(
+    store: &Store,
+    ctx: &ProjectContext,
+    timeout: Duration,
+) -> Result<Option<RemoteSyncStats>, String> {
+    Remote::configured(ctx, timeout)
+        .map(|remote| remote.sync(store, true))
+        .transpose()
 }
 
 impl Remote {
     pub fn configured(ctx: &ProjectContext, timeout: Duration) -> Option<Self> {
         let url = target()?;
         let project = ctx.remotes()?;
-        Some(Self { project, url, git: cache_path(&data_dir(), &ctx.db_path), timeout })
+        Some(Self {
+            project,
+            url,
+            git: cache_path(&data_dir(), &ctx.db_path),
+            timeout,
+        })
     }
 
     pub fn sync(&self, store: &Store, pull: bool) -> Result<RemoteSyncStats, String> {
         // The OS releases this lock even if the process dies.
         let path = store.path().with_extension("sync.lock");
-        let lock = OpenOptions::new().create(true).truncate(false).write(true).open(&path)
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
             .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
         match lock.try_lock() {
             Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(RemoteSyncStats { busy: true, ..Default::default() }),
-            Err(TryLockError::Error(e)) => return Err(format!("failed to lock {}: {e}", path.display())),
+            Err(TryLockError::WouldBlock) => {
+                return Ok(RemoteSyncStats {
+                    busy: true,
+                    ..Default::default()
+                })
+            }
+            Err(TryLockError::Error(e)) => {
+                return Err(format!("failed to lock {}: {e}", path.display()))
+            }
         }
         let result = if self.project.contains(&self.url) {
             Err("Choose a separate private Git repository for memory sync. This target is the project's own remote.".into())
         } else {
             // Use SQLite's bounded page cache for sequential scans, then restore the reader's settings.
             let conn = store.conn();
-            let mmap = conn.pragma_query_value(None, "mmap_size", |r| r.get::<_, i64>(0)).ok();
+            let mmap = conn
+                .pragma_query_value(None, "mmap_size", |r| r.get::<_, i64>(0))
+                .ok();
             if mmap.is_some() {
                 let _ = conn.pragma_update(None, "mmap_size", 0);
             }
@@ -250,14 +297,16 @@ impl Remote {
             [result.as_ref().err()],
         );
         // A concurrent fork may briefly hold a copy of this descriptor until exec.
-        lock.unlock().map_err(|e| format!("failed to unlock {}: {e}", path.display()))?;
+        lock.unlock()
+            .map_err(|e| format!("failed to unlock {}: {e}", path.display()))?;
         recorded.map_err(|e| format!("failed to record remote status: {e}"))?;
         result
     }
 
     fn sync_locked(&self, store: &Store, pull: bool) -> Result<RemoteSyncStats, String> {
         if !self.git.join("HEAD").is_file() {
-            fs::create_dir_all(&self.git).map_err(|e| format!("failed to create {}: {e}", self.git.display()))?;
+            fs::create_dir_all(&self.git)
+                .map_err(|e| format!("failed to create {}: {e}", self.git.display()))?;
             git(&self.git, &["init", "--bare", "-q"], None, LOCAL_TIMEOUT)?;
         }
         let mut stats = RemoteSyncStats::default();
@@ -297,22 +346,51 @@ impl Remote {
 
     /// Confirm ownership before publishing and fetch only changed tips. Listing
     /// refs distinguishes an empty project from a transport failure.
-    fn fetch(&self, store: &Store, state: &mut State, target: &str, pull: bool) -> Result<Vec<(String, String)>, String> {
+    fn fetch(
+        &self,
+        store: &Store,
+        state: &mut State,
+        target: &str,
+        pull: bool,
+    ) -> Result<Vec<(String, String)>, String> {
         let key = &self.project.key;
         let prefix = format!("refs/rem/{key}/");
-        let same = state.target_hash.as_deref() == Some(target) && state.project_key.as_ref() == Some(key);
-        let cached = state.published_oid.as_ref().and_then(|_| rev_parse(&self.git, &format!("{prefix}{}", state.replica)));
-        if !pull && same && state.last_error.is_none() && cached.is_some() && cached == state.published_oid {
+        let same =
+            state.target_hash.as_deref() == Some(target) && state.project_key.as_ref() == Some(key);
+        let cached = state
+            .published_oid
+            .as_ref()
+            .and_then(|_| rev_parse(&self.git, &format!("{prefix}{}", state.replica)));
+        if !pull
+            && same
+            && state.last_error.is_none()
+            && cached.is_some()
+            && cached == state.published_oid
+        {
             return Ok(Vec::new());
         }
 
-        let raw = git(&self.git, &["ls-remote", "--refs", "--", &self.url, &format!("{prefix}*")], None, self.timeout)?;
+        let raw = git(
+            &self.git,
+            &[
+                "ls-remote",
+                "--refs",
+                "--",
+                &self.url,
+                &format!("{prefix}*"),
+            ],
+            None,
+            self.timeout,
+        )?;
         let listing = String::from_utf8_lossy(&raw);
         let refs = listing.lines().filter_map(|line| {
             let (oid, name) = line.split_once('\t')?;
             Some((name.strip_prefix(&prefix)?, oid))
         });
-        let own = refs.clone().find(|(id, _)| *id == state.replica).map(|(_, oid)| oid);
+        let own = refs
+            .clone()
+            .find(|(id, _)| *id == state.replica)
+            .map(|(_, oid)| oid);
         if !same || own != state.published_oid.as_deref() {
             // A divergent copy imports the previous writer as a peer. An empty
             // destination starts fresh, without shallow ancestry from another repo.
@@ -320,9 +398,10 @@ impl Remote {
         }
 
         let err = |e: rusqlite::Error| format!("failed to check peer revision: {e}");
-        let mut seen = store.conn().prepare_cached(
-            "SELECT 1 FROM remote_peers WHERE machine_id = ?1 AND ref_oid = ?2",
-        ).map_err(err)?;
+        let mut seen = store
+            .conn()
+            .prepare_cached("SELECT 1 FROM remote_peers WHERE machine_id = ?1 AND ref_oid = ?2")
+            .map_err(err)?;
         let mut changed = Vec::new();
         for (id, oid) in refs {
             let current = if id == state.replica {
@@ -337,8 +416,19 @@ impl Remote {
         if changed.is_empty() {
             return Ok(Vec::new());
         }
-        let specs: Vec<_> = changed.iter().map(|id| format!("+{prefix}{id}:{prefix}{id}")).collect();
-        let mut args = vec!["fetch", "--depth=1", "--no-tags", "--no-write-fetch-head", "-q", "--", &self.url];
+        let specs: Vec<_> = changed
+            .iter()
+            .map(|id| format!("+{prefix}{id}:{prefix}{id}"))
+            .collect();
+        let mut args = vec![
+            "fetch",
+            "--depth=1",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "-q",
+            "--",
+            &self.url,
+        ];
         args.extend(specs.iter().map(String::as_str));
         git(&self.git, &args, None, self.timeout)?;
         let mut peers = Vec::new();
@@ -357,7 +447,8 @@ impl Remote {
 
 fn reset_namespace(store: &Store, key: &str, target: &str, fork: bool) -> Result<State, String> {
     let err = |e: rusqlite::Error| format!("failed to reset sync state: {e}");
-    let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate).map_err(err)?;
+    let tx =
+        Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate).map_err(err)?;
     tx.execute(
         "UPDATE remote_state SET project_key = ?1, target_hash = ?2,
            replica_id = CASE WHEN ?3 THEN lower(hex(randomblob(8))) ELSE replica_id END,
@@ -371,22 +462,34 @@ fn reset_namespace(store: &Store, key: &str, target: &str, fork: bool) -> Result
          DELETE FROM remote_peers;
          DELETE FROM remote_duplicates;
          DELETE FROM remote_conflicts;",
-    ).map_err(err)?;
+    )
+    .map_err(err)?;
     tx.commit().map_err(err)?;
     load_state(store)
 }
 
 fn load_state(store: &Store) -> Result<State, String> {
-    store.conn().query_row(
-        "SELECT replica_id, project_key, target_hash, published_oid, last_exported_id,
+    store
+        .conn()
+        .query_row(
+            "SELECT replica_id, project_key, target_hash, published_oid, last_exported_id,
                 export_seq, meta_hash, last_error, legacy_suffix FROM remote_state WHERE id = 1",
-        [],
-        |r| Ok(State {
-            replica: r.get(0)?, project_key: r.get(1)?, target_hash: r.get(2)?, published_oid: r.get(3)?,
-            last_exported_id: r.get(4)?, export_seq: r.get(5)?, meta_hash: r.get(6)?, last_error: r.get(7)?,
-            legacy_suffix: r.get(8)?,
-        }),
-    ).map_err(|e| format!("failed to read remote state: {e}"))
+            [],
+            |r| {
+                Ok(State {
+                    replica: r.get(0)?,
+                    project_key: r.get(1)?,
+                    target_hash: r.get(2)?,
+                    published_oid: r.get(3)?,
+                    last_exported_id: r.get(4)?,
+                    export_seq: r.get(5)?,
+                    meta_hash: r.get(6)?,
+                    last_error: r.get(7)?,
+                    legacy_suffix: r.get(8)?,
+                })
+            },
+        )
+        .map_err(|e| format!("failed to read remote state: {e}"))
 }
 
 impl WireSession {
@@ -429,7 +532,11 @@ enum Import {
 impl WireEvent {
     fn insert(&self, store: &Store, sid: &str, peer: &str) -> rusqlite::Result<Import> {
         let db = store.conn();
-        let text = EventText::new(self.tool_name.as_deref(), &self.content, self.files_touched.as_deref());
+        let text = EventText::new(
+            self.tool_name.as_deref(),
+            &self.content,
+            self.files_touched.as_deref(),
+        );
         // An empty slot in another writer's session is reserved for its next turn.
         let inserted = db.prepare_cached(
             "INSERT OR IGNORE INTO events (session_id, seq, ts, role, tool_name, content, files_touched, is_remote)
@@ -439,9 +546,12 @@ impl WireEvent {
             return Ok(Import::Inserted);
         }
         let same = text.matching_row(db, sid, self.seq, self.ts, &self.role)?;
-        let Some((id, remote)) = same else { return Ok(Import::Conflict) };
+        let Some((id, remote)) = same else {
+            return Ok(Import::Conflict);
+        };
         if !remote {
-            db.prepare_cached("INSERT OR IGNORE INTO remote_duplicates(event_id) VALUES (?1)")?.execute([id])?;
+            db.prepare_cached("INSERT OR IGNORE INTO remote_duplicates(event_id) VALUES (?1)")?
+                .execute([id])?;
         }
         Ok(Import::Duplicate)
     }
@@ -461,8 +571,13 @@ impl WireEvent {
             None => {
                 // Older replicas can publish a chunk before its metadata.
                 WireSession {
-                    agent: "remote".into(), started_at: self.ts, updated_at: self.ts, ..Default::default()
-                }.merge(store, id, peer).map_err(err)?;
+                    agent: "remote".into(),
+                    started_at: self.ts,
+                    updated_at: self.ts,
+                    ..Default::default()
+                }
+                .merge(store, id, peer)
+                .map_err(err)?;
                 sessions.insert(sid.clone(), None);
                 None
             }
@@ -479,8 +594,13 @@ impl WireEvent {
             return Err(format!("conflicting turn in {id} at {}", self.seq));
         }
         meta.unwrap_or(&WireSession {
-            agent: "remote".into(), started_at: self.ts, updated_at: self.ts, ..Default::default()
-        }).merge(store, &fork, peer).map_err(err)?;
+            agent: "remote".into(),
+            started_at: self.ts,
+            updated_at: self.ts,
+            ..Default::default()
+        })
+        .merge(store, &fork, peer)
+        .map_err(err)?;
         store.conn().execute(
             "INSERT INTO remote_conflicts (machine_id, session_id, local_id) VALUES (?1, ?2, ?3)",
             params![peer, sid, fork],
@@ -490,37 +610,63 @@ impl WireEvent {
         match result {
             Import::Inserted => Ok(1),
             Import::Duplicate => Ok(0),
-            Import::Conflict => Err(format!("conflicting turn from {peer} in {sid} at {}", self.seq)),
+            Import::Conflict => Err(format!(
+                "conflicting turn from {peer} in {sid} at {}",
+                self.seq
+            )),
         }
     }
 }
 
-fn pull_peer(store: &Store, sync_git: &Path, peer: &str, ref_oid: &str, legacy_suffix: &str) -> Result<usize, String> {
+fn pull_peer(
+    store: &Store,
+    sync_git: &Path,
+    peer: &str,
+    ref_oid: &str,
+    legacy_suffix: &str,
+) -> Result<usize, String> {
     let err = |e: rusqlite::Error| format!("import failed: {e}");
-    let (mut high, seen_meta) = store.conn().query_row(
-        "SELECT last_event_id, meta_hash FROM remote_peers WHERE machine_id = ?1",
-        [peer], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
-    ).optional().map_err(err)?.unwrap_or_default();
+    let (mut high, seen_meta) = store
+        .conn()
+        .query_row(
+            "SELECT last_event_id, meta_hash FROM remote_peers WHERE machine_id = ?1",
+            [peer],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()
+        .map_err(err)?
+        .unwrap_or_default();
     // A restored DB may now see its own old publications as a peer. Map pre-sync
     // manual IDs back to their original local rows without changing those rows.
-    let mut aliases: HashMap<String, String> = store.conn().prepare_cached(
-        "SELECT session_id || '@' || ?2, session_id FROM sessions s
+    let mut aliases: HashMap<String, String> = store
+        .conn()
+        .prepare_cached(
+            "SELECT session_id || '@' || ?2, session_id FROM sessions s
          WHERE machine_id IS NULL AND session_id GLOB 'manual-*' AND instr(session_id, '@') = 0
            AND NOT EXISTS (SELECT 1 FROM remote_conflicts c
                            WHERE c.machine_id = ?1 AND c.session_id = s.session_id || '@' || ?2)
          UNION ALL SELECT session_id, local_id FROM remote_conflicts WHERE machine_id = ?1",
-    ).and_then(|mut s| s.query_map([peer, legacy_suffix], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()).map_err(err)?;
-    let Tree { meta: meta_oid, mut chunks } = read_tree(sync_git, ref_oid)?;
+        )
+        .and_then(|mut s| {
+            s.query_map([peer, legacy_suffix], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .map_err(err)?;
+    let Tree {
+        meta: meta_oid,
+        mut chunks,
+    } = read_tree(sync_git, ref_oid)?;
     let changed = meta_oid != seen_meta;
     chunks.retain(|c| c.last > high);
     // A new fork needs the sender's metadata even when the snapshot's hash
     // hasn't changed. Read outside the write transaction and merge only changes.
-    let meta: Option<WireMeta> = if let Some(oid) = meta_oid.as_ref().filter(|_| changed || !chunks.is_empty()) {
-        let bytes = git(sync_git, &["cat-file", "blob", oid], None, LOCAL_TIMEOUT)?;
-        Some(serde_json::from_slice(&bytes).map_err(|e| format!("invalid meta.json: {e}"))?)
-    } else {
-        None
-    };
+    let meta: Option<WireMeta> =
+        if let Some(oid) = meta_oid.as_ref().filter(|_| changed || !chunks.is_empty()) {
+            let bytes = git(sync_git, &["cat-file", "blob", oid], None, LOCAL_TIMEOUT)?;
+            Some(serde_json::from_slice(&bytes).map_err(|e| format!("invalid meta.json: {e}"))?)
+        } else {
+            None
+        };
 
     let mut sessions = HashMap::new();
     let mut added = 0;
@@ -535,7 +681,8 @@ fn pull_peer(store: &Store, sync_git: &Path, peer: &str, ref_oid: &str, legacy_s
             end += 1;
         }
         let blobs = read_chunks(sync_git, &chunks[offset..end])?;
-        let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate).map_err(err)?;
+        let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate)
+            .map_err(err)?;
         if let Some(m) = meta.as_ref().filter(|_| offset == 0) {
             for s in &m.sessions {
                 if changed {
@@ -555,12 +702,16 @@ fn pull_peer(store: &Store, sync_git: &Path, peer: &str, ref_oid: &str, legacy_s
         }
         for (chunk, blob) in chunks[offset..end].iter().zip(blobs) {
             for line in blob.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-                let ev: WireEvent = serde_json::from_slice(line).map_err(|e| format!("invalid chunk line: {e}"))?;
+                let ev: WireEvent =
+                    serde_json::from_slice(line).map_err(|e| format!("invalid chunk line: {e}"))?;
                 if ev.wire_seq <= high {
                     continue;
                 }
                 if high.checked_add(1) != Some(ev.wire_seq) || ev.wire_seq > chunk.last {
-                    return Err(format!("unexpected wire sequence {} after {high}", ev.wire_seq));
+                    return Err(format!(
+                        "unexpected wire sequence {} after {high}",
+                        ev.wire_seq
+                    ));
                 }
                 high = ev.wire_seq;
                 added += ev.import(store, peer, &mut sessions, &mut aliases)?;
@@ -639,7 +790,11 @@ fn metadata(store: &Store, short: &str) -> rusqlite::Result<WireMeta> {
     let adopted = store.conn().prepare_cached(
         "SELECT thread_id, origin_root FROM adopted_threads WHERE is_remote = 0 ORDER BY thread_id",
     )?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-    Ok(WireMeta { label: machine_label(), sessions, adopted })
+    Ok(WireMeta {
+        label: machine_label(),
+        sessions,
+        adopted,
+    })
 }
 
 fn prepare_export(store: &Store, dir: &Path, st: &State) -> Result<Export, String> {
@@ -649,26 +804,33 @@ fn prepare_export(store: &Store, dir: &Path, st: &State) -> Result<Export, Strin
     let meta = serde_json::to_vec(&metadata(store, &st.legacy_suffix).map_err(err)?)
         .map_err(|e| e.to_string())?;
     let meta_hash = format!("{:016x}", fnv1a_64(&meta));
-    let mut stmt = tx.prepare_cached(
-        "SELECT id, session_id, seq, ts, role, tool_name, content, files_touched
+    let mut stmt = tx
+        .prepare_cached(
+            "SELECT id, session_id, seq, ts, role, tool_name, content, files_touched
          FROM events WHERE id > ?1 AND is_remote = 0
            AND NOT EXISTS (SELECT 1 FROM remote_duplicates WHERE event_id = events.id)
          ORDER BY id",
-    ).map_err(err)?;
+        )
+        .map_err(err)?;
     let mut seq = st.export_seq;
-    let rows = stmt.query_map([st.last_exported_id], |r| {
-        seq += 1;
-        Ok((r.get(0)?, WireEvent {
-            wire_seq: seq,
-            session_id: export_sid(r.get(1)?, &st.legacy_suffix),
-            seq: r.get(2)?,
-            ts: r.get(3)?,
-            role: r.get(4)?,
-            tool_name: r.get::<_, Option<String>>(5)?.map(redacted),
-            content: redacted(r.get(6)?),
-            files_touched: r.get::<_, Option<String>>(7)?.map(redacted),
-        }))
-    }).map_err(err)?;
+    let rows = stmt
+        .query_map([st.last_exported_id], |r| {
+            seq += 1;
+            Ok((
+                r.get(0)?,
+                WireEvent {
+                    wire_seq: seq,
+                    session_id: export_sid(r.get(1)?, &st.legacy_suffix),
+                    seq: r.get(2)?,
+                    ts: r.get(3)?,
+                    role: r.get(4)?,
+                    tool_name: r.get::<_, Option<String>>(5)?.map(redacted),
+                    content: redacted(r.get(6)?),
+                    files_touched: r.get::<_, Option<String>>(7)?.map(redacted),
+                },
+            ))
+        })
+        .map_err(err)?;
 
     let (mut chunks, mut buf) = (Vec::new(), Vec::new());
     let (mut first, mut last_id) = (st.export_seq + 1, st.last_exported_id);
@@ -686,7 +848,13 @@ fn prepare_export(store: &Store, dir: &Path, st: &State) -> Result<Export, Strin
     if !buf.is_empty() {
         chunks.push(Chunk::write(dir, first, seq, &buf)?);
     }
-    Ok(Export { meta, meta_hash, chunks, last_id, export_seq: seq })
+    Ok(Export {
+        meta,
+        meta_hash,
+        chunks,
+        last_id,
+        export_seq: seq,
+    })
 }
 
 enum Publish {
@@ -704,8 +872,12 @@ impl Remote {
         if !changed && events == 0 {
             return Ok(Publish::Unchanged);
         }
-        let Tree { meta, mut chunks } = st.published_oid.as_deref()
-            .map(|base| read_tree(dir, base)).transpose()?.unwrap_or_default();
+        let Tree { meta, mut chunks } = st
+            .published_oid
+            .as_deref()
+            .map(|base| read_tree(dir, base))
+            .transpose()?
+            .unwrap_or_default();
         if st.published_oid.is_some() && chunks.last().map_or(0, |c| c.last) != st.export_seq {
             return Ok(Publish::StaleCursor);
         }
@@ -735,7 +907,16 @@ impl Remote {
             root.push_str(&format!("040000 tree {oid}\tchunks\n"));
         }
         let tree = git_line(dir, &["mktree"], Some(root.as_bytes()))?;
-        let mut args = vec!["-c", "user.name=rem", "-c", "user.email=rem@localhost", "commit-tree", &tree, "-m", "rem sync"];
+        let mut args = vec![
+            "-c",
+            "user.name=rem",
+            "-c",
+            "user.email=rem@localhost",
+            "commit-tree",
+            &tree,
+            "-m",
+            "rem sync",
+        ];
         if let Some(base) = &st.published_oid {
             args.extend(["-p", base]);
         }
@@ -743,16 +924,35 @@ impl Remote {
         let name = format!("refs/rem/{}/{}", self.project.key, st.replica);
         // Only extend our acknowledged parent. A concurrent writer or a copied DB must
         // never rewind the published ref, even if our local cache still has an older tip.
-        let lease = format!("--force-with-lease={name}:{}", st.published_oid.as_deref().unwrap_or(""));
-        git(dir, &["push", "--no-verify", "-q", &lease, "--", &self.url, &format!("{commit}:{name}")], None, self.timeout)?;
+        let lease = format!(
+            "--force-with-lease={name}:{}",
+            st.published_oid.as_deref().unwrap_or("")
+        );
+        git(
+            dir,
+            &[
+                "push",
+                "--no-verify",
+                "-q",
+                &lease,
+                "--",
+                &self.url,
+                &format!("{commit}:{name}"),
+            ],
+            None,
+            self.timeout,
+        )?;
 
         // Persist the tip and cursor together only after publication. Losing the cache
         // before or after this point cannot skip an unpublished turn.
-        store.conn().execute(
-            "UPDATE remote_state SET last_exported_id = ?1, export_seq = ?2, meta_hash = ?3,
+        store
+            .conn()
+            .execute(
+                "UPDATE remote_state SET last_exported_id = ?1, export_seq = ?2, meta_hash = ?3,
                  published_oid = ?4 WHERE id = 1",
-            params![ex.last_id, ex.export_seq, ex.meta_hash, commit],
-        ).map_err(|e| format!("failed to record published commit: {e}"))?;
+                params![ex.last_id, ex.export_seq, ex.meta_hash, commit],
+            )
+            .map_err(|e| format!("failed to record published commit: {e}"))?;
         git(dir, &["update-ref", &name, &commit], None, LOCAL_TIMEOUT)?;
         Ok(Publish::Pushed(events))
     }
@@ -766,7 +966,8 @@ fn compact(sync_git: &Path, chunks: &mut Vec<Chunk>) -> Result<(), String> {
     }
     for i in 0..chunks.len() {
         let (mut j, mut total) = (i, 0);
-        while j < chunks.len() && j - i < COMPACT_BATCH && total + chunks[j].size <= MAX_CHUNK_BYTES {
+        while j < chunks.len() && j - i < COMPACT_BATCH && total + chunks[j].size <= MAX_CHUNK_BYTES
+        {
             total += chunks[j].size;
             j += 1;
         }
@@ -794,7 +995,12 @@ struct Chunk {
 
 impl Chunk {
     fn write(dir: &Path, first: i64, last: i64, bytes: &[u8]) -> Result<Self, String> {
-        Ok(Self { first, last, oid: hash_object(dir, bytes)?, size: bytes.len() })
+        Ok(Self {
+            first,
+            last,
+            oid: hash_object(dir, bytes)?,
+            size: bytes.len(),
+        })
     }
 
     fn name(&self) -> String {
@@ -810,7 +1016,12 @@ struct Tree {
 
 /// Parse each snapshot once, in wire order, for both import and publication.
 fn read_tree(dir: &Path, commit: &str) -> Result<Tree, String> {
-    let out = git(dir, &["ls-tree", "-r", "-l", "-z", commit], None, LOCAL_TIMEOUT)?;
+    let out = git(
+        dir,
+        &["ls-tree", "-r", "-l", "-z", commit],
+        None,
+        LOCAL_TIMEOUT,
+    )?;
     let mut tree = Tree::default();
     for rec in out.split(|&b| b == 0).filter(|r| !r.is_empty()) {
         let rec = std::str::from_utf8(rec).map_err(|_| "invalid Git tree entry")?;
@@ -819,12 +1030,23 @@ fn read_tree(dir: &Path, commit: &str) -> Result<Tree, String> {
         let oid = fields.next().ok_or("missing object id")?.to_owned();
         if name == "meta.json" {
             tree.meta = Some(oid);
-        } else if let Some(range) = name.strip_prefix("chunks/").and_then(|n| n.strip_suffix(".jsonl")) {
+        } else if let Some(range) = name
+            .strip_prefix("chunks/")
+            .and_then(|n| n.strip_suffix(".jsonl"))
+        {
             let (a, b) = range.split_once('-').ok_or("invalid chunk name")?;
             let first = a.parse().map_err(|_| "invalid chunk start")?;
             let last = b.parse().map_err(|_| "invalid chunk end")?;
-            let size = fields.next().and_then(|s| s.parse().ok()).ok_or("invalid chunk size")?;
-            tree.chunks.push(Chunk { first, last, oid, size });
+            let size = fields
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or("invalid chunk size")?;
+            tree.chunks.push(Chunk {
+                first,
+                last,
+                oid,
+                size,
+            });
         }
     }
     tree.chunks.sort_unstable_by_key(|c| c.first);
@@ -836,7 +1058,9 @@ fn read_tree(dir: &Path, commit: &str) -> Result<Tree, String> {
 fn read_chunks(dir: &Path, chunks: &[Chunk]) -> Result<Vec<Vec<u8>>, String> {
     match chunks {
         [] => return Ok(Vec::new()),
-        [c] => return git(dir, &["cat-file", "blob", &c.oid], None, LOCAL_TIMEOUT).map(|b| vec![b]),
+        [c] => {
+            return git(dir, &["cat-file", "blob", &c.oid], None, LOCAL_TIMEOUT).map(|b| vec![b])
+        }
         _ => {}
     }
     let mut input = String::new();
@@ -844,22 +1068,35 @@ fn read_chunks(dir: &Path, chunks: &[Chunk]) -> Result<Vec<Vec<u8>>, String> {
         input.push_str(&c.oid);
         input.push('\n');
     }
-    let out = git(dir, &["cat-file", "--batch"], Some(input.as_bytes()), LOCAL_TIMEOUT)?;
+    let out = git(
+        dir,
+        &["cat-file", "--batch"],
+        Some(input.as_bytes()),
+        LOCAL_TIMEOUT,
+    )?;
     let mut rest = out.as_slice();
     let mut blobs = Vec::with_capacity(chunks.len());
     for c in chunks {
         let header = format!("{} blob {}\n", c.oid, c.size);
-        let body = rest.strip_prefix(header.as_bytes()).ok_or_else(|| format!("missing object {}", c.oid))?;
-        let (blob, tail) = body.split_at_checked(c.size).ok_or("truncated cat-file output")?;
+        let body = rest
+            .strip_prefix(header.as_bytes())
+            .ok_or_else(|| format!("missing object {}", c.oid))?;
+        let (blob, tail) = body
+            .split_at_checked(c.size)
+            .ok_or("truncated cat-file output")?;
         blobs.push(blob.to_vec());
-        rest = tail.strip_prefix(b"\n").ok_or("truncated cat-file output")?;
+        rest = tail
+            .strip_prefix(b"\n")
+            .ok_or("truncated cat-file output")?;
     }
     Ok(blobs)
 }
 
 fn rev_parse(sync_git: &Path, refname: &str) -> Option<String> {
     // Loose refs are a plain file read; packed refs fall back to git.
-    let loose = fs::read_to_string(sync_git.join(refname)).ok().map(|s| s.trim().to_string());
+    let loose = fs::read_to_string(sync_git.join(refname))
+        .ok()
+        .map(|s| s.trim().to_string());
     loose
         .filter(|s| s.len() == 40)
         .or_else(|| git_line(sync_git, &["rev-parse", "--verify", "-q", refname], None).ok())
@@ -870,7 +1107,8 @@ fn hash_object(sync_git: &Path, bytes: &[u8]) -> Result<String, String> {
 }
 
 fn git_line(sync_git: &Path, args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
-    git(sync_git, args, input, LOCAL_TIMEOUT).map(|o| String::from_utf8_lossy(&o).trim().to_string())
+    git(sync_git, args, input, LOCAL_TIMEOUT)
+        .map(|o| String::from_utf8_lossy(&o).trim().to_string())
 }
 
 /// Non-interactive ssh defaults, unless the user set their own (`GIT_SSH_COMMAND`/`GIT_SSH` or
@@ -880,13 +1118,21 @@ fn batch_ssh(git_dir: &Path) -> Option<&'static str> {
         || env::var_os("GIT_SSH").is_some()
         || git_for_dir(git_dir)
             .args(["config", "--get", "core.sshCommand"])
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-            .status().is_ok_and(|s| s.success());
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
     (!configured).then_some("ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=2")
 }
 
 /// Run git against the bare sync repo with a hard timeout; returns stdout on success.
-fn git(git_dir: &Path, args: &[&str], input: Option<&[u8]>, timeout: Duration) -> Result<Vec<u8>, String> {
+fn git(
+    git_dir: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
     let action = args[0];
     if timeout.is_zero() || shutdown_due() {
         return Err(format!("git {action} timed out"));
@@ -895,7 +1141,11 @@ fn git(git_dir: &Path, args: &[&str], input: Option<&[u8]>, timeout: Duration) -
     cmd.args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
-        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let url = args.windows(2).find(|a| a[0] == "--").map(|a| a[1]);
@@ -930,7 +1180,10 @@ fn git(git_dir: &Path, args: &[&str], input: Option<&[u8]>, timeout: Duration) -
                 }
             }
         };
-        let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+        let (out, err) = (
+            out.join().unwrap_or_default(),
+            err.join().unwrap_or_default(),
+        );
         match status {
             Some(st) if st.success() => Ok(out),
             // Helpers may repeat a credential-bearing URL, or only part of it.
@@ -939,7 +1192,10 @@ fn git(git_dir: &Path, args: &[&str], input: Option<&[u8]>, timeout: Duration) -
             }
             Some(_) => {
                 let detail = String::from_utf8_lossy(&err);
-                Err(format!("git {action} failed: {}", redact_secrets_cow(detail.trim())))
+                Err(format!(
+                    "git {action} failed: {}",
+                    redact_secrets_cow(detail.trim())
+                ))
             }
             None => Err(format!("git {action} timed out")),
         }
@@ -982,19 +1238,31 @@ mod tests {
             let dir = base.join(repo);
             fs::create_dir_all(&dir).unwrap();
             for args in [&["init", "-q"][..], &["remote", "add", "origin", origin]] {
-                assert!(Command::new("git").args(args).current_dir(&dir).status().unwrap().success());
+                assert!(Command::new("git")
+                    .args(args)
+                    .current_dir(&dir)
+                    .status()
+                    .unwrap()
+                    .success());
             }
             let ctx = ProjectContext::resolve(Some(&dir)).unwrap();
             let store = Store::open(&ctx.db_path).unwrap();
             let sync_git = cache_path(&base.join(cache), &ctx.db_path);
-            Machine { ctx, store, sync_git }
+            Machine {
+                ctx,
+                store,
+                sync_git,
+            }
         }
 
         fn try_sync(&self, url: &Path) -> Result<RemoteSyncStats, String> {
             Remote {
-                project: self.ctx.remotes().unwrap(), url: url.to_string_lossy().into_owned(),
-                git: self.sync_git.clone(), timeout: LOCAL_TIMEOUT,
-            }.sync(&self.store, true)
+                project: self.ctx.remotes().unwrap(),
+                url: url.to_string_lossy().into_owned(),
+                git: self.sync_git.clone(),
+                timeout: LOCAL_TIMEOUT,
+            }
+            .sync(&self.store, true)
         }
 
         fn sync(&self, url: &Path) -> RemoteSyncStats {
@@ -1002,19 +1270,40 @@ mod tests {
         }
 
         fn add(&self, sid: &str, seq: i64, content: &str) {
-            self.store.upsert_session(sid, None, "claude-code", Some("main"), None, 100 + seq, None, false).unwrap();
-            self.store.append_event(sid, Some(seq), 100 + seq, "user", None, content, None).unwrap();
+            self.store
+                .upsert_session(
+                    sid,
+                    None,
+                    "claude-code",
+                    Some("main"),
+                    None,
+                    100 + seq,
+                    None,
+                    false,
+                )
+                .unwrap();
+            self.store
+                .append_event(sid, Some(seq), 100 + seq, "user", None, content, None)
+                .unwrap();
         }
 
         fn chunk_count(&self) -> usize {
             let key = self.ctx.remotes().unwrap().key;
-            let tip = rev_parse(&self.sync_git, &format!("refs/rem/{key}/{}", replica_id(&self.store).unwrap())).unwrap();
+            let tip = rev_parse(
+                &self.sync_git,
+                &format!("refs/rem/{key}/{}", replica_id(&self.store).unwrap()),
+            )
+            .unwrap();
             read_tree(&self.sync_git, &tip).unwrap().chunks.len()
         }
     }
 
     fn mk_tmp(tag: &str) -> PathBuf {
-        let p = env::temp_dir().join(format!("rem-remote-{tag}-{}-{}", std::process::id(), now_ms()));
+        let p = env::temp_dir().join(format!(
+            "rem-remote-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
         fs::create_dir_all(&p).unwrap();
         p
     }
@@ -1038,12 +1327,36 @@ mod tests {
         let a = Machine::new(&base, "a/app", "git@github.com:Org/App.git", "cache-a");
         let a2 = Machine::new(&base, "a/app-copy", "git@github.com:Org/App.git", "cache-a");
         let b = Machine::new(&base, "b/app", "https://github.com/org/app.git", "cache-b");
-        assert_ne!(replica_id(&a.store).unwrap(), replica_id(&a2.store).unwrap());
+        assert_ne!(
+            replica_id(&a.store).unwrap(),
+            replica_id(&a2.store).unwrap()
+        );
         assert_ne!(a.sync_git, a2.sync_git);
 
         a.add("sa", 0, "hello from mac sk-ant-1234567890abcdef123456");
-        b.store.upsert_session("sb", Some("t1"), "codex", Some("feat"), None, 105, Some("vps"), false).unwrap();
-        b.store.append_event("sb", Some(0), 106, "assistant", None, "answer from vps", None).unwrap();
+        b.store
+            .upsert_session(
+                "sb",
+                Some("t1"),
+                "codex",
+                Some("feat"),
+                None,
+                105,
+                Some("vps"),
+                false,
+            )
+            .unwrap();
+        b.store
+            .append_event(
+                "sb",
+                Some(0),
+                106,
+                "assistant",
+                None,
+                "answer from vps",
+                None,
+            )
+            .unwrap();
         // Legacy (pre-sync) memory_append sessions share an id across machines.
         a.add("manual-main-1", 0, "mac decision");
         b.add("manual-main-1", 0, "vps decision");
@@ -1052,34 +1365,109 @@ mod tests {
         assert_eq!(a.sync(&url).exported_events, 2);
         assert_eq!(a2.sync(&url).exported_events, 1);
         let s = b.sync(&url);
-        assert_eq!((s.imported_events, s.peers_synced, s.exported_events), (3, 2, 2));
+        assert_eq!(
+            (s.imported_events, s.peers_synced, s.exported_events),
+            (3, 2, 2)
+        );
         let s = a.sync(&url);
         assert_eq!((s.imported_events, s.exported_events), (3, 0));
 
         // Secrets are redacted, and the legacy collision keeps both decisions.
-        let hits = b.store.search("hello", None, None, None, None, None, 10).unwrap();
+        let hits = b
+            .store
+            .search("hello", None, None, None, None, None, 10)
+            .unwrap();
         assert!(!hits[0].snippet.contains("1234567890abcdef"));
-        assert_eq!(count(&a.store, "SELECT COUNT(*) FROM events WHERE content LIKE '%decision'"), 2);
-        assert_eq!(count(&b.store, "SELECT COUNT(*) FROM sessions WHERE agent = 'remote'"), 0);
+        assert_eq!(
+            count(
+                &a.store,
+                "SELECT COUNT(*) FROM events WHERE content LIKE '%decision'"
+            ),
+            2
+        );
+        assert_eq!(
+            count(
+                &b.store,
+                "SELECT COUNT(*) FROM sessions WHERE agent = 'remote'"
+            ),
+            0
+        );
 
         // Late metadata (thread fill, custom title, adoption) propagates without new events.
-        a.store.conn().execute("UPDATE sessions SET thread_id = 't1' WHERE session_id = 'sa'", []).unwrap();
-        a.store.upsert_session("sa", None, "claude-code", None, None, 110, Some("Renamed"), true).unwrap();
-        a.store.conn().execute("INSERT INTO adopted_threads (thread_id, origin_root) VALUES ('tb', '/blog')", []).unwrap();
+        a.store
+            .conn()
+            .execute(
+                "UPDATE sessions SET thread_id = 't1' WHERE session_id = 'sa'",
+                [],
+            )
+            .unwrap();
+        a.store
+            .upsert_session(
+                "sa",
+                None,
+                "claude-code",
+                None,
+                None,
+                110,
+                Some("Renamed"),
+                true,
+            )
+            .unwrap();
+        a.store
+            .conn()
+            .execute(
+                "INSERT INTO adopted_threads (thread_id, origin_root) VALUES ('tb', '/blog')",
+                [],
+            )
+            .unwrap();
         let s = a.sync(&url);
         assert!(s.pushed && s.exported_events == 0);
         b.sync(&url);
-        assert_eq!(b.store.read_thread("t1", 0, None, ReadOptions::capped(0), &[]).unwrap().events.len(), 2);
-        let sa = b.store.list_sessions(None, None, Some("t1"), None, 10).unwrap();
-        assert_eq!(sa.iter().find(|x| x.session_id == "sa").unwrap().title.as_deref(), Some("Renamed"));
-        assert_eq!(count(&b.store, "SELECT COUNT(*) FROM adopted_threads WHERE is_remote = 1"), 1);
+        assert_eq!(
+            b.store
+                .read_thread("t1", 0, None, ReadOptions::capped(0), &[])
+                .unwrap()
+                .events
+                .len(),
+            2
+        );
+        let sa = b
+            .store
+            .list_sessions(None, None, Some("t1"), None, 10)
+            .unwrap();
+        assert_eq!(
+            sa.iter()
+                .find(|x| x.session_id == "sa")
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Renamed")
+        );
+        assert_eq!(
+            count(
+                &b.store,
+                "SELECT COUNT(*) FROM adopted_threads WHERE is_remote = 1"
+            ),
+            1
+        );
         assert!(metadata(&b.store, "unused").unwrap().adopted.is_empty());
 
         // Placeholder sessions from a chunk that beat its meta.json get their real agent later.
         for agent in ["remote", "codex"] {
-            WireSession { agent: agent.into(), ..Default::default() }.merge(&b.store, "late", "x").unwrap();
+            WireSession {
+                agent: agent.into(),
+                ..Default::default()
+            }
+            .merge(&b.store, "late", "x")
+            .unwrap();
         }
-        assert_eq!(count(&b.store, "SELECT COUNT(*) FROM sessions WHERE session_id = 'late' AND agent = 'codex'"), 1);
+        assert_eq!(
+            count(
+                &b.store,
+                "SELECT COUNT(*) FROM sessions WHERE session_id = 'late' AND agent = 'codex'"
+            ),
+            1
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1099,24 +1487,52 @@ mod tests {
         assert_eq!(b.sync(&url).imported_events, 2);
 
         // A failed push can't be the only place the unacknowledged turn exists.
-        git(&url, &["config", "receive.hideRefs", "refs/rem/"], None, LOCAL_TIMEOUT).unwrap();
+        git(
+            &url,
+            &["config", "receive.hideRefs", "refs/rem/"],
+            None,
+            LOCAL_TIMEOUT,
+        )
+        .unwrap();
         a.add("s", 2, "not pushed yet");
         assert!(a.try_sync(&url).is_err());
-        git(&url, &["config", "--unset", "receive.hideRefs"], None, LOCAL_TIMEOUT).unwrap();
+        git(
+            &url,
+            &["config", "--unset", "receive.hideRefs"],
+            None,
+            LOCAL_TIMEOUT,
+        )
+        .unwrap();
         fs::rename(&a.sync_git, base.join("interrupted.git")).unwrap();
         assert!(a.sync(&url).pushed);
         assert_eq!(b.sync(&url).imported_events, 1);
-        assert_eq!(count(&b.store, "SELECT count(*) FROM events WHERE content = 'not pushed yet'"), 1);
+        assert_eq!(
+            count(
+                &b.store,
+                "SELECT count(*) FROM events WHERE content = 'not pushed yet'"
+            ),
+            1
+        );
 
         // Even a manually rolled-back cursor must not create overlapping chunk names.
-        a.store.conn().execute("UPDATE remote_state SET export_seq = 0, last_exported_id = 0", []).unwrap();
+        a.store
+            .conn()
+            .execute(
+                "UPDATE remote_state SET export_seq = 0, last_exported_id = 0",
+                [],
+            )
+            .unwrap();
         assert_eq!(a.sync(&url).exported_events, 0);
         assert_eq!(b.sync(&url).imported_events, 0);
 
         // Reusing an earlier namespace must not append a second 1..n chunk over the original.
         for remote in ["git@github.com:org/fork", "git@github.com:org/app"] {
-            assert!(Command::new("git").args(["remote", "set-url", "origin", remote])
-                .current_dir(&a.ctx.canonical_root).status().unwrap().success());
+            assert!(Command::new("git")
+                .args(["remote", "set-url", "origin", remote])
+                .current_dir(&a.ctx.canonical_root)
+                .status()
+                .unwrap()
+                .success());
             a.sync(&url);
         }
         git(&url, &["fsck", "--no-reflogs"], None, LOCAL_TIMEOUT).unwrap();
@@ -1131,7 +1547,8 @@ mod tests {
         let first = bare(&base);
         let second = bare(&base.join("second"));
         let a = Machine::new(&base, "a", "git@github.com:org/app", "cache-a");
-        let sync_uri = |m: &Machine, path: &Path| m.sync(Path::new(&format!("file://{}", path.display())));
+        let sync_uri =
+            |m: &Machine, path: &Path| m.sync(Path::new(&format!("file://{}", path.display())));
         for i in 0..3 {
             a.add("s", i, &format!("turn {i}"));
             sync_uri(&a, &first);
@@ -1145,17 +1562,41 @@ mod tests {
     #[test]
     fn imported_tool_fields_match_local_redaction_on_replay() {
         let store = Store::open(Path::new(":memory:")).unwrap();
-        store.upsert_session("s", None, "agent", None, None, 1, None, false).unwrap();
+        store
+            .upsert_session("s", None, "agent", None, None, 1, None, false)
+            .unwrap();
         let raw = "sk-proj-1234567890abcdef1234567890";
         let ev = WireEvent {
-            wire_seq: 1, session_id: "s".into(), seq: 0, ts: 1, role: "tool_call".into(),
-            tool_name: Some(raw.into()), content: raw.into(), files_touched: Some(raw.into()),
+            wire_seq: 1,
+            session_id: "s".into(),
+            seq: 0,
+            ts: 1,
+            role: "tool_call".into(),
+            tool_name: Some(raw.into()),
+            content: raw.into(),
+            files_touched: Some(raw.into()),
         };
-        WireSession { agent: "remote".into(), ..Default::default() }.merge(&store, "r", "peer").unwrap();
-        assert!(matches!(ev.insert(&store, "r", "peer").unwrap(), Import::Inserted));
-        assert!(matches!(ev.insert(&store, "r", "peer").unwrap(), Import::Duplicate));
-        store.append_event("s", Some(0), 1, &ev.role, Some(raw), raw, Some(raw)).unwrap();
-        assert!(matches!(ev.insert(&store, "s", "peer").unwrap(), Import::Duplicate));
+        WireSession {
+            agent: "remote".into(),
+            ..Default::default()
+        }
+        .merge(&store, "r", "peer")
+        .unwrap();
+        assert!(matches!(
+            ev.insert(&store, "r", "peer").unwrap(),
+            Import::Inserted
+        ));
+        assert!(matches!(
+            ev.insert(&store, "r", "peer").unwrap(),
+            Import::Duplicate
+        ));
+        store
+            .append_event("s", Some(0), 1, &ev.role, Some(raw), raw, Some(raw))
+            .unwrap();
+        assert!(matches!(
+            ev.insert(&store, "s", "peer").unwrap(),
+            Import::Duplicate
+        ));
         assert_eq!(count(&store, "SELECT count(*) FROM events
             WHERE tool_name = 'sk-proj-[REDACTED]' AND content = tool_name AND files_touched = tool_name"), 2);
     }
@@ -1163,31 +1604,65 @@ mod tests {
     #[test]
     fn legacy_tool_fields_match_without_editing_history_or_merging_distinct_redacted_calls() {
         let store = Store::open(Path::new(":memory:")).unwrap();
-        store.upsert_session("s", None, "agent", None, None, 1, None, false).unwrap();
+        store
+            .upsert_session("s", None, "agent", None, None, 1, None, false)
+            .unwrap();
         let raw = "sk-proj-1234567890abcdef1234567890";
-        store.conn().execute(
-            "INSERT INTO events (session_id, seq, ts, role, tool_name, content, files_touched)
-             VALUES ('s', 0, 1, 'tool_call', ?1, 'read', ?1)", [raw],
-        ).unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO events (session_id, seq, ts, role, tool_name, content, files_touched)
+             VALUES ('s', 0, 1, 'tool_call', ?1, 'read', ?1)",
+                [raw],
+            )
+            .unwrap();
         let mut ev = WireEvent {
-            wire_seq: 1, session_id: "s".into(), seq: 0, ts: 1, role: "tool_call".into(),
-            tool_name: Some("sk-proj-[REDACTED]".into()), content: "read".into(),
+            wire_seq: 1,
+            session_id: "s".into(),
+            seq: 0,
+            ts: 1,
+            role: "tool_call".into(),
+            tool_name: Some("sk-proj-[REDACTED]".into()),
+            content: "read".into(),
             files_touched: Some("sk-proj-[REDACTED]".into()),
         };
-        assert!(matches!(ev.insert(&store, "s", "peer").unwrap(), Import::Duplicate));
+        assert!(matches!(
+            ev.insert(&store, "s", "peer").unwrap(),
+            Import::Duplicate
+        ));
         ev.ts = 2;
-        assert!(matches!(ev.insert(&store, "s", "peer").unwrap(), Import::Conflict));
-        assert!(store.conn().prepare("SELECT 1 FROM events WHERE tool_name = ?1 AND files_touched = ?1")
-            .unwrap().exists([raw]).unwrap());
+        assert!(matches!(
+            ev.insert(&store, "s", "peer").unwrap(),
+            Import::Conflict
+        ));
+        assert!(store
+            .conn()
+            .prepare("SELECT 1 FROM events WHERE tool_name = ?1 AND files_touched = ?1")
+            .unwrap()
+            .exists([raw])
+            .unwrap());
 
         // Peer first. A later local call with a different secret needs its own slot.
         WireSession::default().merge(&store, "r", "peer").unwrap();
-        assert!(matches!(ev.insert(&store, "r", "peer").unwrap(), Import::Inserted));
-        store.upsert_session("r", None, "agent", None, None, 1, None, false).unwrap();
+        assert!(matches!(
+            ev.insert(&store, "r", "peer").unwrap(),
+            Import::Inserted
+        ));
+        store
+            .upsert_session("r", None, "agent", None, None, 1, None, false)
+            .unwrap();
         let other = "sk-proj-0000000000000000000000000";
-        store.append_event("r", Some(0), 3, &ev.role, Some(other), "read", Some(other)).unwrap();
-        assert_eq!(count(&store, "SELECT count(*) FROM events WHERE session_id GLOB 'r:local:*'
-            AND ts = 3 AND tool_name = 'sk-proj-[REDACTED]' AND files_touched = tool_name"), 1);
+        store
+            .append_event("r", Some(0), 3, &ev.role, Some(other), "read", Some(other))
+            .unwrap();
+        assert_eq!(
+            count(
+                &store,
+                "SELECT count(*) FROM events WHERE session_id GLOB 'r:local:*'
+            AND ts = 3 AND tool_name = 'sk-proj-[REDACTED]' AND files_touched = tool_name"
+            ),
+            1
+        );
     }
 
     #[test]
@@ -1218,7 +1693,10 @@ mod tests {
         b.sync(&url);
         for m in [&a, &b, &c] {
             assert_eq!(m.sync(&url).imported_events, 0);
-            assert_eq!(count(&m.store, "SELECT count(DISTINCT content) FROM events"), 7);
+            assert_eq!(
+                count(&m.store, "SELECT count(DISTINCT content) FROM events"),
+                7
+            );
             assert_eq!(count(&m.store, "SELECT count(*) FROM events"), 7);
         }
         let _ = fs::remove_dir_all(&base);
@@ -1230,21 +1708,57 @@ mod tests {
         let url = bare(&base);
         let a = Machine::new(&base, "a", "git@github.com:org/app", "cache");
         let b = Machine::new(&base, "b", "git@github.com:org/app", "cache");
-        a.store.upsert_session("s", Some("local"), "codex", None, None, 200, Some("Local title"), true).unwrap();
-        a.store.conn().execute("INSERT INTO adopted_threads(thread_id, origin_root) VALUES ('local', '/local')", []).unwrap();
+        a.store
+            .upsert_session(
+                "s",
+                Some("local"),
+                "codex",
+                None,
+                None,
+                200,
+                Some("Local title"),
+                true,
+            )
+            .unwrap();
+        a.store
+            .conn()
+            .execute(
+                "INSERT INTO adopted_threads(thread_id, origin_root) VALUES ('local', '/local')",
+                [],
+            )
+            .unwrap();
         a.add("s", 0, "local");
-        b.store.upsert_session("s", Some("foreign"), "claude-code", Some("main"), None, 200, None, false).unwrap();
+        b.store
+            .upsert_session(
+                "s",
+                Some("foreign"),
+                "claude-code",
+                Some("main"),
+                None,
+                200,
+                None,
+                false,
+            )
+            .unwrap();
         b.sync(&url);
         a.sync(&url);
         // This append doesn't change the session timestamps, so meta.json stays identical.
-        b.store.append_event("s", Some(0), 150, "user", None, "foreignword", None).unwrap();
+        b.store
+            .append_event("s", Some(0), 150, "user", None, "foreignword", None)
+            .unwrap();
         b.sync(&url);
         a.sync(&url);
-        let hits = a.store.search("foreignword", Some("main"), None, None, None, None, 10).unwrap();
+        let hits = a
+            .store
+            .search("foreignword", Some("main"), None, None, None, None, 10)
+            .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].thread_id.as_deref(), Some("foreign"));
         assert!(hits[0].title.is_none() && hits[0].origin.is_none());
-        let sessions = a.store.list_sessions(None, None, Some("foreign"), None, 10).unwrap();
+        let sessions = a
+            .store
+            .list_sessions(None, None, Some("foreign"), None, 10)
+            .unwrap();
         assert_eq!(sessions.len(), 1);
         assert!(sessions[0].origin.is_none());
         let _ = fs::remove_dir_all(&base);
@@ -1257,15 +1771,35 @@ mod tests {
         let a = Machine::new(&base, "a", "git@github.com:org/app", "cache-a");
         let b = Machine::new(&base, "b", "git@github.com:org/app", "cache-b");
         a.add("sid", 0, &"💡".repeat(12_000));
-        let update = |tid| a.store.conn().execute("UPDATE sessions SET thread_id=?1 WHERE session_id='sid'", [tid]).unwrap();
+        let update = |tid| {
+            a.store
+                .conn()
+                .execute(
+                    "UPDATE sessions SET thread_id=?1 WHERE session_id='sid'",
+                    [tid],
+                )
+                .unwrap()
+        };
         update("parent");
         a.sync(&url);
         b.sync(&url);
-        assert_eq!(b.store.read_thread("parent", 0, None, ReadOptions::capped(0), &[]).unwrap().events.len(), 1);
+        assert_eq!(
+            b.store
+                .read_thread("parent", 0, None, ReadOptions::capped(0), &[])
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
         update("side");
         assert_eq!(a.sync(&url).exported_events, 0);
         assert_eq!(b.sync(&url).imported_events, 0);
-        let events = |m: &Machine| m.store.read_thread("side", 0, None, ReadOptions::capped(0), &[]).unwrap().events;
+        let events = |m: &Machine| {
+            m.store
+                .read_thread("side", 0, None, ReadOptions::capped(0), &[])
+                .unwrap()
+                .events
+        };
         let remote = events(&b);
         assert_eq!(remote.len(), 1);
         assert_eq!(events(&a)[0].content, remote[0].content);
@@ -1299,16 +1833,33 @@ mod tests {
     fn divergent_copies_and_a_failed_cursor_write_never_replace_published_turns() {
         let base = mk_tmp("copies");
         let url = bare(&base);
-        git(&url, &["config", "receive.fsckObjects", "true"], None, LOCAL_TIMEOUT).unwrap();
+        git(
+            &url,
+            &["config", "receive.fsckObjects", "true"],
+            None,
+            LOCAL_TIMEOUT,
+        )
+        .unwrap();
         let new = |dir| Machine::new(&base, dir, "git@github.com:org/app", "shared");
         let (a, b, observer) = (new("a"), new("b"), new("observer"));
         a.add("manual-main-1", 0, "before copy");
         a.sync(&url);
-        let Machine { ctx, store, sync_git } = b;
+        let Machine {
+            ctx,
+            store,
+            sync_git,
+        } = b;
         drop(store);
         fs::remove_file(&ctx.db_path).unwrap();
-        a.store.conn().execute("VACUUM INTO ?1", [ctx.db_path.to_str().unwrap()]).unwrap();
-        let b = Machine { store: Store::open(&ctx.db_path).unwrap(), ctx, sync_git };
+        a.store
+            .conn()
+            .execute("VACUUM INTO ?1", [ctx.db_path.to_str().unwrap()])
+            .unwrap();
+        let b = Machine {
+            store: Store::open(&ctx.db_path).unwrap(),
+            ctx,
+            sync_git,
+        };
 
         // The copies share a legacy manual alias. Once the turns diverge,
         // the recorded conflict must win over that alias on subsequent pulls.
@@ -1321,20 +1872,29 @@ mod tests {
         assert_eq!(observer.sync(&url).imported_events, 1);
 
         a.add("manual-main-1", 2, "accepted before failure");
-        a.store.conn().execute_batch(
-            "CREATE TRIGGER fail_cursor BEFORE UPDATE OF published_oid ON remote_state
-             WHEN NEW.published_oid IS NOT NULL BEGIN SELECT RAISE(ABORT, 'fail cursor'); END;"
-        ).unwrap();
+        a.store
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER fail_cursor BEFORE UPDATE OF published_oid ON remote_state
+             WHEN NEW.published_oid IS NOT NULL BEGIN SELECT RAISE(ABORT, 'fail cursor'); END;",
+            )
+            .unwrap();
         assert!(a.try_sync(&url).unwrap_err().contains("fail cursor"));
         assert_eq!(observer.sync(&url).imported_events, 1);
-        a.store.conn().execute_batch("DROP TRIGGER fail_cursor").unwrap();
+        a.store
+            .conn()
+            .execute_batch("DROP TRIGGER fail_cursor")
+            .unwrap();
         a.add("manual-main-1", 3, "after failure");
         assert_eq!(a.sync(&url).exported_events, 1);
         assert_eq!(observer.sync(&url).imported_events, 1);
         for m in [&a, &b, &observer] {
             m.sync(&url);
             assert_eq!(count(&m.store, "SELECT count(*) FROM events"), 5);
-            assert_eq!(count(&m.store, "SELECT count(DISTINCT content) FROM events"), 5);
+            assert_eq!(
+                count(&m.store, "SELECT count(DISTINCT content) FROM events"),
+                5
+            );
         }
         git(&url, &["fsck", "--no-reflogs"], None, LOCAL_TIMEOUT).unwrap();
         let _ = fs::remove_dir_all(&base);
@@ -1367,11 +1927,15 @@ mod tests {
         let a = Machine::new(&base, "a", &origin, "cache");
         a.add("s", 0, "private");
         assert!(a.try_sync(&url).unwrap_err().contains("own remote"));
-        assert!(git_line(&url, &["for-each-ref", "refs/rem"], None).unwrap().is_empty());
+        assert!(git_line(&url, &["for-each-ref", "refs/rem"], None)
+            .unwrap()
+            .is_empty());
         let sensitive = "https://user:secret@host.invalid/org/repo?token=secret";
         assert_eq!(display_target(sensitive), "https://host.invalid/org/repo");
-        assert_eq!(display_target("https://user:pw@host/sk-proj-1234567890abcdef1234567890/repo"),
-            "https://host/sk-proj-[REDACTED]/repo");
+        assert_eq!(
+            display_target("https://user:pw@host/sk-proj-1234567890abcdef1234567890/repo"),
+            "https://host/sk-proj-[REDACTED]/repo"
+        );
         let err = git(&url, &["ls-remote", "--", sensitive], None, Duration::ZERO).unwrap_err();
         assert!(!err.contains("secret"));
         let _ = fs::remove_dir_all(&base);
@@ -1394,7 +1958,11 @@ mod tests {
             a.add("sa", i, &format!("turn {i}"));
             a.sync(&url);
         }
-        assert!(a.chunk_count() <= COMPACT_THRESHOLD, "got {}", a.chunk_count());
+        assert!(
+            a.chunk_count() <= COMPACT_THRESHOLD,
+            "got {}",
+            a.chunk_count()
+        );
 
         let total = count(&a.store, "SELECT COUNT(*) FROM events");
         let c = Machine::new(&base, "c/app", "https://github.com/org/app", "cache-c");
@@ -1402,18 +1970,29 @@ mod tests {
 
         // Wipe A's DB and re-ingest the same transcript: nothing is uploaded twice.
         let old_replica = replica_id(&a.store).unwrap();
-        let Machine { ctx, store, sync_git } = a;
+        let Machine {
+            ctx,
+            store,
+            sync_git,
+        } = a;
         drop(store);
         for ext in ["", "-wal", "-shm"] {
             let _ = fs::remove_file(format!("{}{ext}", ctx.db_path.display()));
         }
-        let a = Machine { store: Store::open(&ctx.db_path).unwrap(), ctx, sync_git };
+        let a = Machine {
+            store: Store::open(&ctx.db_path).unwrap(),
+            ctx,
+            sync_git,
+        };
         for i in 0..5 {
             a.add("sa", i, &format!("{i} {big}"));
         }
         assert_ne!(replica_id(&a.store).unwrap(), old_replica);
         let s = a.sync(&url);
-        assert_eq!((s.imported_events as i64, s.exported_events), (total - 5, 0));
+        assert_eq!(
+            (s.imported_events as i64, s.exported_events),
+            (total - 5, 0)
+        );
         a.add("sa", 9_999, "after wipe");
         assert_eq!(a.sync(&url).exported_events, 1);
         assert_eq!(c.sync(&url).imported_events, 1);

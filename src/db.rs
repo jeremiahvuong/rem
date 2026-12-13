@@ -83,7 +83,8 @@ pub(crate) fn open_foreign(path: &Path) -> Option<Connection> {
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let c = Connection::open_with_flags(format!("file:{p}?{mode}"), flags).ok()?;
     c.busy_timeout(Duration::from_millis(500)).ok()?;
-    c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())).ok()?;
+    c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+        .ok()?;
     Some(c)
 }
 
@@ -148,15 +149,24 @@ impl<'a> EventText<'a> {
     }
 
     pub fn matching_row(
-        &self, db: &Connection, sid: &str, seq: i64, ts: i64, role: &str,
+        &self,
+        db: &Connection,
+        sid: &str,
+        seq: i64,
+        ts: i64,
+        role: &str,
     ) -> rusqlite::Result<Option<(i64, bool)>> {
         let mut stmt = db.prepare_cached(
             "SELECT id, is_remote, ts, tool_name, files_touched FROM events
              WHERE session_id = ?1 AND seq = ?2 AND role = ?3 AND content = ?4",
         )?;
         let mut rows = stmt.query(params![sid, seq, role, self.content])?;
-        let Some(row) = rows.next()? else { return Ok(None) };
-        Ok(self.matches(row, Some(ts), true)?.then_some((row.get(0)?, row.get(1)?)))
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        Ok(self
+            .matches(row, Some(ts), true)?
+            .then_some((row.get(0)?, row.get(1)?)))
     }
 
     // The SQL lookup checks role and content. Provider timestamps identify distinct
@@ -166,7 +176,8 @@ impl<'a> EventText<'a> {
         // memory so the original append-only rows remain untouched.
         let matches = |index, field: Option<&str>| -> rusqlite::Result<bool> {
             let old = row.get::<_, Option<String>>(index)?;
-            Ok(old.as_deref() == field || old.as_deref().map(redact_secrets_cow).as_deref() == field)
+            Ok(old.as_deref() == field
+                || old.as_deref().map(redact_secrets_cow).as_deref() == field)
         };
         let at = row.get::<_, i64>(2)?;
         if ts.is_some_and(|t| t != at) && (!peer || self.lossy()) {
@@ -176,8 +187,14 @@ impl<'a> EventText<'a> {
     }
 
     fn lossy(&self) -> bool {
-        [Some(self.content.as_ref()), self.tool.as_deref(), self.files.as_deref()]
-            .into_iter().flatten().any(|s| s.contains("[REDACTED]") || s.contains("[PRIVATE KEY REDACTED]"))
+        [
+            Some(self.content.as_ref()),
+            self.tool.as_deref(),
+            self.files.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|s| s.contains("[REDACTED]") || s.contains("[PRIVATE KEY REDACTED]"))
     }
 }
 
@@ -244,7 +261,10 @@ pub struct ReadOptions {
 
 impl ReadOptions {
     pub fn capped(cap: usize) -> Self {
-        Self { max_chars_per_event: Some(cap), max_bytes: None }
+        Self {
+            max_chars_per_event: Some(cap),
+            max_bytes: None,
+        }
     }
 }
 
@@ -288,8 +308,15 @@ pub(crate) struct Transcript<'a> {
 impl<'a> Transcript<'a> {
     pub fn new(store: &'a Store, path: &'a str, next_seq: i64) -> Self {
         Self {
-            store, path, file_id: None, legacy_end: 0, rollouts: None,
-            has_links: false, remaining: None, local_tail: None, next_seq,
+            store,
+            path,
+            file_id: None,
+            legacy_end: 0,
+            rollouts: None,
+            has_links: false,
+            remaining: None,
+            local_tail: None,
+            next_seq,
         }
     }
 
@@ -298,17 +325,24 @@ impl<'a> Transcript<'a> {
             return Ok(id);
         }
         let conn = self.store.conn();
-        self.has_links = conn.prepare_cached(
-            "INSERT INTO transcript_files(path) VALUES (?1) ON CONFLICT(path) DO NOTHING",
-        )?.execute([self.path])? == 0;
+        self.has_links = conn
+            .prepare_cached(
+                "INSERT INTO transcript_files(path) VALUES (?1) ON CONFLICT(path) DO NOTHING",
+            )?
+            .execute([self.path])?
+            == 0;
         // With no surviving cursors, only unlinked rows at the original ordinal
         // are candidates. Otherwise a missing file is new.
-        let (id, end) = conn.prepare_cached(
-            "SELECT id, COALESCE(
+        let (id, end) = conn
+            .prepare_cached(
+                "SELECT id, COALESCE(
                 (SELECT next_seq FROM legacy_cursors WHERE file_path = ?1),
                 CASE WHEN EXISTS (SELECT 1 FROM legacy_cursors) THEN 0 END
              ) FROM transcript_files WHERE path = ?1",
-        )?.query_row([self.path], |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?)))?;
+            )?
+            .query_row([self.path], |r| {
+                Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?))
+            })?;
         self.legacy_end = end.unwrap_or(i64::MAX);
         // Only the first full replay of a known Codex file can claim a
         // shifted legacy ordinal. Never search the already consumed prefix.
@@ -316,8 +350,11 @@ impl<'a> Transcript<'a> {
             self.rollouts = None;
         }
         if self.has_links && self.next_seq == 0 {
-            let mut stmt = conn.prepare_cached("SELECT event_id FROM transcript_events WHERE file_id = ?1")?;
-            let ids = stmt.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
+            let mut stmt =
+                conn.prepare_cached("SELECT event_id FROM transcript_events WHERE file_id = ?1")?;
+            let ids = stmt
+                .query_map([id], |r| r.get(0))?
+                .collect::<rusqlite::Result<HashSet<_>>>()?;
             self.has_links = !ids.is_empty();
             self.remaining = Some(ids);
         }
@@ -326,7 +363,11 @@ impl<'a> Transcript<'a> {
     }
 
     pub fn ingest(
-        &mut self, sid: &str, position: u64, timestamp: Option<i64>, mtime: i64,
+        &mut self,
+        sid: &str,
+        position: u64,
+        timestamp: Option<i64>,
+        mtime: i64,
         events: impl IntoIterator<Item = crate::sync::ExtractedEvent>,
     ) -> Result<usize, AppendError> {
         let mut added = 0;
@@ -338,7 +379,12 @@ impl<'a> Transcript<'a> {
     }
 
     fn ingest_part(
-        &mut self, sid: &str, position: u64, part: usize, timestamp: Option<i64>, mtime: i64,
+        &mut self,
+        sid: &str,
+        position: u64,
+        part: usize,
+        timestamp: Option<i64>,
+        mtime: i64,
         (role, tool, content, files): crate::sync::ExtractedEvent,
     ) -> Result<usize, AppendError> {
         let file = self.file_id()?;
@@ -347,14 +393,25 @@ impl<'a> Transcript<'a> {
         let ts = timestamp.unwrap_or(mtime);
         let text = EventText::new(tool.as_deref(), &content, files.as_deref());
         if self.local_tail.as_ref().is_none_or(|(id, _)| id != sid) {
-            self.local_tail = self.store.next_event_seq(sid)?.map(|next| (sid.to_owned(), next));
+            self.local_tail = self
+                .store
+                .next_event_seq(sid)?
+                .map(|next| (sid.to_owned(), next));
         }
         // A pre-v6 mixed session may have a peer turn even though we own its ID.
         let occupied = self.local_tail.as_ref().is_none_or(|(_, next)| seq < *next);
-        let fork = self.local_tail.is_none() || (occupied && db.prepare_cached(
-            "SELECT 1 FROM events WHERE session_id = ?1 AND seq = ?2 AND is_remote",
-        )?.exists(params![sid, seq])?);
-        let local = if fork { Some(self.store.local_fork(sid)?) } else { None };
+        let fork = self.local_tail.is_none()
+            || (occupied
+                && db
+                    .prepare_cached(
+                        "SELECT 1 FROM events WHERE session_id = ?1 AND seq = ?2 AND is_remote",
+                    )?
+                    .exists(params![sid, seq])?);
+        let local = if fork {
+            Some(self.store.local_fork(sid)?)
+        } else {
+            None
+        };
         let target = local.as_deref().unwrap_or(sid);
         let mut conflict = false;
         if self.has_links {
@@ -383,10 +440,24 @@ impl<'a> Transcript<'a> {
                  WHERE session_id IN (?5, ?8)",
             )?;
             let replay_ts = self.remaining.as_ref().and(timestamp);
-            let mut rows = stmt.query(params![file, part, seq, position, sid, role, text.content, target, replay_ts])?;
+            let mut rows = stmt.query(params![
+                file,
+                part,
+                seq,
+                position,
+                sid,
+                role,
+                text.content,
+                target,
+                replay_ts
+            ])?;
             while let Some(row) = rows.next()? {
                 let id = row.get(0)?;
-                if self.remaining.as_ref().is_some_and(|ids| !ids.contains(&id)) {
+                if self
+                    .remaining
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(&id))
+                {
                     continue;
                 }
                 let remote = row.get::<_, bool>(1)?;
@@ -417,10 +488,19 @@ impl<'a> Transcript<'a> {
                  WHERE e.session_id IN (?1, ?2) AND e.seq = ?3 AND x.event_id IS NULL
                    AND (e.is_remote OR ?4)",
             )?;
-            let mut rows = stmt.query(params![sid, target, seq, seq < self.legacy_end, role, text.content])?;
+            let mut rows = stmt.query(params![
+                sid,
+                target,
+                seq,
+                seq < self.legacy_end,
+                role,
+                text.content
+            ])?;
             while let Some(row) = rows.next()? {
                 let remote = row.get::<_, bool>(1)?;
-                if row.get::<_, bool>(5)? && text.matches(row, if remote { Some(ts) } else { timestamp }, remote)? {
+                if row.get::<_, bool>(5)?
+                    && text.matches(row, if remote { Some(ts) } else { timestamp }, remote)?
+                {
                     existing = Some(row.get(0)?);
                 } else if fork && !remote {
                     conflict = true;
@@ -429,7 +509,8 @@ impl<'a> Transcript<'a> {
         }
         if conflict && existing.is_none() {
             return Err(AppendError::Conflict(format!(
-                "unresolved local turn conflict in {} at {seq}", redact_secrets_cow(target)
+                "unresolved local turn conflict in {} at {seq}",
+                redact_secrets_cow(target)
             )));
         }
         if existing.is_none() && !fork && part == 0 {
@@ -458,14 +539,18 @@ impl<'a> Transcript<'a> {
                     *next += 1;
                     slot
                 }
-                _ => self.store.next_event_seq(target)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?,
+                _ => self
+                    .store
+                    .next_event_seq(target)?
+                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?,
             };
             self.store.append_content(target, slot, ts, &role, &text)?
         };
         db.prepare_cached(
             "INSERT INTO transcript_events(event_id, file_id, position, part, ordinal)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-        )?.execute(params![id, file, position, part, seq])?;
+        )?
+        .execute(params![id, file, position, part, seq])?;
         Ok(usize::from(existing.is_none()))
     }
 
@@ -474,7 +559,12 @@ impl<'a> Transcript<'a> {
     // and reject any ordinal another saved file could own. A note occupying
     // the expected slot can mean a repeated turn was previously skipped.
     fn shifted_legacy_codex(
-        &self, rollouts: &crate::sync::LegacyRollouts, sid: &str, ts: i64, role: &str, text: &EventText<'_>,
+        &self,
+        rollouts: &crate::sync::LegacyRollouts,
+        sid: &str,
+        ts: i64,
+        role: &str,
+        text: &EventText<'_>,
     ) -> rusqlite::Result<Option<i64>> {
         let mut stmt = self.store.conn().prepare_cached(
             "SELECT e.id, e.is_remote, e.ts, e.tool_name, e.files_touched, e.seq
@@ -486,8 +576,17 @@ impl<'a> Transcript<'a> {
                AND NOT EXISTS (SELECT 1 FROM events WHERE session_id = ?1 AND seq = ?6
                                AND role IN ('handoff','decision','note'))",
         )?;
-        let mut rows = stmt.query(params![sid, ts, role, text.content, self.legacy_end, self.next_seq])?;
-        let Some(row) = rows.next()? else { return Ok(None) };
+        let mut rows = stmt.query(params![
+            sid,
+            ts,
+            role,
+            text.content,
+            self.legacy_end,
+            self.next_seq
+        ])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
         let id = row.get(0)?;
         let seq = row.get::<_, i64>(5)?;
         if !text.matches(row, Some(ts), false)? || rows.next()?.is_some() {
@@ -563,26 +662,40 @@ impl Store {
     fn init_schema(&self) -> Result<(), String> {
         const POSITION_INDEX: &str =
             "CREATE INDEX IF NOT EXISTS idx_transcript_position ON transcript_events(file_id, position, part)";
-        let ver: i64 = self.conn.pragma_query_value(None, "user_version", |r| r.get(0))
+        let ver: i64 = self
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(|e| format!("failed to read schema version: {e}"))?;
         // The first v7 build indexed only the pre-ordinal links.
-        if ver == 7 && self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_index_list('transcript_events')
+        if ver == 7
+            && self
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_index_list('transcript_events')
                            WHERE name = 'idx_transcript_position' AND partial)",
-            [], |r| r.get::<_, bool>(0),
-        ).map_err(|e| e.to_string())? {
-            self.conn.execute_batch(&format!(
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(|e| e.to_string())?
+        {
+            self.conn
+                .execute_batch(&format!(
                 "BEGIN IMMEDIATE; DROP INDEX idx_transcript_position; {POSITION_INDEX}; COMMIT;"
-            )).map_err(|e| format!("upgrading transcript position index failed: {e}"))?;
+            ))
+                .map_err(|e| format!("upgrading transcript position index failed: {e}"))?;
         }
         if ver >= SCHEMA_VERSION {
             return Ok(());
         }
 
-        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| format!("failed to start schema migration: {e}"))?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(|e| format!("failed to start schema migration: {e}"))?;
         // A concurrent opener may have finished the upgrade while we waited for the lock.
-        let ver: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))
+        let ver: i64 = tx
+            .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(|e| e.to_string())?;
         if ver >= SCHEMA_VERSION {
             return Ok(());
@@ -592,7 +705,7 @@ impl Store {
             [], |r| r.get(0),
         ).map_err(|e| e.to_string())?;
         tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS sessions (
+            "CREATE TABLE IF NOT EXISTS sessions (
                     session_id   TEXT PRIMARY KEY,
                     thread_id    TEXT,
                     agent        TEXT NOT NULL,
@@ -723,8 +836,8 @@ impl Store {
                     ref_oid       TEXT,
                     synced_at     INTEGER NOT NULL DEFAULT 0
                 );",
-            )
-            .map_err(|e| format!("failed to initialize schema: {e}"))?;
+        )
+        .map_err(|e| format!("failed to initialize schema: {e}"))?;
 
         // The initial v4 schema had no replica_id. Check columns inside the migration
         // transaction so simultaneous opens and interrupted upgrades are safe.
@@ -791,7 +904,8 @@ impl Store {
             tx.execute(
                 "INSERT INTO legacy_cursors SELECT file_path, MAX(next_seq, 0) FROM ingest_cursors",
                 [],
-            ).map_err(|e| format!("saving legacy cursors failed: {e}"))?;
+            )
+            .map_err(|e| format!("saving legacy cursors failed: {e}"))?;
             self.link_unowned_notes()?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -837,7 +951,11 @@ impl Store {
     ) -> Result<(), String> {
         let thread_id = thread_id.map(str::trim).filter(|s| !s.is_empty());
         let redacted_title = title.map(redact_secrets_cow);
-        let custom_flag: i64 = if overwrite_title && redacted_title.is_some() { 1 } else { 0 };
+        let custom_flag: i64 = if overwrite_title && redacted_title.is_some() {
+            1
+        } else {
+            0
+        };
         let mut stmt = self
             .conn
             .prepare_cached(
@@ -855,18 +973,20 @@ impl Store {
                  WHERE sessions.machine_id IS NULL",
             )
             .map_err(|e| format!("upsert_session prepare failed: {e}"))?;
-        let mut apply = |id: &str| stmt.execute(params![
-            id,
-            thread_id,
-            agent,
-            branch,
-            git_sha,
-            ts,
-            redacted_title.as_deref(),
-            overwrite_title,
-            custom_flag
-        ])
-        .map_err(|e| format!("upsert_session failed: {e}"));
+        let mut apply = |id: &str| {
+            stmt.execute(params![
+                id,
+                thread_id,
+                agent,
+                branch,
+                git_sha,
+                ts,
+                redacted_title.as_deref(),
+                overwrite_title,
+                custom_flag
+            ])
+            .map_err(|e| format!("upsert_session failed: {e}"))
+        };
         if apply(session_id)? == 0 && apply(&self.local_fork(session_id)?)? == 0 {
             return Err(format!("local fork of {session_id} belongs to a peer"));
         }
@@ -877,14 +997,19 @@ impl Store {
     // Keep the local fork stable even if the database changes publishing ID.
     fn local_fork(&self, sid: &str) -> Result<String, String> {
         let err = |e: rusqlite::Error| format!("failed to resolve local fork: {e}");
-        let suffix = self.conn.prepare_cached("SELECT legacy_suffix FROM remote_state WHERE id = 1")
+        let suffix = self
+            .conn
+            .prepare_cached("SELECT legacy_suffix FROM remote_state WHERE id = 1")
             .and_then(|mut s| s.query_row([], |r| r.get::<_, String>(0)))
             .map_err(err)?;
         // A copied database may have inherited the same suffix as a peer.
         // Skip peer-owned IDs in a stable order and reuse our fork on replay.
-        let mut peer = self.conn.prepare_cached(
-            "SELECT 1 FROM sessions WHERE session_id = ?1 AND machine_id IS NOT NULL",
-        ).map_err(err)?;
+        let mut peer = self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM sessions WHERE session_id = ?1 AND machine_id IS NOT NULL",
+            )
+            .map_err(err)?;
         let mut n = u32::from_str_radix(&suffix, 16).map_err(|_| "invalid replica suffix")?;
         loop {
             let id = format!("{sid}:local:{n:08x}");
@@ -962,8 +1087,19 @@ impl Store {
         files_touched: Option<&str>,
     ) -> Result<i64, AppendError> {
         if let Some(ordinal) = seq {
-            let event = (role.into(), tool_name.map(String::from), raw_content.into(), files_touched.map(String::from));
-            Transcript::new(self, session_id, ordinal).ingest(session_id, ordinal as u64, Some(ts), ts, [event])?;
+            let event = (
+                role.into(),
+                tool_name.map(String::from),
+                raw_content.into(),
+                files_touched.map(String::from),
+            );
+            Transcript::new(self, session_id, ordinal).ingest(
+                session_id,
+                ordinal as u64,
+                Some(ts),
+                ts,
+                [event],
+            )?;
             Ok(ordinal)
         } else {
             let text = EventText::new(tool_name, raw_content, files_touched);
@@ -975,20 +1111,36 @@ impl Store {
 
     // Only allocate in sessions owned locally, after acquiring the write lock.
     fn next_event_seq(&self, sid: &str) -> rusqlite::Result<Option<i64>> {
-        self.conn.prepare_cached(
-            "SELECT (SELECT COALESCE(MAX(seq) + 1, 0) FROM events WHERE session_id = ?1)
+        self.conn
+            .prepare_cached(
+                "SELECT (SELECT COALESCE(MAX(seq) + 1, 0) FROM events WHERE session_id = ?1)
              FROM sessions WHERE session_id = ?1 AND machine_id IS NULL",
-        )?.query_row([sid], |r| r.get(0)).optional()
+            )?
+            .query_row([sid], |r| r.get(0))
+            .optional()
     }
 
     fn append_content(
-        &self, sid: &str, seq: i64, ts: i64, role: &str, text: &EventText<'_>,
+        &self,
+        sid: &str,
+        seq: i64,
+        ts: i64,
+        role: &str,
+        text: &EventText<'_>,
     ) -> rusqlite::Result<i64> {
         let mut stmt = self.conn.prepare_cached(
             "INSERT INTO events (session_id, seq, ts, role, tool_name, content, files_touched)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
-        stmt.insert(params![sid, seq, ts, role, text.tool, text.content, text.files])
+        stmt.insert(params![
+            sid,
+            seq,
+            ts,
+            role,
+            text.tool,
+            text.content,
+            text.files
+        ])
     }
 
     /// Atomically validate thread ownership, upsert a manual session, and append a manual event.
@@ -1011,13 +1163,21 @@ impl Store {
         if !is_manual_session_id(session_id) {
             return Err("manual notes require a reserved session ID".into());
         }
-        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| format!("begin manual append tx failed: {e}"))?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(|e| format!("begin manual append tx failed: {e}"))?;
         // The peer may already own the canonical manual ID. Keep our copy
         // writable and stable across replica changes, just as for a transcript.
-        let peer_owned = |sid: &str| self.conn.prepare_cached(
-            "SELECT 1 FROM sessions WHERE session_id = ?1 AND machine_id IS NOT NULL",
-        ).and_then(|mut stmt| stmt.exists([sid])).map_err(|e| e.to_string());
+        let peer_owned = |sid: &str| {
+            self.conn
+                .prepare_cached(
+                    "SELECT 1 FROM sessions WHERE session_id = ?1 AND machine_id IS NOT NULL",
+                )
+                .and_then(|mut stmt| stmt.exists([sid]))
+                .map_err(|e| e.to_string())
+        };
         let writable;
         let session_id = if peer_owned(session_id)? {
             writable = self.local_fork(session_id)?;
@@ -1043,7 +1203,8 @@ impl Store {
             Some(t.to_owned())
         } else if let Some(parent) = parent_session_id {
             if peer_owned(parent)? {
-                self.session_thread_id(&self.local_fork(parent)?)?.or(self.session_thread_id(parent)?)
+                self.session_thread_id(&self.local_fork(parent)?)?
+                    .or(self.session_thread_id(parent)?)
             } else {
                 self.session_thread_id(parent)?
             }
@@ -1075,7 +1236,9 @@ impl Store {
             }
         }
         let text = EventText::new(None, raw_content, files_touched);
-        let seq = self.next_event_seq(session_id).map_err(|e| e.to_string())?
+        let seq = self
+            .next_event_seq(session_id)
+            .map_err(|e| e.to_string())?
             .ok_or("manual session is not writable")?;
         self.append_content(session_id, seq, ts, role, &text)
             .map_err(|e| format!("append manual event failed: {e}"))?;
@@ -1158,7 +1321,15 @@ impl Store {
         let limit = limit.clamp(1, 100);
         let file_like = file.map(|f| format!("%{f}%"));
         let run = |q: &str| {
-            self.run_fts_query(q, branch, role, file_like.as_deref(), since_ms, exclude_session, limit)
+            self.run_fts_query(
+                q,
+                branch,
+                role,
+                file_like.as_deref(),
+                since_ms,
+                exclude_session,
+                limit,
+            )
         };
 
         let hits = run(query)
@@ -1242,7 +1413,15 @@ impl Store {
 
         let rows = stmt
             .query_map(
-                params![fts_query, branch, role, file_like, since_ms, limit, exclude_session],
+                params![
+                    fts_query,
+                    branch,
+                    role,
+                    file_like,
+                    since_ms,
+                    limit,
+                    exclude_session
+                ],
                 |r| {
                     Ok(SearchHit {
                         session_id: r.get(0)?,
@@ -1281,7 +1460,11 @@ impl Store {
         opts: ReadOptions,
         roles: &[&str],
     ) -> Result<ReadPage, String> {
-        let limit = if end_seq.is_some() { 200 } else { DEFAULT_READ_EVENTS };
+        let limit = if end_seq.is_some() {
+            200
+        } else {
+            DEFAULT_READ_EVENTS
+        };
         let mut stmt = self
             .conn
             .prepare_cached(
@@ -1328,7 +1511,9 @@ impl Store {
             .map_err(|e| format!("read_thread prepare failed: {e}"))?;
         let body = self
             .conn
-            .prepare_cached("SELECT role, tool_name, content, files_touched FROM events WHERE id = ?1")
+            .prepare_cached(
+                "SELECT role, tool_name, content, files_touched FROM events WHERE id = ?1",
+            )
             .map_err(|e| format!("read_thread prepare failed: {e}"))?;
         let params = params![thread_id, limit + 1, offset, roles_csv(roles)];
         let mut page = collect_events(&mut stmt, params, limit as usize, opts, Some(body))?;
@@ -1388,7 +1573,9 @@ fn collect_events(
     opts: ReadOptions,
     mut body: Option<rusqlite::CachedStatement<'_>>,
 ) -> Result<ReadPage, String> {
-    let mut rows = stmt.query(params).map_err(|e| format!("read query failed: {e}"))?;
+    let mut rows = stmt
+        .query(params)
+        .map_err(|e| format!("read query failed: {e}"))?;
     let row_error = |e| format!("read row error: {e}");
     let mut page = ReadPage::default();
     let mut used = 0;
@@ -1398,8 +1585,11 @@ fn collect_events(
             break;
         }
         let (id, session_id, seq, ts) = r.try_into().map_err(row_error)?;
-        let (role, tool_name, mut content, files_touched): (String, _, String, _) = match &mut body {
-            Some(stmt) => stmt.query_row([id], |row| row.try_into()).map_err(row_error)?,
+        let (role, tool_name, mut content, files_touched): (String, _, String, _) = match &mut body
+        {
+            Some(stmt) => stmt
+                .query_row([id], |row| row.try_into())
+                .map_err(row_error)?,
             None => (
                 r.get(4).map_err(row_error)?,
                 r.get(5).map_err(row_error)?,
@@ -1415,7 +1605,16 @@ fn collect_events(
         if cap > 0 && content.len() > cap {
             content = truncate_utf8(&content, cap);
         }
-        let event = EventRecord { id, session_id, seq, ts, role, tool_name, content, files_touched };
+        let event = EventRecord {
+            id,
+            session_id,
+            seq,
+            ts,
+            role,
+            tool_name,
+            content,
+            files_touched,
+        };
         if let Some(budget) = opts.max_bytes {
             used += serialized_json_len(&event)? + usize::from(!page.events.is_empty());
             if used > budget {
@@ -1535,7 +1734,9 @@ fn open_read_only_conn(db_path: &Path) -> Result<Connection, String> {
 
     // SQLite can apply PRAGMAs during prepare, even under EXPLAIN.
     conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
-        AuthAction::Select | AuthAction::Read { .. } | AuthAction::Recursive => Authorization::Allow,
+        AuthAction::Select | AuthAction::Read { .. } | AuthAction::Recursive => {
+            Authorization::Allow
+        }
         AuthAction::Function { function_name }
             if !function_name.eq_ignore_ascii_case("load_extension")
                 && !function_name.eq_ignore_ascii_case("fts3_tokenizer") =>
@@ -1599,7 +1800,9 @@ fn collect_query_rows(conn: &Connection, sql: &str, cap: usize) -> Result<QueryR
                 ValueRef::Null => Value::Null,
                 ValueRef::Integer(n) => Value::from(n),
                 ValueRef::Real(f) => Value::from(f),
-                ValueRef::Text(bytes) => Value::String(truncate_utf8(&String::from_utf8_lossy(bytes), 8192)),
+                ValueRef::Text(bytes) => {
+                    Value::String(truncate_utf8(&String::from_utf8_lossy(bytes), 8192))
+                }
                 ValueRef::Blob(bytes) => Value::String(format!("<blob {} bytes>", bytes.len())),
             };
             obj.insert(name.clone(), val);
@@ -1665,10 +1868,13 @@ fn already_truncated(s: &str) -> bool {
     if s.len() > MAX_EVENT_CHARS + 48 {
         return false;
     }
-    s.rsplit_once("\n...[truncated ").is_some_and(|(body, rest)| {
-        (MAX_EVENT_CHARS - 3..=MAX_EVENT_CHARS).contains(&body.len())
-            && rest.strip_suffix(" bytes]").is_some_and(|n| n.parse::<usize>().is_ok())
-    })
+    s.rsplit_once("\n...[truncated ")
+        .is_some_and(|(body, rest)| {
+            (MAX_EVENT_CHARS - 3..=MAX_EVENT_CHARS).contains(&body.len())
+                && rest
+                    .strip_suffix(" bytes]")
+                    .is_some_and(|n| n.parse::<usize>().is_ok())
+        })
 }
 
 pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -1852,36 +2058,57 @@ mod tests {
 
     #[test]
     fn legacy_sync_state_gets_a_stable_replica_id_and_drops_sensitive_errors() {
-        let path = env::temp_dir().join(format!("rem-legacy-{}-{}.db", std::process::id(), now_ms()));
-        Connection::open(&path).unwrap().execute_batch(
-            "CREATE TABLE remote_state (
+        let path =
+            env::temp_dir().join(format!("rem-legacy-{}-{}.db", std::process::id(), now_ms()));
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE remote_state (
                 id INTEGER PRIMARY KEY, project_key TEXT, last_exported_id INTEGER DEFAULT 0,
                 export_seq INTEGER DEFAULT 0, meta_hash TEXT, last_error TEXT
              );
              INSERT INTO remote_state (id, last_error) VALUES (1, 'legacy credentials');
-             PRAGMA user_version = 4;"
-        ).unwrap();
+             PRAGMA user_version = 4;",
+            )
+            .unwrap();
         let store = Store::open(&path).unwrap();
         let id = crate::remote::replica_id(&store).unwrap();
         assert_eq!(id.len(), 16);
-        assert!(store.conn().query_row("SELECT last_error IS NULL FROM remote_state", [], |r| r.get::<_, bool>(0)).unwrap());
+        assert!(store
+            .conn()
+            .query_row("SELECT last_error IS NULL FROM remote_state", [], |r| r
+                .get::<_, bool>(0))
+            .unwrap());
         drop(store);
-        assert_eq!(id, crate::remote::replica_id(&Store::open(&path).unwrap()).unwrap());
+        assert_eq!(
+            id,
+            crate::remote::replica_id(&Store::open(&path).unwrap()).unwrap()
+        );
         let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn legacy_peer_turn_in_a_local_session_does_not_swallow_the_next_local_turn() {
         let store = Store::open(Path::new(":memory:")).unwrap();
-        store.upsert_session("s", Some("t"), "codex", None, None, 1, None, false).unwrap();
-        store.conn().execute_batch(
-            "INSERT INTO events(session_id, seq, ts, role, content, is_remote)
-             VALUES ('s', 1, 1, 'user', 'other machine', 1);"
-        ).unwrap();
+        store
+            .upsert_session("s", Some("t"), "codex", None, None, 1, None, false)
+            .unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "INSERT INTO events(session_id, seq, ts, role, content, is_remote)
+             VALUES ('s', 1, 1, 'user', 'other machine', 1);",
+            )
+            .unwrap();
         for _ in 0..2 {
-            store.append_event("s", Some(1), 2, "user", None, "this machine", None).unwrap();
+            store
+                .append_event("s", Some(1), 2, "user", None, "this machine", None)
+                .unwrap();
         }
-        let turns = store.read_thread("t", 0, None, ReadOptions::capped(0), &[]).unwrap().events;
+        let turns = store
+            .read_thread("t", 0, None, ReadOptions::capped(0), &[])
+            .unwrap()
+            .events;
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].content, "other machine");
         assert_eq!(turns[1].content, "this machine");
@@ -1897,19 +2124,37 @@ mod tests {
              INSERT INTO events(session_id, seq, ts, role, content, is_remote)
              VALUES ('s', 0, 1, 'user', 'opening', 1), ('s:local:ffffffff', 1, 2, 'user', 'original', 1);"
         ).unwrap();
-        store.upsert_session("s", Some("local"), "codex", None, None, 2, None, false).unwrap();
-        store.append_event("s", Some(0), 1, "user", None, "opening", None).unwrap();
-        assert_eq!(store.list_sessions(None, None, None, None, 10).unwrap().len(), 2);
+        store
+            .upsert_session("s", Some("local"), "codex", None, None, 2, None, false)
+            .unwrap();
+        store
+            .append_event("s", Some(0), 1, "user", None, "opening", None)
+            .unwrap();
+        assert_eq!(
+            store
+                .list_sessions(None, None, None, None, 10)
+                .unwrap()
+                .len(),
+            2
+        );
         for _ in 0..2 {
-            store.append_event("s", Some(1), 2, "user", None, "copied", None).unwrap();
+            store
+                .append_event("s", Some(1), 2, "user", None, "copied", None)
+                .unwrap();
         }
-        let sessions = store.list_sessions(None, None, Some("local"), None, 10).unwrap();
+        let sessions = store
+            .list_sessions(None, None, Some("local"), None, 10)
+            .unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].event_count, 1);
         assert!(sessions[0].machine.is_none());
         // The caller's resolved fork moved past an occupied suffix. Only our
         // own fork should be excluded, not the other copy's matching prefix.
-        let search = |q| store.search(q, None, None, None, None, Some("s"), 10).unwrap();
+        let search = |q| {
+            store
+                .search(q, None, None, None, None, Some("s"), 10)
+                .unwrap()
+        };
         assert!(search("copied").is_empty());
         assert_eq!(search("original")[0].session_id, "s:local:ffffffff");
     }
@@ -1930,14 +2175,22 @@ mod tests {
         ).unwrap();
         assert!(open_existing_verified(&ctx).is_err());
         let store = open_or_init_verified(&ctx).unwrap();
-        assert!(store.conn().query_row("SELECT is_remote FROM adopted_threads", [], |r| r.get::<_, bool>(0)).unwrap());
+        assert!(store
+            .conn()
+            .query_row("SELECT is_remote FROM adopted_threads", [], |r| r
+                .get::<_, bool>(0))
+            .unwrap());
         assert!(open_existing_verified(&ctx).is_ok());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn migration_failure_rolls_back_new_columns_and_schema_version() {
-        let path = env::temp_dir().join(format!("rem-migration-{}-{}.db", std::process::id(), now_ms()));
+        let path = env::temp_dir().join(format!(
+            "rem-migration-{}-{}.db",
+            std::process::id(),
+            now_ms()
+        ));
         let conn = Connection::open(&path).unwrap();
         // Reject the final update after the ALTER TABLE statements succeeded.
         conn.execute_batch(
@@ -1945,10 +2198,18 @@ mod tests {
              INSERT INTO remote_state VALUES (1, 'previous');
              CREATE TRIGGER reject_upgrade BEFORE UPDATE ON remote_state
              BEGIN SELECT RAISE(ABORT, 'blocked migration'); END;
-             PRAGMA user_version = 4;"
-        ).unwrap();
-        assert!(Store::open(&path).err().unwrap().contains("blocked migration"));
-        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+        assert!(Store::open(&path)
+            .err()
+            .unwrap()
+            .contains("blocked migration"));
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
         assert!(conn.prepare("SELECT replica_id FROM remote_state").is_err());
         drop(conn);
         let _ = std::fs::remove_file(path);
@@ -2042,7 +2303,9 @@ mod tests {
             .events;
         assert_eq!(events.len(), 2);
 
-        let res = store.query_read_only("SELECT COUNT(*) AS n FROM events", 10).unwrap();
+        let res = store
+            .query_read_only("SELECT COUNT(*) AS n FROM events", 10)
+            .unwrap();
         assert_eq!(res.rows[0]["n"], 2);
         assert!(!res.truncated);
         assert!(store.query_read_only("DELETE FROM events", 10).is_err());
@@ -2171,10 +2434,17 @@ mod tests {
     fn query_timeout_aborts_runaway_sql() {
         let dir = env::temp_dir().join(format!("rem-timeout-{}", now_ms()));
         let mut store = Store::open(&dir.join("rem.db")).unwrap();
-        let sql = "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c) SELECT COUNT(*) FROM c";
-        assert!(store.query_read_only(sql, 10).unwrap_err().contains("interrupted"));
+        let sql =
+            "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c) SELECT COUNT(*) FROM c";
+        assert!(store
+            .query_read_only(sql, 10)
+            .unwrap_err()
+            .contains("interrupted"));
         // The cached connection remains usable after the interrupt.
-        assert_eq!(store.query_read_only("SELECT 1 AS n", 1).unwrap().rows[0]["n"], 1);
+        assert_eq!(
+            store.query_read_only("SELECT 1 AS n", 1).unwrap().rows[0]["n"],
+            1
+        );
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2183,8 +2453,12 @@ mod tests {
     fn read_only_authorizer_blocks_side_effects_and_allows_fts_and_introspection() {
         let dir = env::temp_dir().join(format!("rem-auth-{}", now_ms()));
         let mut store = Store::open(&dir.join("rem.db")).unwrap();
-        store.upsert_session("s", None, "codex", None, None, 0, None, false).unwrap();
-        store.append_event("s", None, 1, "user", None, "test authorizer", None).unwrap();
+        store
+            .upsert_session("s", None, "codex", None, None, 0, None, false)
+            .unwrap();
+        store
+            .append_event("s", None, 1, "user", None, "test authorizer", None)
+            .unwrap();
 
         // FTS5 needs PRAGMA main.data_version on first use of the cached connection.
         let sql = "SELECT snippet(events_fts, 0, '[', ']', '...', 10) AS snip,
@@ -2195,7 +2469,9 @@ mod tests {
         assert_eq!(fts.rows[0]["hl"], "test <authorizer>");
 
         let heap_limit = |s: &Store| {
-            s.conn().query_row("PRAGMA hard_heap_limit", [], |r| r.get::<_, i64>(0)).unwrap()
+            s.conn()
+                .query_row("PRAGMA hard_heap_limit", [], |r| r.get::<_, i64>(0))
+                .unwrap()
         };
         let before = heap_limit(&store);
         let target = dir.join("vacuum.db");
@@ -2227,10 +2503,17 @@ mod tests {
         assert!(!target.exists());
 
         // Trailing statements are ignored. Neither global nor connection settings changed.
-        let sql = "SELECT 1 AS n; PRAGMA hard_heap_limit = 1000000000000; PRAGMA case_sensitive_like = 1";
+        let sql =
+            "SELECT 1 AS n; PRAGMA hard_heap_limit = 1000000000000; PRAGMA case_sensitive_like = 1";
         assert_eq!(store.query_read_only(sql, 1).unwrap().rows[0]["n"], 1);
         assert_eq!(heap_limit(&store), before);
-        assert_eq!(store.query_read_only("SELECT 'a' LIKE 'A' AS ci", 1).unwrap().rows[0]["ci"], 1);
+        assert_eq!(
+            store
+                .query_read_only("SELECT 'a' LIKE 'A' AS ci", 1)
+                .unwrap()
+                .rows[0]["ci"],
+            1
+        );
 
         for sql in [
             "/* comment */ SELECT row_number() OVER () FROM events",
@@ -2257,8 +2540,14 @@ mod tests {
         for (sql, reason) in [
             ("SELECT zeroblob(5000000)", "too big"),
             (&format!("SELECT '{}'", "x".repeat(70_000)), "too long"),
-            (&format!("SELECT {}", ["1"; 65].join(",")), "too many columns"),
-            (&format!("SELECT 'a' LIKE '{}'", "a".repeat(5_000)), "pattern too complex"),
+            (
+                &format!("SELECT {}", ["1"; 65].join(",")),
+                "too many columns",
+            ),
+            (
+                &format!("SELECT 'a' LIKE '{}'", "a".repeat(5_000)),
+                "pattern too complex",
+            ),
         ] {
             let err = store.query_read_only(sql, 10).unwrap_err();
             assert!(err.contains(reason), "expected {reason}, got {err}");
@@ -2427,7 +2716,10 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].role, "decision");
-        assert_eq!(hits[1].tool_name.as_deref(), Some("mcp__memory__create_entities"));
+        assert_eq!(
+            hits[1].tool_name.as_deref(),
+            Some("mcp__memory__create_entities")
+        );
 
         // Escaping a hyphenated token keeps explicit boolean operators intact.
         let none = store
@@ -2528,8 +2820,14 @@ mod tests {
             ids.sort();
             ids
         };
-        assert_eq!(ids(None), ["live", "live:local:ordinary", "live:subagent:a", "older"]);
-        assert_eq!(ids(Some("live")), ["live:local:ordinary", "live:subagent:a", "older"]);
+        assert_eq!(
+            ids(None),
+            ["live", "live:local:ordinary", "live:subagent:a", "older"]
+        );
+        assert_eq!(
+            ids(Some("live")),
+            ["live:local:ordinary", "live:subagent:a", "older"]
+        );
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
@@ -2556,9 +2854,16 @@ mod tests {
             .unwrap();
 
         // Bare/misplaced boolean operators fall back to literal matching instead of throwing an FTS5 error.
-        assert!(store.search("NOT NULL", None, None, None, None, None, 10).is_ok());
-        assert!(store.search("foo AND", None, None, None, None, None, 10).is_ok());
-        assert!(store.search("   ", None, None, None, None, None, 10).unwrap().is_empty());
+        assert!(store
+            .search("NOT NULL", None, None, None, None, None, 10)
+            .is_ok());
+        assert!(store
+            .search("foo AND", None, None, None, None, None, 10)
+            .is_ok());
+        assert!(store
+            .search("   ", None, None, None, None, None, 10)
+            .unwrap()
+            .is_empty());
 
         // Non-verbatim word ("disable") fails strict AND and falls back to OR.
         let hits = store
@@ -2584,33 +2889,57 @@ mod tests {
     fn ordinary_upserts_preserve_thread_mapping() {
         let store = Store::in_memory();
         let upsert = |thread, agent| {
-            store.upsert_session("s", Some(thread), agent, None, None, 1, None, false).unwrap();
-            store.conn().query_row("SELECT thread_id FROM sessions", [], |r| r.get::<_, Option<String>>(0)).unwrap()
+            store
+                .upsert_session("s", Some(thread), agent, None, None, 1, None, false)
+                .unwrap();
+            store
+                .conn()
+                .query_row("SELECT thread_id FROM sessions", [], |r| {
+                    r.get::<_, Option<String>>(0)
+                })
+                .unwrap()
         };
         assert_eq!(upsert("   ", "codex"), None);
         assert_eq!(upsert("initial", "codex").as_deref(), Some("initial"));
-        store.conn().execute("UPDATE sessions SET thread_id = 'side'", []).unwrap();
+        store
+            .conn()
+            .execute("UPDATE sessions SET thread_id = 'side'", [])
+            .unwrap();
         assert_eq!(upsert("handoff", "codex").as_deref(), Some("side"));
         assert_eq!(upsert("manual", "agent").as_deref(), Some("side"));
-        store.conn().execute("UPDATE sessions SET thread_id = ''", []).unwrap();
+        store
+            .conn()
+            .execute("UPDATE sessions SET thread_id = ''", [])
+            .unwrap();
         assert_eq!(upsert("filled", "codex").as_deref(), Some("filled"));
     }
 
     #[test]
     fn replay_keeps_repeated_turns_when_ordinals_or_headers_move() {
         let store = Store::in_memory();
-        store.upsert_session("s", None, "codex", None, None, 1, None, false).unwrap();
+        store
+            .upsert_session("s", None, "codex", None, None, 1, None, false)
+            .unwrap();
         let replay = |lines: &[(u64, &str)]| {
             let mut source = Transcript::new(&store, "log", 0);
-            lines.iter().map(|&(pos, text)| {
-                let event = ("user".into(), None, text.into(), None);
-                source.ingest("s", pos, None, 1, [event]).unwrap()
-            }).sum::<usize>()
+            lines
+                .iter()
+                .map(|&(pos, text)| {
+                    let event = ("user".into(), None, text.into(), None);
+                    source.ingest("s", pos, None, 1, [event]).unwrap()
+                })
+                .sum::<usize>()
         };
         assert_eq!(replay(&[(100, "B"), (200, "B")]), 2);
         // Mix a pre-ordinal position link with a v7 link. The newly emitted
         // first line shifts both ordinals, then a larger header moves offsets.
-        store.conn().execute("UPDATE transcript_events SET ordinal = NULL WHERE position = 100", []).unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE transcript_events SET ordinal = NULL WHERE position = 100",
+                [],
+            )
+            .unwrap();
         assert_eq!(replay(&[(0, "A"), (100, "B"), (200, "B")]), 1);
         assert_eq!(replay(&[(100, "A"), (200, "B"), (300, "B")]), 0);
         assert_eq!(replay(&[(200, "B"), (300, "B")]), 0);
@@ -2622,12 +2951,19 @@ mod tests {
     #[test]
     fn replay_never_reuses_a_timestamp_match_or_crosses_parts() {
         let store = Store::in_memory();
-        store.upsert_session("s", None, "claude-code", None, None, 1, None, false).unwrap();
+        store
+            .upsert_session("s", None, "claude-code", None, None, 1, None, false)
+            .unwrap();
         let line = |source: &mut Transcript, pos, texts: &[&str]| {
-            let parts = texts.iter().map(|text| ("user".into(), None, text.to_string(), None));
+            let parts = texts
+                .iter()
+                .map(|text| ("user".into(), None, text.to_string(), None));
             source.ingest("s", pos, Some(42), 1, parts).unwrap()
         };
-        assert_eq!(line(&mut Transcript::new(&store, "log", 0), 10, &["A", "B"]), 2);
+        assert_eq!(
+            line(&mut Transcript::new(&store, "log", 0), 10, &["A", "B"]),
+            2
+        );
         // The first B is new, even though part 1 already contains B at the same time.
         for expected in [1, 0] {
             let mut source = Transcript::new(&store, "log", 0);
@@ -2636,30 +2972,51 @@ mod tests {
         }
         let mut resumed = Transcript::new(&store, "log", 3);
         assert_eq!(line(&mut resumed, 30, &["B"]), 1);
-        assert_eq!(line(&mut Transcript::new(&store, "other", 0), 10, &["B"]), 1);
+        assert_eq!(
+            line(&mut Transcript::new(&store, "other", 0), 10, &["B"]),
+            1
+        );
     }
 
     #[test]
     fn shifted_legacy_replay_does_not_claim_ambiguous_turns() {
         for case in ["other file", "note", "past cursor", "repeated timestamp"] {
             let store = Store::in_memory();
-            store.upsert_session("s", None, "codex", None, None, 1, None, false).unwrap();
+            store
+                .upsert_session("s", None, "codex", None, None, 1, None, false)
+                .unwrap();
             let end = if case == "past cursor" { 1 } else { 3 };
-            store.conn().execute("INSERT INTO legacy_cursors VALUES ('log', ?1)", [end]).unwrap();
+            store
+                .conn()
+                .execute("INSERT INTO legacy_cursors VALUES ('log', ?1)", [end])
+                .unwrap();
             if case == "other file" {
-                store.conn().execute("INSERT INTO legacy_cursors VALUES ('other', 2)", []).unwrap();
+                store
+                    .conn()
+                    .execute("INSERT INTO legacy_cursors VALUES ('other', 2)", [])
+                    .unwrap();
             }
             let role = if case == "note" { "note" } else { "user" };
-            store.append_event("s", None, 1, role, None, "A", None).unwrap();
-            store.append_event("s", None, 2, "user", None, "B", None).unwrap();
+            store
+                .append_event("s", None, 1, role, None, "A", None)
+                .unwrap();
+            store
+                .append_event("s", None, 2, "user", None, "B", None)
+                .unwrap();
             if case == "repeated timestamp" {
-                store.append_event("s", None, 2, "user", None, "B", None).unwrap();
+                store
+                    .append_event("s", None, 2, "user", None, "B", None)
+                    .unwrap();
             }
             let rollouts = crate::sync::LegacyRollouts::default();
             let mut source = Transcript::new(&store, "log", 0);
             source.rollouts = Some(&rollouts);
             let event = ("user".into(), None, "B".into(), None);
-            assert_eq!(source.ingest("s", 100, Some(2), 3, [event]).unwrap(), 1, "{case}");
+            assert_eq!(
+                source.ingest("s", 100, Some(2), 3, [event]).unwrap(),
+                1,
+                "{case}"
+            );
         }
     }
 
@@ -2683,7 +3040,9 @@ mod tests {
             let mut added = 0;
             for (pos, ts, text) in [(100, 10, "A"), (200, 20, "yes"), (300, 30, "yes")] {
                 let event = ("user".into(), None, text.into(), None);
-                added += transcript.ingest("one", pos, Some(ts), ts, [event]).unwrap();
+                added += transcript
+                    .ingest("one", pos, Some(ts), ts, [event])
+                    .unwrap();
             }
             assert_eq!(added, expected);
         }
@@ -2740,7 +3099,13 @@ mod tests {
         assign("two", "parent");
         append("two", None);
         append("two", Some("unused"));
-        store.conn().execute("UPDATE sessions SET thread_id = 'corrected' WHERE session_id = 'two'", []).unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE sessions SET thread_id = 'corrected' WHERE session_id = 'two'",
+                [],
+            )
+            .unwrap();
         assert_eq!(
             store.session_thread_id("rem~s~two").unwrap().as_deref(),
             Some("corrected")

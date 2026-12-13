@@ -8,10 +8,12 @@
 //!   every step:       5.1.1 created-at (unix seconds)
 //! `conversation_summaries.db` maps each conversation to its title and workspace folders.
 
-use crate::db::{is_manual_session_id, now_ms, open_foreign, AppendError, Cursor, Store, Transcript};
+use crate::db::{
+    is_manual_session_id, now_ms, open_foreign, AppendError, Cursor, Store, Transcript,
+};
 use crate::sync::{
     clean_user_prompt, extract_file_paths_from_json, file_mtime_and_len, first_line_title,
-    ExtractedEvent as Event, CursorMap, ProjectMatcher, SyncStats,
+    CursorMap, ExtractedEvent as Event, ProjectMatcher, SyncStats,
 };
 use rusqlite::Connection;
 use serde_json::Value;
@@ -89,8 +91,8 @@ fn data_dirs(home: &Path) -> Vec<PathBuf> {
 }
 
 fn list_conversations(summaries: &Connection) -> rusqlite::Result<Vec<(String, String, String)>> {
-    let mut stmt =
-        summaries.prepare("SELECT conversation_id, title, workspace_uris FROM conversation_summaries")?;
+    let mut stmt = summaries
+        .prepare("SELECT conversation_id, title, workspace_uris FROM conversation_summaries")?;
     let mut rows = stmt.query([])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
@@ -100,8 +102,16 @@ fn list_conversations(summaries: &Connection) -> rusqlite::Result<Vec<(String, S
         if id.trim().is_empty() {
             continue;
         }
-        let title = row.get::<_, Option<String>>(1).ok().flatten().unwrap_or_default();
-        let uris = row.get::<_, Option<String>>(2).ok().flatten().unwrap_or_default();
+        let title = row
+            .get::<_, Option<String>>(1)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let uris = row
+            .get::<_, Option<String>>(2)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         out.push((id, title, uris));
     }
     Ok(out)
@@ -128,7 +138,10 @@ fn ingest_conversation(
     let key = db.to_string_lossy().to_string();
     // For Antigravity the cursor's byte_offset column holds the next step idx to read.
     // Re-check files modified within the last 2s to avoid missing same-ms status flips.
-    let (start_idx, prev_mtime, next_seq) = cursors.get(&key).map(|c| (c.offset, c.mtime, c.seq)).unwrap_or_default();
+    let (start_idx, prev_mtime, next_seq) = cursors
+        .get(&key)
+        .map(|c| (c.offset, c.mtime, c.seq))
+        .unwrap_or_default();
     let is_recent = now_ms().saturating_sub(mtime) < 2_000;
     if prev_mtime != 0 && prev_mtime == mtime && !is_recent {
         return Ok(());
@@ -212,7 +225,16 @@ fn ingest_conversation(
                 Some(t) => (Some(t), true),
                 None => (auto_title.as_deref(), false),
             };
-            store.upsert_session(id, thread_id.as_deref(), "antigravity", None, None, ts, sess_title, overwrite)?;
+            store.upsert_session(
+                id,
+                thread_id.as_deref(),
+                "antigravity",
+                None,
+                None,
+                ts,
+                sess_title,
+                overwrite,
+            )?;
             session_ensured = true;
             session_max_ts = ts;
             session_thread_id = thread_id;
@@ -251,7 +273,12 @@ fn ingest_conversation(
             overwrite,
         )?;
     }
-    let cursor = Cursor { offset: next_idx as u64, mtime: cursor_mtime, seq: source.next_seq, ..Cursor::default() };
+    let cursor = Cursor {
+        offset: next_idx as u64,
+        mtime: cursor_mtime,
+        seq: source.next_seq,
+        ..Cursor::default()
+    };
     Ok(cursor.commit(tx, key, cursors, stats, added)?)
 }
 
@@ -271,7 +298,9 @@ fn step_events_and_ts(step_type: i64, p: &[u8]) -> Result<Step, ()> {
         match (step_type, field) {
             (_, 5) if created_ms.is_none() => {
                 while let Some((f, d)) = msg.bytes()? {
-                    if f != 1 { continue; }
+                    if f != 1 {
+                        continue;
+                    }
                     let mut timestamp = Pb(d);
                     while let Some((n, value)) = timestamp.field()? {
                         if let (1, Wire::Int(seconds), None) = (n, value, created_ms) {
@@ -307,15 +336,23 @@ fn step_events_and_ts(step_type: i64, p: &[u8]) -> Result<Step, ()> {
                         }
                         let name = name.unwrap_or("tool");
                         let args = args.unwrap_or("");
-                        let files = serde_json::from_str::<Value>(args).ok()
+                        let files = serde_json::from_str::<Value>(args)
+                            .ok()
                             .and_then(|v| extract_file_paths_from_json(&v));
-                        out.push(("tool_call".into(), Some(name.into()), format!("{name}: {args}"), files));
+                        out.push((
+                            "tool_call".into(),
+                            Some(name.into()),
+                            format!("{name}: {args}"),
+                            files,
+                        ));
                     }
                 }
             }
             (STEP_TOOL, 140) => {
                 while let Some((f, d)) = msg.bytes()? {
-                    if f != 2 { continue; }
+                    if f != 2 {
+                        continue;
+                    }
                     let mut result = Pb(d);
                     while let Some((n, bytes)) = result.bytes()? {
                         match n {
@@ -374,15 +411,21 @@ impl<'a> Pb<'a> {
         while !self.0.is_empty() {
             let key = self.varint()?;
             let field = key >> 3;
-            if field == 0 { return Err(()); }
+            if field == 0 {
+                return Err(());
+            }
             match key & 7 {
                 0 => return Ok(Some((field, Wire::Int(self.varint()?)))),
                 2 => {
                     let n = usize::try_from(self.varint()?).map_err(|_| ())?;
                     return Ok(Some((field, Wire::Bytes(self.take(n)?))));
                 }
-                1 => { self.take(8)?; }
-                5 => { self.take(4)?; }
+                1 => {
+                    self.take(8)?;
+                }
+                5 => {
+                    self.take(4)?;
+                }
                 _ => return Err(()),
             }
         }
@@ -457,19 +500,55 @@ mod tests {
             ld(19, &ld(2, b"<t3_code_instructions>boilerplate<user_request>\nFix the parser\n</user_request>")),
         ]
         .concat();
-        let call = [ld(1, b"call_1"), ld(2, b"view_file"), ld(3, br#"{"Path":"/repo/src/parser.rs"}"#)].concat();
-        let model = [ld(20, &[ld(1, b"Looking at the parser."), ld(7, &call)].concat())].concat();
-        let tool = ld(140, &ld(2, &[ld(1, b"fn parse() {}"), ld(6, &ld(1, b"type.googleapis.com/x.tools.ViewFile"))].concat()));
+        let call = [
+            ld(1, b"call_1"),
+            ld(2, b"view_file"),
+            ld(3, br#"{"Path":"/repo/src/parser.rs"}"#),
+        ]
+        .concat();
+        let model = [ld(
+            20,
+            &[ld(1, b"Looking at the parser."), ld(7, &call)].concat(),
+        )]
+        .concat();
+        let tool = ld(
+            140,
+            &ld(
+                2,
+                &[
+                    ld(1, b"fn parse() {}"),
+                    ld(6, &ld(1, b"type.googleapis.com/x.tools.ViewFile")),
+                ]
+                .concat(),
+            ),
+        );
 
         assert_eq!(step_events(STEP_USER, &user).2, Some(1_796_510_102_000));
         assert_eq!(step_events(STEP_USER, &user).0[0].2, "Fix the parser");
         // Prompt mentioning </user_request> uses rsplit_once and is not truncated early.
-        let nested = ld(19, &ld(2, b"<user_request>Handle </user_request> tags</user_request>"));
-        assert_eq!(step_events(STEP_USER, &nested).0[0].2, "Handle </user_request> tags");
+        let nested = ld(
+            19,
+            &ld(
+                2,
+                b"<user_request>Handle </user_request> tags</user_request>",
+            ),
+        );
+        assert_eq!(
+            step_events(STEP_USER, &nested).0[0].2,
+            "Handle </user_request> tags"
+        );
 
         let (m, _, _) = step_events(STEP_MODEL, &model);
         assert_eq!(m.len(), 2);
-        assert_eq!(m[0], ("assistant".into(), None, "Looking at the parser.".into(), None));
+        assert_eq!(
+            m[0],
+            (
+                "assistant".into(),
+                None,
+                "Looking at the parser.".into(),
+                None
+            )
+        );
         assert_eq!(m[1].1.as_deref(), Some("view_file"));
         assert_eq!(m[1].3.as_deref(), Some("/repo/src/parser.rs"));
 
@@ -507,7 +586,10 @@ mod tests {
         summaries
             .execute_batch("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT)")
             .unwrap();
-        for (id, ws) in [("conv-in", project.display().to_string()), ("conv-out", "/elsewhere".into())] {
+        for (id, ws) in [
+            ("conv-in", project.display().to_string()),
+            ("conv-out", "/elsewhere".into()),
+        ] {
             summaries
                 .execute(
                     "INSERT INTO conversation_summaries VALUES (?1, 'Parser fix', ?2)",
@@ -520,8 +602,11 @@ mod tests {
         conv.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)")
             .unwrap();
         let insert = |idx: i64, ty: i64, status: i64, payload: Vec<u8>| {
-            conv.execute("INSERT OR REPLACE INTO steps VALUES (?1, ?2, ?3, ?4)", params![idx, ty, status, payload])
-                .unwrap();
+            conv.execute(
+                "INSERT OR REPLACE INTO steps VALUES (?1, ?2, ?3, ?4)",
+                params![idx, ty, status, payload],
+            )
+            .unwrap();
         };
         insert(0, STEP_USER, 3, ld(19, &ld(2, b"Fix the parser")));
         insert(1, STEP_MODEL, 2, ld(20, &ld(1, b"streaming...")));
@@ -534,20 +619,46 @@ mod tests {
         assert_eq!((stats.files_scanned, stats.events_added), (1, 1));
 
         // Replay after a lost cursor. The completed step must keep its identity.
-        store.conn().execute("DELETE FROM ingest_cursors", []).unwrap();
+        store
+            .conn()
+            .execute("DELETE FROM ingest_cursors", [])
+            .unwrap();
         // The running step finishes immediately (even within the same ms, without bumping mtime).
         insert(1, STEP_MODEL, 3, ld(20, &ld(1, b"Done: parser fixed")));
         let mut stats = SyncStats::default();
         sync_antigravity(&mut store, &ctx, &home, &mut stats).unwrap();
         assert_eq!(stats.events_added, 1);
 
-        let evs = store.read_session("conv-in", 0, Some(10), crate::db::ReadOptions::capped(4096), &[]).unwrap().events;
-        let texts: Vec<_> = evs.iter().map(|e| (e.role.as_str(), e.content.as_str())).collect();
-        assert_eq!(texts, [("user", "Fix the parser"), ("assistant", "Done: parser fixed")]);
-        let sessions = store.list_sessions(None, Some("antigravity"), None, None, 10).unwrap();
+        let evs = store
+            .read_session(
+                "conv-in",
+                0,
+                Some(10),
+                crate::db::ReadOptions::capped(4096),
+                &[],
+            )
+            .unwrap()
+            .events;
+        let texts: Vec<_> = evs
+            .iter()
+            .map(|e| (e.role.as_str(), e.content.as_str()))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                ("user", "Fix the parser"),
+                ("assistant", "Done: parser fixed")
+            ]
+        );
+        let sessions = store
+            .list_sessions(None, Some("antigravity"), None, None, 10)
+            .unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].title.as_deref(), Some("Parser fix"));
-        store.conn().execute("DELETE FROM ingest_cursors", []).unwrap();
+        store
+            .conn()
+            .execute("DELETE FROM ingest_cursors", [])
+            .unwrap();
         let mut replay = SyncStats::default();
         sync_antigravity(&mut store, &ctx, &home, &mut replay).unwrap();
         assert_eq!((replay.files_ingested, replay.events_added), (0, 0));
@@ -556,29 +667,69 @@ mod tests {
     }
 
     fn conversation(tag: &str) -> (PathBuf, Connection) {
-        let path = env::temp_dir().join(format!("rem-ag-{tag}-{}-{}.db", std::process::id(), now_ms()));
+        let path = env::temp_dir().join(format!(
+            "rem-ag-{tag}-{}-{}.db",
+            std::process::id(),
+            now_ms()
+        ));
         let db = Connection::open(&path).unwrap();
-        db.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type, status, step_payload)").unwrap();
-        db.execute("INSERT INTO steps VALUES (0, ?1, 3, ?2)", params![STEP_USER, ld(19, &ld(2, b"First"))]).unwrap();
+        db.execute_batch(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type, status, step_payload)",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO steps VALUES (0, ?1, 3, ?2)",
+            params![STEP_USER, ld(19, &ld(2, b"First"))],
+        )
+        .unwrap();
         (path, db)
     }
 
-    fn read_steps(store: &mut Store, path: &Path, mtime: std::time::SystemTime, expected: &[&str]) -> Cursor {
+    fn read_steps(
+        store: &mut Store,
+        path: &Path,
+        mtime: std::time::SystemTime,
+        expected: &[&str],
+    ) -> Cursor {
         fs::File::open(path).unwrap().set_modified(mtime).unwrap();
         let mut cursors = store.load_all_cursors().unwrap();
-        ingest_conversation(store, path, "conv", "", &mut cursors, &mut SyncStats::default()).unwrap();
-        let events = store.read_session("conv", 0, None, crate::db::ReadOptions::capped(4096), &[]).unwrap().events;
-        assert_eq!(events.iter().map(|e| e.content.as_str()).collect::<Vec<_>>(), expected);
+        ingest_conversation(
+            store,
+            path,
+            "conv",
+            "",
+            &mut cursors,
+            &mut SyncStats::default(),
+        )
+        .unwrap();
+        let events = store
+            .read_session("conv", 0, None, crate::db::ReadOptions::capped(4096), &[])
+            .unwrap()
+            .events;
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| e.content.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
         cursors.remove(path.to_str().unwrap()).unwrap()
     }
 
     #[test]
     fn antigravity_bad_rows_do_not_stall() {
         let (path, db) = conversation("bad-rows");
-        db.execute_batch("INSERT INTO steps VALUES
+        db.execute_batch(
+            "INSERT INTO steps VALUES
             (1, 15, NULL, NULL), (2, 'bad', 3, NULL), (3, 999, 3, 'unsupported'),
-            (4, 15, 3, X'0A1041'), (5, 15, 3, 'wrong type');").unwrap();
-        db.execute("INSERT INTO steps VALUES (6, ?1, 3, ?2)", params![STEP_MODEL, ld(20, &ld(1, b"Last"))]).unwrap();
+            (4, 15, 3, X'0A1041'), (5, 15, 3, 'wrong type');",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO steps VALUES (6, ?1, 3, ?2)",
+            params![STEP_MODEL, ld(20, &ld(1, b"Last"))],
+        )
+        .unwrap();
         drop(db);
         let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
         let c = read_steps(&mut Store::in_memory(), &path, old, &["First", "Last"]);
@@ -590,8 +741,13 @@ mod tests {
     fn antigravity_iteration_failure_retries() {
         let (path, db) = conversation("row-retry");
         let mut store = Store::in_memory();
-        db.execute("INSERT INTO steps VALUES (1, ?1, 3, ?2)", params![STEP_MODEL, ld(20, &ld(1, b"Second"))]).unwrap();
-        db.execute_batch("ALTER TABLE steps RENAME TO raw_steps").unwrap();
+        db.execute(
+            "INSERT INTO steps VALUES (1, ?1, 3, ?2)",
+            params![STEP_MODEL, ld(20, &ld(1, b"Second"))],
+        )
+        .unwrap();
+        db.execute_batch("ALTER TABLE steps RENAME TO raw_steps")
+            .unwrap();
         let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
         // Fail SQLite iteration, then return an unreadable index, then repair without changing mtime.
         for projection in [
@@ -603,7 +759,8 @@ mod tests {
             assert_eq!((c.offset, c.mtime, c.seq), (1, 0, 1));
             db.execute_batch("DROP VIEW steps").unwrap();
         }
-        db.execute_batch("ALTER TABLE raw_steps RENAME TO steps").unwrap();
+        db.execute_batch("ALTER TABLE raw_steps RENAME TO steps")
+            .unwrap();
         drop(db);
         let c = read_steps(&mut store, &path, old, &["First", "Second"]);
         assert_eq!((c.offset, c.mtime), (2, 100_000));
@@ -618,11 +775,19 @@ mod tests {
         let mut truncated = ld(20, &ld(1, b"partial-must-not-commit"));
         truncated.extend_from_slice(&[0x09, 0x01, 0x02]);
         for (status, payload) in [(3, truncated), (2, ld(20, &ld(1, b"streaming")))] {
-            db.execute("INSERT OR REPLACE INTO steps VALUES (1, ?1, ?2, ?3)", params![STEP_MODEL, status, payload]).unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO steps VALUES (1, ?1, ?2, ?3)",
+                params![STEP_MODEL, status, payload],
+            )
+            .unwrap();
             let c = read_steps(&mut store, &path, now, &["First"]);
             assert_eq!((c.offset, c.mtime, c.seq), (1, 0, 1));
         }
-        db.execute("UPDATE steps SET status = 3, step_payload = ?1 WHERE idx = 1", [ld(20, &ld(1, b"Complete"))]).unwrap();
+        db.execute(
+            "UPDATE steps SET status = 3, step_payload = ?1 WHERE idx = 1",
+            [ld(20, &ld(1, b"Complete"))],
+        )
+        .unwrap();
         drop(db);
         let c = read_steps(&mut store, &path, now, &["First", "Complete"]);
         assert_eq!(c.offset, 2);
@@ -632,9 +797,9 @@ mod tests {
     #[test]
     fn protobuf_truncation_and_overflow() {
         for bytes in [
-            &[0x09, 1, 2, 3][..], // truncated fixed64
-            &[0x0d, 1, 2],         // truncated fixed32
-            &[0x0a, 10, 1, 2],     // truncated length-delimited field
+            &[0x09, 1, 2, 3][..],                                 // truncated fixed64
+            &[0x0d, 1, 2],                                        // truncated fixed32
+            &[0x0a, 10, 1, 2], // truncated length-delimited field
             &[8, 128, 128, 128, 128, 128, 128, 128, 128, 128, 2], // overflowing varint
         ] {
             assert!(Pb(bytes).field().is_err());
@@ -664,7 +829,11 @@ mod tests {
             convs,
             vec![
                 ("ok-null-fields".to_string(), String::new(), String::new()),
-                ("ok-full".to_string(), "Good Title".to_string(), r#"["file:///repo"]"#.to_string()),
+                (
+                    "ok-full".to_string(),
+                    "Good Title".to_string(),
+                    r#"["file:///repo"]"#.to_string()
+                ),
             ]
         );
     }
@@ -719,8 +888,15 @@ mod tests {
         let mut cursors = CursorMap::new();
         let mut stats = SyncStats::default();
         let adopted = HashSet::from(["conv-adopted".to_string()]);
-        sync_antigravity_with_cache(&mut store, &mut matcher, &adopted, &home, &mut cursors, &mut stats)
-            .unwrap();
+        sync_antigravity_with_cache(
+            &mut store,
+            &mut matcher,
+            &adopted,
+            &home,
+            &mut cursors,
+            &mut stats,
+        )
+        .unwrap();
 
         let mut ids: Vec<String> = store
             .list_sessions(None, Some("antigravity"), None, None, 10)

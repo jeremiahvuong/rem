@@ -129,20 +129,34 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
 
 fn cmd_remote(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
-        None => println!("remote: {}", remote::target().as_deref().map(remote::display_target)
-            .as_deref().unwrap_or("(not configured)")),
+        None => println!(
+            "remote: {}",
+            remote::target()
+                .as_deref()
+                .map(remote::display_target)
+                .as_deref()
+                .unwrap_or("(not configured)")
+        ),
         Some("--off") => {
             remote::set_target(None)?;
             println!("Disabled cross-machine sync.");
         }
         Some(url) if !url.starts_with('-') => {
-            if ProjectContext::resolve(None).ok().and_then(|ctx| ctx.remotes()).is_some_and(|r| r.contains(url)) {
+            if ProjectContext::resolve(None)
+                .ok()
+                .and_then(|ctx| ctx.remotes())
+                .is_some_and(|r| r.contains(url))
+            {
                 eprintln!("Warning: this matches a Git remote of the current project. Rem will refuse to sync this project there.");
             }
             remote::set_target(Some(url))?;
             println!("Cross-machine sync repo: {}", remote::display_target(url));
         }
-        Some(other) => return Err(format!("unknown remote argument: {other}\nUsage: rem remote [<git-url>|--off]")),
+        Some(other) => {
+            return Err(format!(
+                "unknown remote argument: {other}\nUsage: rem remote [<git-url>|--off]"
+            ))
+        }
     }
     Ok(())
 }

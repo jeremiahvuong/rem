@@ -1,7 +1,7 @@
 use crate::db::{
-    escape_manual_component, unescape_manual_component,
-    exec_read_only_query, now_ms, open_existing_verified, open_read_only_verified, serialized_json_len,
-    truncate_utf8, EventRecord, QueryResult, ReadOptions, Store, RESPONSE_BUDGET, RESPONSE_RESERVE,
+    escape_manual_component, exec_read_only_query, now_ms, open_existing_verified,
+    open_read_only_verified, serialized_json_len, truncate_utf8, unescape_manual_component,
+    EventRecord, QueryResult, ReadOptions, Store, RESPONSE_BUDGET, RESPONSE_RESERVE,
 };
 use crate::project::ProjectContext;
 use crate::remote;
@@ -72,7 +72,9 @@ impl McpServer {
 
     fn wake(&mut self, msg: WorkerMsg) {
         if self.ctx.is_git() && (self.worker.is_some() || remote::target().is_some()) {
-            let worker = self.worker.get_or_insert_with(|| RemoteWorker::start(self.ctx.clone()));
+            let worker = self
+                .worker
+                .get_or_insert_with(|| RemoteWorker::start(self.ctx.clone()));
             let _ = worker.tx.send(msg);
         }
     }
@@ -167,7 +169,9 @@ impl TrackedRemote {
         }
         let periodic = self.retry_at.take().is_some() || tick;
         let pull = (std::mem::take(&mut self.pull) || periodic)
-            && self.last_pull.is_none_or(|t| t.elapsed() >= BG_PULL_INTERVAL);
+            && self
+                .last_pull
+                .is_none_or(|t| t.elapsed() >= BG_PULL_INTERVAL);
         let push = std::mem::take(&mut self.push) || periodic || closing;
         if !pull && !push {
             return;
@@ -189,10 +193,17 @@ impl TrackedRemote {
         };
         #[cfg(not(unix))]
         let identity = meta.created().ok();
-        if identity.is_none() || self.store.as_ref().is_none_or(|(stamp, _)| *stamp != identity) {
+        if identity.is_none()
+            || self
+                .store
+                .as_ref()
+                .is_none_or(|(stamp, _)| *stamp != identity)
+        {
             self.store = open_existing_verified(ctx).ok().map(|s| (identity, s));
         }
-        let Some((_, store)) = &mut self.store else { return };
+        let Some((_, store)) = &mut self.store else {
+            return;
+        };
         match sync_project_transcripts(store, ctx).and_then(|_| remote.sync(store, pull)) {
             Ok(stats) if stats.busy => {
                 self.retry_at = Some(Instant::now() + Duration::from_millis(500));
@@ -265,7 +276,12 @@ fn run_remote_worker(mut ctx: ProjectContext, rx: mpsc::Receiver<WorkerMsg>) {
         }
         task.run(&mut ctx, tick, closing);
         // A busy peer may have taken its snapshot just before our last append.
-        if closing && task.retry_at.zip(remote::SHUTDOWN_DEADLINE.get()).is_none_or(|(retry, end)| retry >= *end) {
+        if closing
+            && task
+                .retry_at
+                .zip(remote::SHUTDOWN_DEADLINE.get())
+                .is_none_or(|(retry, end)| retry >= *end)
+        {
             return;
         }
     }
@@ -350,20 +366,19 @@ pub fn run_mcp_server() -> Result<(), String> {
                 let caller = matches!(name, "memory_search" | "memory_append")
                     .then(|| resolve_caller(&params))
                     .unwrap_or_default();
-                let result = server
-                    .as_mut()
-                    .map_err(|e| e.clone())
-                    .and_then(|s| {
-                        let payload = dispatch_tool(s, name, &args, &caller)?;
-                        // A read-only SQL request must never open a writer or run a migration.
-                        match name {
-                            "memory_query" => {}
-                            "memory_append" => s.wake(WorkerMsg::Push),
-                            _ if args.get("sync") != Some(&Value::Bool(false)) => s.wake(WorkerMsg::Pull),
-                            _ => {}
+                let result = server.as_mut().map_err(|e| e.clone()).and_then(|s| {
+                    let payload = dispatch_tool(s, name, &args, &caller)?;
+                    // A read-only SQL request must never open a writer or run a migration.
+                    match name {
+                        "memory_query" => {}
+                        "memory_append" => s.wake(WorkerMsg::Push),
+                        _ if args.get("sync") != Some(&Value::Bool(false)) => {
+                            s.wake(WorkerMsg::Pull)
                         }
-                        Ok(payload)
-                    });
+                        _ => {}
+                    }
+                    Ok(payload)
+                });
                 match result {
                     Ok(payload) => json!({
                         "jsonrpc": "2.0",
@@ -598,8 +613,11 @@ struct ManualTarget {
 }
 
 fn resolve_manual_target(
-    arg_sid: Option<&str>, thread: Option<&str>, caller: &CallerIdentity,
-    branch: Option<&str>, day: i64,
+    arg_sid: Option<&str>,
+    thread: Option<&str>,
+    caller: &CallerIdentity,
+    branch: Option<&str>,
+    day: i64,
 ) -> Result<ManualTarget, String> {
     // An explicit thread without a session targets the thread's notes directly.
     let caller_sid = caller.session_id.as_deref().filter(|_| thread.is_none());
@@ -611,16 +629,34 @@ fn resolve_manual_target(
                         "manual session '{id}' belongs to thread '{owner}', refusing to reassign to '{other}'"
                     ));
                 }
-                return Ok(ManualTarget { session_id: id.into(), parent: None, fallback: Some(owner) });
+                return Ok(ManualTarget {
+                    session_id: id.into(),
+                    parent: None,
+                    fallback: Some(owner),
+                });
             }
             Some(CanonicalManualId::Daily) => {
-                return Ok(ManualTarget { session_id: id.into(), parent: None, fallback: None });
+                return Ok(ManualTarget {
+                    session_id: id.into(),
+                    parent: None,
+                    fallback: None,
+                });
             }
             Some(CanonicalManualId::Session(parent)) => (id.to_owned(), parent),
-            None => (format!("rem~s~{}", escape_manual_component(id)), id.to_owned()),
+            None => (
+                format!("rem~s~{}", escape_manual_component(id)),
+                id.to_owned(),
+            ),
         };
-        let fallback = caller.thread_id.clone().filter(|_| caller_sid == Some(parent.as_str()));
-        return Ok(ManualTarget { session_id, parent: Some(parent), fallback });
+        let fallback = caller
+            .thread_id
+            .clone()
+            .filter(|_| caller_sid == Some(parent.as_str()));
+        return Ok(ManualTarget {
+            session_id,
+            parent: Some(parent),
+            fallback,
+        });
     }
     if let Some(owner) = thread.or(caller.thread_id.as_deref()) {
         return Ok(ManualTarget {
@@ -749,7 +785,11 @@ fn dispatch_tool(
                 end_seq,
                 events: &[],
                 next_start: None,
-                session_id: if thread_id.is_some() { None } else { session_id },
+                session_id: if thread_id.is_some() {
+                    None
+                } else {
+                    session_id
+                },
                 start_seq,
                 thread_id,
                 truncated: None,
@@ -885,10 +925,18 @@ mod tests {
             self.server.store.as_ref().unwrap()
         }
 
-        fn raw(&mut self, name: &str, mut args: Value, caller: Option<&str>) -> Result<String, String> {
+        fn raw(
+            &mut self,
+            name: &str,
+            mut args: Value,
+            caller: Option<&str>,
+        ) -> Result<String, String> {
             args["project_dir"] = json!(self.dir);
             args["sync"] = json!(false);
-            let caller = CallerIdentity { session_id: caller.map(String::from), thread_id: None };
+            let caller = CallerIdentity {
+                session_id: caller.map(String::from),
+                thread_id: None,
+            };
             let text = dispatch_tool(&mut self.server, name, &args, &caller)?;
             // Check the actual serialized payload and the prefixes used to suppress self-echoes.
             let prefix = match name {
@@ -918,16 +966,50 @@ mod tests {
     fn search_branch_hint_and_read_roles() {
         let mut project = TestProject::new("mcp");
         let store = project.store();
-        store.upsert_session("ag-1", Some("t-1"), "antigravity", None, None, 1000, None, false).unwrap();
-        store.append_event("ag-1", Some(0), 1001, "tool_result", None, "raw tool output", None).unwrap();
-        store.append_event("ag-1", Some(1), 1002, "decision", None, "OOM fix uses streaming.", None).unwrap();
+        store
+            .upsert_session(
+                "ag-1",
+                Some("t-1"),
+                "antigravity",
+                None,
+                None,
+                1000,
+                None,
+                false,
+            )
+            .unwrap();
+        store
+            .append_event(
+                "ag-1",
+                Some(0),
+                1001,
+                "tool_result",
+                None,
+                "raw tool output",
+                None,
+            )
+            .unwrap();
+        store
+            .append_event(
+                "ag-1",
+                Some(1),
+                1002,
+                "decision",
+                None,
+                "OOM fix uses streaming.",
+                None,
+            )
+            .unwrap();
 
         // A branch filter hides Antigravity (branch=NULL) sessions; the hint says so.
         let args = json!({"query": "OOM", "branch": "main"});
         let search = project.call("memory_search", args.clone());
         assert!(search["hits"].as_array().unwrap().is_empty());
         assert!(search.get("excluded_session").is_none());
-        assert!(search["hint"].as_str().unwrap().contains("omitting `branch`"));
+        assert!(search["hint"]
+            .as_str()
+            .unwrap()
+            .contains("omitting `branch`"));
 
         // If the only match is the caller, the branch hint stays quiet.
         let raw = project.raw("memory_search", args, Some("ag-1")).unwrap();
@@ -937,7 +1019,10 @@ mod tests {
         assert!(self_only.get("hint").is_none());
 
         // Thread offsets apply after filtering, so 0..=0 finds the decision.
-        let read = project.call("memory_read", json!({"session_id": "ag-1", "roles": ["decision"]}));
+        let read = project.call(
+            "memory_read",
+            json!({"session_id": "ag-1", "roles": ["decision"]}),
+        );
         assert_eq!(read["events"].as_array().unwrap().len(), 1);
         let args = json!({"thread_id": "t-1", "start_seq": 0, "end_seq": 0, "roles": ["decision"]});
         let thread = project.call("memory_read", args);
@@ -1014,7 +1099,9 @@ mod tests {
         assert!(prose.get("next_start").is_none() && prose.get("end_seq").is_none());
 
         // Unfiltered reads page at 21 with next_start, keep the 4000 cap, and lead with db_path.
-        let raw_text = project.raw("memory_read", json!({"session_id": "s1"}), None).unwrap();
+        let raw_text = project
+            .raw("memory_read", json!({"session_id": "s1"}), None)
+            .unwrap();
         let raw: Value = serde_json::from_str(&raw_text).unwrap();
         assert_eq!(raw["events"].as_array().unwrap().len(), 21);
         assert_eq!(raw["next_start"], 21);
@@ -1068,7 +1155,9 @@ mod tests {
         assert!(hits.get("excluded_session").is_none());
 
         // Caller exclusion reports excluded_session and keeps subagents searchable.
-        let raw = project.raw("memory_search", json!({"query": "roadmap"}), Some("s1")).unwrap();
+        let raw = project
+            .raw("memory_search", json!({"query": "roadmap"}), Some("s1"))
+            .unwrap();
         let excluded: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(excluded["excluded_session"], "s1");
         let excluded_sids: Vec<_> = excluded["hits"]
@@ -1087,7 +1176,9 @@ mod tests {
         store
             .append_event("echo", Some(0), 3000, "tool_result", None, &raw_text, None)
             .unwrap();
-        let echo_hits = store.search("db_path", None, None, None, None, None, 10).unwrap();
+        let echo_hits = store
+            .search("db_path", None, None, None, None, None, 10)
+            .unwrap();
         assert!(echo_hits.is_empty());
     }
 
@@ -1095,14 +1186,21 @@ mod tests {
     fn read_metadata_must_fit_even_on_empty_pages() {
         let mut project = TestProject::new("metadata");
         for key in ["session_id", "thread_id"] {
-            let overhead = project.raw("memory_read", json!({(key): ""}), None).unwrap().len();
+            let overhead = project
+                .raw("memory_read", json!({(key): ""}), None)
+                .unwrap()
+                .len();
             let mut id = "x".repeat(RESPONSE_BUDGET - overhead);
-            let exact = project.raw("memory_read", json!({(key): id}), None).unwrap();
+            let exact = project
+                .raw("memory_read", json!({(key): id}), None)
+                .unwrap();
             assert_eq!(exact.len(), RESPONSE_BUDGET);
             if key == "thread_id" {
                 let args = json!({"session_id": "short", "thread_id": id, "content": "test"});
                 project.call("memory_append", args);
-                let err = project.raw("memory_read", json!({"thread_id": id}), None).unwrap_err();
+                let err = project
+                    .raw("memory_read", json!({"thread_id": id}), None)
+                    .unwrap_err();
                 assert!(err.contains(" 0 bytes available"));
             }
             id.pop();
@@ -1119,11 +1217,25 @@ mod tests {
         let text = "p".repeat(30_000);
         let mut expected = Vec::new();
         for (sid, count, ts) in [("s1", 12, 1000), ("s2", 4, 2000)] {
-            store.upsert_session(sid, Some("t"), "codex", None, None, ts, None, false).unwrap();
+            store
+                .upsert_session(sid, Some("t"), "codex", None, None, ts, None, false)
+                .unwrap();
             for i in 0..count {
                 let seq = 2 * i;
-                store.append_event(sid, Some(seq), ts + seq, "tool_result", None, &text, None).unwrap();
-                store.append_event(sid, Some(seq + 1), ts + seq + 1, "assistant", None, &text, None).unwrap();
+                store
+                    .append_event(sid, Some(seq), ts + seq, "tool_result", None, &text, None)
+                    .unwrap();
+                store
+                    .append_event(
+                        sid,
+                        Some(seq + 1),
+                        ts + seq + 1,
+                        "assistant",
+                        None,
+                        &text,
+                        None,
+                    )
+                    .unwrap();
                 expected.push(json!([sid, seq + 1]));
             }
         }
@@ -1133,7 +1245,8 @@ mod tests {
             let mut seen = Vec::new();
             let mut start = 0;
             loop {
-                let args = json!({(key): id, "roles": ["assistant"], "start_seq": start, "end_seq": end});
+                let args =
+                    json!({(key): id, "roles": ["assistant"], "start_seq": start, "end_seq": end});
                 let page = project.call("memory_read", args);
                 for event in page["events"].as_array().unwrap() {
                     seen.push(json!([event["session_id"], event["seq"]]));
@@ -1157,14 +1270,23 @@ mod tests {
         tools["max_chars_per_event"] = json!(0);
         let full = project.call("memory_read", tools);
         assert_eq!(full["truncated"], true);
-        assert_eq!(full["events"][0]["content"].as_str().unwrap().len(), text.len());
+        assert_eq!(
+            full["events"][0]["content"].as_str().unwrap().len(),
+            text.len()
+        );
         assert!(full["next_start"].as_i64().unwrap() < 24);
 
         // A single event can exceed the budget through metadata alone.
         let files = "f".repeat(300_000);
-        project.store().append_event("s1", Some(24), 3000, "user", None, "x", Some(&files)).unwrap();
+        project
+            .store()
+            .append_event("s1", Some(24), 3000, "user", None, "x", Some(&files))
+            .unwrap();
         let args = json!({"session_id": "s1", "start_seq": 24});
-        assert!(project.raw("memory_read", args, None).unwrap_err().contains("first event"));
+        assert!(project
+            .raw("memory_read", args, None)
+            .unwrap_err()
+            .contains("first event"));
     }
 
     #[test]
@@ -1174,33 +1296,56 @@ mod tests {
             let result = project.call("memory_query", json!({"sql": sql, "max_rows": 2}));
             assert_eq!(result["row_count"], 2);
             assert_eq!(result["rows"].as_array().unwrap().len(), 2);
-            assert_eq!(result.get("truncated"), truncated.then_some(&Value::Bool(true)));
+            assert_eq!(
+                result.get("truncated"),
+                truncated.then_some(&Value::Bool(true))
+            );
         }
 
         // Quotes double in JSON. One 9-column row fits, two rows or 18 columns do not.
-        let columns = |n| (0..n).map(|i| format!("printf('%.*c',8000,char(34)) AS c{i}"))
-            .collect::<Vec<_>>().join(", ");
+        let columns = |n| {
+            (0..n)
+                .map(|i| format!("printf('%.*c',8000,char(34)) AS c{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         let sql = format!("SELECT {} FROM (VALUES(1),(2))", columns(9));
-        let raw = project.raw("memory_query", json!({"sql": sql}), None).unwrap();
+        let raw = project
+            .raw("memory_query", json!({"sql": sql}), None)
+            .unwrap();
         let result: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(result["row_count"], 1);
         assert_eq!(result["truncated"], true);
         let sql = format!("SELECT {}", columns(18));
-        let err = project.raw("memory_query", json!({"sql": sql}), None).unwrap_err();
+        let err = project
+            .raw("memory_query", json!({"sql": sql}), None)
+            .unwrap_err();
         assert!(err.contains("first query row"));
 
         let store = project.store();
-        store.upsert_session("echo", None, "codex", None, None, 0, None, false).unwrap();
-        store.append_event("echo", None, 1, "tool_result", None, &raw, None).unwrap();
-        assert!(store.search("row_count", None, None, None, None, None, 10).unwrap().is_empty());
+        store
+            .upsert_session("echo", None, "codex", None, None, 0, None, false)
+            .unwrap();
+        store
+            .append_event("echo", None, 1, "tool_result", None, &raw, None)
+            .unwrap();
+        assert!(store
+            .search("row_count", None, None, None, None, None, 10)
+            .unwrap()
+            .is_empty());
 
         // SQLite echoes the entire computed invalid path. Keep the schema hint after clipping it.
         let sql = "SELECT json_extract('{}', replace(printf('%.*c', 100000, 'x'), 'x', '🦀'))";
-        let err = project.raw("memory_query", json!({"sql": sql}), None).unwrap_err();
+        let err = project
+            .raw("memory_query", json!({"sql": sql}), None)
+            .unwrap_err();
         assert!(err.len() <= RESPONSE_BUDGET && err.contains("[truncated"));
         assert!(err.starts_with("SQL row error:") && err.ends_with(SCHEMA_SUMMARY));
         let args = json!({"sql": "SELECT nope FROM sessions"});
-        assert!(project.raw("memory_query", args, None).unwrap_err().ends_with(SCHEMA_SUMMARY));
+        assert!(project
+            .raw("memory_query", args, None)
+            .unwrap_err()
+            .ends_with(SCHEMA_SUMMARY));
     }
 
     #[test]
@@ -1214,8 +1359,13 @@ mod tests {
         let mut server = McpServer::new(ctx);
         for tool in tool_definitions().as_array().unwrap() {
             let name = tool["name"].as_str().unwrap();
-            let err =
-                dispatch_tool(&mut server, name, &json!({"project_dir":base}), &CallerIdentity::default()).unwrap_err();
+            let err = dispatch_tool(
+                &mut server,
+                name,
+                &json!({"project_dir":base}),
+                &CallerIdentity::default(),
+            )
+            .unwrap_err();
             assert!(err.contains("outside the server project"), "{name}: {err}");
         }
         for bad in [
@@ -1266,7 +1416,13 @@ mod tests {
         db.execute_batch("PRAGMA user_version = 3").unwrap();
         let mut server = McpServer::new(ctx);
         let args = json!({"sql":"SELECT 1 AS n","sync":true});
-        let out = dispatch_tool(&mut server, "memory_query", &args, &CallerIdentity::default()).unwrap();
+        let out = dispatch_tool(
+            &mut server,
+            "memory_query",
+            &args,
+            &CallerIdentity::default(),
+        )
+        .unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&out).unwrap()["rows"][0]["n"],
             1
@@ -1298,17 +1454,40 @@ mod tests {
              INSERT INTO events (session_id, seq, ts, role, content, is_remote)
              VALUES ('remote-sess', 0, 1001, 'assistant', 'from peer', 1);"
         ).unwrap();
-        let note = p.call("memory_append", json!({"session_id":"remote-sess", "content":"follow-up"}));
+        let note = p.call(
+            "memory_append",
+            json!({"session_id":"remote-sess", "content":"follow-up"}),
+        );
         let sid = note["session_id"].as_str().unwrap();
         assert!(sid.starts_with("rem~s~remote-sess:local:"));
         assert_eq!(note["thread_id"], "shared-thread");
         let page = p.call("memory_read", json!({"thread_id":"shared-thread"}));
         assert_eq!(page["events"].as_array().unwrap().len(), 2);
-        let confirm = p.call("memory_append", json!({"session_id":sid, "thread_id":"shared-thread","content":"pin"}));
+        let confirm = p.call(
+            "memory_append",
+            json!({"session_id":sid, "thread_id":"shared-thread","content":"pin"}),
+        );
         assert_eq!(confirm["session_id"], sid);
         assert_eq!(confirm["seq"], 1);
-        p.store().upsert_session("remote-sess", Some("corrected"), "codex", None, None, 2, None, false).unwrap();
-        let err = p.raw("memory_append", json!({"session_id":sid,"thread_id":"corrected","content":"conflict"}), None).unwrap_err();
+        p.store()
+            .upsert_session(
+                "remote-sess",
+                Some("corrected"),
+                "codex",
+                None,
+                None,
+                2,
+                None,
+                false,
+            )
+            .unwrap();
+        let err = p
+            .raw(
+                "memory_append",
+                json!({"session_id":sid,"thread_id":"corrected","content":"conflict"}),
+                None,
+            )
+            .unwrap_err();
         assert!(err.contains("refusing to reassign"));
         let page = p.call("memory_read", json!({"session_id":sid}));
         assert_eq!(page["events"].as_array().unwrap().len(), 2);
@@ -1318,8 +1497,14 @@ mod tests {
     fn manual_ids_round_trip_and_reject_conflicting_threads() {
         let mut p = TestProject::new("note-ids");
         for (args, prefix) in [
-            (json!({"content":"a","session_id":"id:%~"}), "rem~s~id%3A%25%7E"),
-            (json!({"content":"b","thread_id":"mcp:launch:abc%1~2"}), "rem~t~mcp%3Alaunch%3Aabc%251%7E2"),
+            (
+                json!({"content":"a","session_id":"id:%~"}),
+                "rem~s~id%3A%25%7E",
+            ),
+            (
+                json!({"content":"b","thread_id":"mcp:launch:abc%1~2"}),
+                "rem~t~mcp%3Alaunch%3Aabc%251%7E2",
+            ),
             (json!({"content":"c"}), "rem~d~"),
         ] {
             let note = p.call("memory_append", args);
@@ -1330,6 +1515,9 @@ mod tests {
             assert_eq!(next["seq"], 1);
         }
         let bad = json!({"session_id":"rem~t~fresh", "thread_id":"other", "content":"bad"});
-        assert!(p.raw("memory_append", bad, None).unwrap_err().contains("refusing to reassign"));
+        assert!(p
+            .raw("memory_append", bad, None)
+            .unwrap_err()
+            .contains("refusing to reassign"));
     }
 }

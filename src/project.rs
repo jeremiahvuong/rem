@@ -568,10 +568,7 @@ impl ProjectRemotes {
         {
             return None;
         }
-        if !self.has_include_if
-            && fs::read_to_string(cache.join("config"))
-                .is_ok_and(|config| !config.to_ascii_lowercase().contains("sshcommand"))
-        {
+        if !self.has_include_if && cache_config_lacks(cache, &["sshcommand", "include"]) {
             return Some(BATCH_SSH);
         }
         (!git_for_dir(cache)
@@ -602,12 +599,7 @@ impl ProjectRemotes {
         if !self.needs_cache_probe
             && !cache.join("remotes").exists()
             && !cache.join("branches").exists()
-            && fs::read_to_string(cache.join("config")).is_ok_and(|config| {
-                let config = config.to_ascii_lowercase();
-                !["remote", "url", "include"]
-                    .iter()
-                    .any(|key| config.contains(key))
-            })
+            && cache_config_lacks(cache, &["remote", "url", "include"])
         {
             return Ok(());
         }
@@ -632,6 +624,13 @@ impl ProjectRemotes {
         }
         Ok(())
     }
+}
+
+fn cache_config_lacks(cache: &Path, keys: &[&str]) -> bool {
+    fs::read_to_string(cache.join("config")).is_ok_and(|config| {
+        let config = config.to_ascii_lowercase();
+        !keys.iter().any(|key| config.contains(key))
+    })
 }
 
 fn project_key(norm: &str) -> Option<String> {

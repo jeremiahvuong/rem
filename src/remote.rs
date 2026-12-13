@@ -670,6 +670,9 @@ impl<'a> MmapGuard<'a> {
         let size = conn
             .pragma_query_value(None, "mmap_size", |r| r.get(0))
             .ok()?;
+        if size == 0 {
+            return None;
+        }
         conn.pragma_update(None, "mmap_size", 0).ok()?;
         Some(Self(conn, size))
     }

@@ -377,6 +377,7 @@ fn git_rewrites_cannot_publish_to_a_project_remote() {
         ("publish:code.git", code_url),
         (code_url, "short:code.git"),
         (code_url, "publish:code.git"),
+        (code_url, "short:code"),
     ] {
         git(&["remote", "set-url", "origin", origin]);
         let out = sync(target);

@@ -642,24 +642,17 @@ fn read_remotes(repo: &GitRepo) -> Option<ProjectRemotes> {
             names.insert(remote);
             // Inherited remotes are guarded but cannot opt a project into sync.
             if scope == "local" && field == "url" {
-                first.get_or_insert(url);
+                first.get_or_insert(remote);
                 if remote == "origin" {
-                    origin.get_or_insert(url);
+                    origin.get_or_insert(remote);
                 }
             }
             urls.push(normalize_git_url(url, &root));
         }
         if dir == repo.common_dir {
-            let primary = origin.or(first)?;
-            // --get-url resolves insteadOf without contacting the remote.
-            let resolved;
-            let fetch = if rewrites {
-                resolved = git(&["ls-remote", "--get-url", "--", primary])?;
-                resolved.trim()
-            } else {
-                primary
-            };
-            key = project_key(&normalize_git_url(fetch, &root));
+            // A raw URL can itself be the name of a different remote.
+            let fetch = git(&["remote", "get-url", "--", origin.or(first)?])?;
+            key = project_key(&normalize_git_url(&fetch, &root));
         }
         if !rewrites {
             continue;
@@ -733,28 +726,38 @@ fn normalize_git_url(raw: &str, root: &Path) -> String {
     if host.ends_with(default_port) {
         host.truncate(host.len() - default_port.len());
     }
-    let mut norm = if host.is_empty() || scheme == "file" {
+    if host.is_empty() || scheme == "file" {
         let path = if scheme == "file" {
             Path::new("/").join(percent_decode(path, false))
         } else {
             root.join(path)
         };
-        fs::canonicalize(&path)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .into_owned()
-    } else {
-        let path = path
-            .trim_start_matches('/')
-            .split(['?', '#'])
-            .next()
-            .unwrap_or_default();
-        let mut name = format!("{host}/{path}");
-        if host == "github.com" {
-            name.make_ascii_lowercase();
-        }
-        name
-    };
+        // Git tries a .git suffix when the exact path isn't a repository.
+        // Two existing bare repositories named app and app.git are distinct.
+        let local = |p: &Path| match repo_at(p) {
+            RepoAt::Checkout(dir) => Some(dir),
+            RepoAt::Admin => fs::canonicalize(p).ok(),
+            _ => None,
+        };
+        let dir = local(&path)
+            .or_else(|| {
+                local(Path::new(&format!(
+                    "{}.git",
+                    path.to_string_lossy().trim_end_matches('/')
+                )))
+            })
+            .unwrap_or_else(|| fs::canonicalize(&path).unwrap_or(path));
+        return format!("file://{}", dir.display());
+    }
+    let path = path
+        .trim_start_matches('/')
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default();
+    let mut norm = format!("{host}/{path}");
+    if host == "github.com" {
+        norm.make_ascii_lowercase();
+    }
     norm.truncate(norm.trim_end_matches('/').len());
     norm.strip_suffix(".git")
         .unwrap_or(&norm)

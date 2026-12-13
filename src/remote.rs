@@ -1313,23 +1313,40 @@ mod tests {
 
     #[test]
     fn sync_uses_the_repository_behind_an_alias() {
+        use crate::project::tests::git;
         let base = mk_tmp("alias");
         let url = bare(&base);
-        let new = |name, host| {
-            let m = Machine::new(&base, name, "team:app.git", "cache");
-            crate::project::tests::git(
-                &base.join(name),
-                &["config", &format!("url.https://{host}/.insteadOf"), "team:"],
-            );
-            m
-        };
-        let a = new("a", "one.invalid");
-        let b = new("b", "two.invalid");
-        let clone = Machine::new(&base, "c", "https://one.invalid/app.git", "cache");
-        a.add("s", 0, "project one");
-        a.sync(&url);
-        assert_eq!(b.sync(&url).imported_events, 0);
-        assert_eq!(clone.sync(&url).imported_events, 1);
+        let one = base.join("project");
+        let two = base.join("project.git");
+        for repo in [&one, &two] {
+            git(repo, &["init", "--bare", "-q"]);
+        }
+        for (alias, first, second) in [
+            (
+                "upstream",
+                "https://one.invalid/app.git",
+                "https://two.invalid/app.git",
+            ),
+            ("team-app", one.to_str().unwrap(), two.to_str().unwrap()),
+        ] {
+            let new = |name, dest| {
+                let m = Machine::new(&base, &format!("{alias}-{name}"), alias, "cache");
+                let dir = &m.ctx.canonical_root;
+                git(
+                    dir,
+                    &["remote", "add", "upstream", "https://mirror.invalid/app"],
+                );
+                git(dir, &["config", &format!("url.{dest}.insteadOf"), alias]);
+                m
+            };
+            let a = new("a", first);
+            let b = new("b", second);
+            let clone = Machine::new(&base, &format!("{alias}-c"), first, "cache");
+            a.add("s", 0, "project one");
+            a.sync(&url);
+            assert_eq!(b.sync(&url).imported_events, 0, "{alias}");
+            assert_eq!(clone.sync(&url).imported_events, 1, "{alias}");
+        }
         fs::remove_dir_all(base).unwrap();
     }
 

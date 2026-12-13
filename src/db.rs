@@ -1094,11 +1094,29 @@ impl QuoteState {
     }
 }
 
-fn is_pem_continuation(s: &[u8], line: usize) -> bool {
-    s[line..].starts_with(b"MII")
-        || scan(s, line, base64_byte) - line >= 16
-        || armor_header(&s[line..])
-        || s[line..].starts_with(PEM_END)
+// Returns `(weak, strong)` PEM continuation flags; scans at most 128 base64 bytes.
+fn pem_continuation(s: &[u8], line: usize) -> (bool, bool) {
+    if s[line..].starts_with(b"MII") || armor_header(&s[line..]) || s[line..].starts_with(PEM_END) {
+        return (true, true);
+    }
+    let mut i = line;
+    let mut n = 0;
+    let mut has_sym_or_digit = false;
+    while n < 128 {
+        let Some((b, next)) = next_unescaped_byte(s, i) else {
+            break;
+        };
+        if !base64_byte(b) {
+            break;
+        }
+        n += 1;
+        has_sym_or_digit |= b.is_ascii_digit() || matches!(b, b'+' | b'/');
+        i = next;
+        if n >= 16 && has_sym_or_digit {
+            return (true, true);
+        }
+    }
+    (n >= 16, n >= 16 && has_sym_or_digit)
 }
 
 fn armor_metadata_end(
@@ -1133,14 +1151,17 @@ fn armor_metadata_end(
         }
         if matches!(b, b'\n' | b'\r') {
             if slashes == 0 {
+                let line = skip_line_numbers(s, next);
                 if depth.is_some_and(|d| d > 0) {
+                    if pem_continuation(s, line).1 {
+                        return pos;
+                    }
                     return clipped.or(soft_clipped).unwrap_or(pos);
                 }
                 if let Some(c) = clipped.or(soft_clipped) {
-                    let line = skip_line_numbers(s, next);
-                    if !is_pem_continuation(s, line) {
+                    if !pem_continuation(s, line).0 {
                         return newline
-                            .filter(|&(_, _, cont)| cont)
+                            .filter(|&(_, nl, cont)| cont && nl > c)
                             .map_or(c, |(_, nl, _)| nl);
                     }
                 }
@@ -1152,24 +1173,28 @@ fn armor_metadata_end(
                 Some(d) if slashes / d % 2 == 1 => {
                     let start = pos + slashes - d;
                     let line = skip_line_numbers(s, next);
-                    let continues = is_pem_continuation(s, line);
+                    let (continues, strong) = pem_continuation(s, line);
                     if let Some(c) = clipped.or(soft_clipped) {
                         let split_continues = next_unescaped_byte(s, line)
                             .is_some_and(|(q, _)| matches!(q, b'"' | b'\''))
                             && {
                                 let (next_lit, split) = pem_line_start(s, line);
-                                split.is_some() && is_pem_continuation(s, next_lit)
+                                split.is_some() && pem_continuation(s, next_lit).0
                             };
                         if !split_continues
-                            && ((clipped.is_some()
-                                && open.is_some_and(|(oq, _, _, wrapped)| oq == b'"' && !wrapped && line == next))
-                                || !continues)
+                            && (!continues
+                                || (clipped.is_some()
+                                    && !strong
+                                    && open.is_some_and(|(oq, _, _, wrapped)| oq == b'"' && !wrapped && line == next)))
                         {
                             return c;
                         }
                     }
+                    let upgrade = newline.is_none_or(|(_, _, cont)| !cont)
+                        && if newline.is_some() { strong } else { continues };
                     if matches!(next_unescaped_byte(s, line), Some((b'"' | b'\'', _)))
-                        || (line > next || newline.is_none()) && continues
+                        || (line > next && continues)
+                        || upgrade
                     {
                         return start;
                     }
@@ -1179,16 +1204,17 @@ fn armor_metadata_end(
                 }
                 Some(d) if w < d => return clipped.or(soft_clipped).unwrap_or(pos + slashes - w),
                 Some(_) => {}
-                None if newline.is_none_or(|(nw, _, cont)| {
-                    w < nw || (!cont && w == nw && (clipped.is_some() || soft_clipped.is_some()))
-                }) => {
-                    let need_cont = clipped.is_some() || soft_clipped.is_some();
+                None if newline.is_none_or(|(nw, _, cont)| w < nw || !cont) => {
+                    let narrower = newline.is_none_or(|(nw, _, _)| w < nw);
+                    let clipped_any = clipped.is_some() || soft_clipped.is_some();
+                    let need_cont = clipped_any || !narrower;
                     if need_cont && next < no_cont_until[quote_parity] {
                         pos = next;
                         continue;
                     }
                     let line = pem_line_start(s, next).0;
-                    let continues = is_pem_continuation(s, line);
+                    let (weak, strong) = pem_continuation(s, line);
+                    let continues = if !clipped_any && !narrower { strong } else { weak };
                     if !need_cont || continues {
                         newline = Some((w, pos + slashes - w, continues));
                     } else {
@@ -1254,6 +1280,9 @@ fn armor_metadata_end(
                         if !ambiguous_py && json && matches!(after_byte, None | Some((b',' | b'}' | b']' | b'\n' | b'\r', _))) {
                             return line_end.or(clipped).or(soft_clipped).unwrap_or(end);
                         }
+                        if clipped.is_none() && soft_clipped.is_none() {
+                            no_cont_until = [0; 2];
+                        }
                         if hard_close && !ambiguous_py {
                             clipped.get_or_insert(end);
                         } else {
@@ -1265,7 +1294,19 @@ fn armor_metadata_end(
         }
         pos = next;
     }
-    newline.map(|(_, i, _)| i).or(clipped).or(soft_clipped).unwrap_or(pos)
+    match (newline, clipped.or(soft_clipped)) {
+        (Some((_, nl, true)), Some(c)) if nl < c => {
+            let (next_lit, split) = pem_line_start(s, c);
+            if split.is_some() && pem_continuation(s, next_lit).0 {
+                nl
+            } else {
+                c
+            }
+        }
+        (Some((_, nl, _)), _) => nl,
+        (None, Some(c)) => c,
+        (None, None) => pos,
+    }
 }
 
 fn pem_line_start(s: &[u8], i: usize) -> (usize, Option<std::ops::Range<usize>>) {
@@ -1424,7 +1465,7 @@ fn close_split_literal(text: &str, end: usize, first: std::ops::Range<usize>, ou
     let s = text.as_bytes();
     let tail = scan(s, end, |b| b.is_ascii_whitespace());
     let Some((quote @ (b'"' | b'\''), next)) = next_unescaped_byte(s, tail) else { return end };
-    if quote == s[first.end - 1] || first.end >= end {
+    if next_unescaped_byte(s, first.start).is_some_and(|(fq, _)| quote == fq) || first.end >= end {
         return end;
     }
     let last = &text[tail..next];
@@ -2377,16 +2418,44 @@ mod tests {
             )),
             "k = (\"[PRIVATE KEY REDACTED]\"\")"
         );
-        // Raw newline after an inline key with an earlier continuing escaped `\n` must not drop `newline`.
+        // Raw newline after an inline key with an earlier continuing escaped `\n` must not drop `newline`,
+        // while a continuing `\n` before the closing quote must not leak space-separated/short tails before `c`.
         for input in [
             "KEY=\"-----BEGIN PRIVATE KEY----- Comment: say \"hi\"; ok\\nMIIECANARY0123456789abcdefABCDEF\"\n",
             "KEY=\"-----BEGIN PRIVATE KEY----- Comment: \"x\"}\\nMIIECANARY0123456789abcdefABCDEF\"\n",
             "KEY=\"-----BEGIN PRIVATE KEY----- Comment: Bob\\notes \"x\"}\\nMIIECANARY0123456789abcdefABCDEF\"\n",
+            "KEY=\"-----BEGIN PRIVATE KEY----- Comment: Bob\\notes \"x\"}\\\\nMIIECANARY0123456789abcdefABCDEF\"\n",
             "K1=\"-----BEGIN PRIVATE KEY-----\nMIIE123456789012\n-----END PRIVATE KEY----- \"; KEY=\"-----BEGIN PRIVATE KEY----- Comment: \"x\"}\\nMIIECANARY0123456789abcdefABCDEF\"\n",
             "k = \"-----BEGIN PRIVATE KEY-----\\n\" +\n \"MIIE123456789012\\n\" +\n \"-----END PRIVATE KEY-----\\n\"; KEY=\"-----BEGIN PRIVATE KEY----- Comment: \"x\"}\\nMIIECANARY0123456789abcdefABCDEF\"\n",
+            // Unclipped speculative `\notes` / `\new_key` in both depth=None and depth=Some(1) must not block body.
+            "KEY=\"-----BEGIN PRIVATE KEY----- Comment: Bob\\notes\\nMIIECANARY0123456789abcdefABCDEF\"",
+            "-----BEGIN PRIVATE KEY----- Comment: Bob\\notes\\nMIIECANARY0123456789abcdefABCDEF",
+            "KEY=\"-----BEGIN PRIVATE KEY----- Comment: C:\\new_key\\nMIIECANARY0123456789abcdefABCDEF\"",
+            "echo '-----BEGIN PGP PRIVATE KEY BLOCK----- Comment: \"hi\", ok\\n'\\''\\n' + 'lQOYBFCANARY0123456789abcdefABCDEF'",
+            "\"-----BEGIN PGP PRIVATE KEY BLOCK-----\\nComment: Bob\\notes\\nMIIECANARY0123456789abcdefABCDEF\"",
+            "-----BEGIN PRIVATE KEY-----\\nComment: Bob\\notes\\nMIIECANARY0123456789abcdefABCDEF",
+            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: C:\\new_key\\nMIIECANARY0123456789abcdefABCDEF\"",
+            // Clipped single-newline continuations in depth=Some(1)/Some(2) and mixed raw LF must redact body.
+            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: say \"hi\"; ok\\nMIIECANARY0123456789abcdefABCDEF\"",
+            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}\\nMIIECANARY0123456789abcdefABCDEF\"",
+            "KEY=\"-----BEGIN RSA PRIVATE KEY-----\\nComment: \"x\"; ok\\nProc-Type: 4,ENCRYPTED\\nMIIECANARY0123456789abcdefABCDEF\"",
+            "{\"k\": \"KEY=\\\"-----BEGIN PRIVATE KEY-----\\\\nComment: \\\"x\\\"; ok\\\\nMIIECANARY0123456789abcdefABCDEF\\\"\"}",
+            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: Bob\\notes \"x\"}\\nMIIECANARY0123456789abcdefABCDEF\"\n",
+            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY0123456789abcdefABCDEF\"",
         ] {
             let redacted = redact_secrets(input);
-            assert!(!redacted.contains("MIIECANARY"), "leaked body for {input:?} -> {redacted:?}");
+            assert!(!redacted.contains("CANARY"), "leaked body for {input:?} -> {redacted:?}");
+        }
+        // Continuing newline before closing quote must redact full value up to closing quote (both LF and EOF).
+        for tail in ["\n", ""] {
+            let space_body = format!(
+                "KEY=\"-----BEGIN RSA PRIVATE KEY----- Comment: work\\n\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYMjPm7U1Sb5c2xF0KuzeQx9IpqN3dYmQHkFoTgL2lZr8bKfUo4WnZcEjA0y CANARYtail1234==\"; echo ok{tail}"
+            );
+            assert_eq!(redact_secrets(&space_body), format!("KEY=\"{PEM_MARKER}\"; echo ok{tail}"));
+            let short_tail = format!(
+                "KEY=\"-----BEGIN RSA PRIVATE KEY----- Proc-Type: 4,ENCRYPTED\\nDEK-Info: AES-128-CBC,ABCDEF0123456789\\n\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\\nCANARYshort more\"; echo ok{tail}"
+            );
+            assert_eq!(redact_secrets(&short_tail), format!("KEY=\"{PEM_MARKER}\"; echo ok{tail}"));
         }
         // Escaped-newline floods after clipped/soft-clipped headers stay linear and preserve tail.
         let nl_flood = "\\n".repeat(4000);

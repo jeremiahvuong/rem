@@ -140,6 +140,13 @@ impl ProjectContext {
                 .all(|dir| matches!(repo_at(dir), RepoAt::Absent))
     }
 
+    pub(crate) fn missing_project_dir(&self, path: &Path) -> bool {
+        path.is_absolute()
+            && !path.is_dir()
+            && canonicalize_best_effort(path)
+                .is_some_and(|p| self.worktree_roots.iter().any(|root| p.starts_with(root)))
+    }
+
     pub fn accepts_mcp_dir(&self, path: &Path) -> bool {
         // A bare repo can identify the server, but is never a transcript root.
         self.owns(path)
@@ -152,20 +159,59 @@ impl ProjectContext {
     }
 
     pub(crate) fn remotes(&self) -> Option<ProjectRemotes> {
-        read_remotes(&self.git.as_ref()?.common_dir, &self.canonical_root)
+        read_remotes(self.git.as_ref()?)
     }
 }
 
 pub(crate) struct ProjectRemotes {
     /// The first fetch URL for origin (or the first fetch URL if there is no origin).
-    pub key: String,
+    key: Option<String>,
     urls: Vec<String>,
 }
 
 impl ProjectRemotes {
+    pub fn key(&self) -> Result<&str, &'static str> {
+        self.key.as_deref().ok_or("Cannot resolve a relative Git remote without the primary checkout. Use an absolute URL or configure core.worktree.")
+    }
+
     pub fn contains(&self, target: &str) -> bool {
         let norm = normalize_git_url(target, Path::new(""));
         self.urls.contains(&norm)
+    }
+
+    /// Resolve the destination in the bare cache's Git context. A temporary
+    /// remote lets Git apply both insteadOf and pushInsteadOf without saving
+    /// the URL or making a network request.
+    pub fn check_destination(&self, cache: &Path, target: &str) -> Result<(), String> {
+        const SAME: &str = "Choose a separate private Git repository for memory sync. This target is the project's own remote or checkout.";
+        const UNKNOWN: &str = "Could not verify Git sync destination";
+        self.key()?;
+        if self.contains(target) {
+            return Err(SAME.into());
+        }
+        if target.contains(['\r', '\n']) {
+            return Err(UNKNOWN.into());
+        }
+        let probe = probe_name(0);
+        let listing = list_remotes(&mut git_for_dir(cache), &[target]).ok_or(UNKNOWN)?;
+        let mut fetch = false;
+        let mut push = false;
+        for (name, url, kind) in listed_urls(&listing) {
+            if name != probe && name != target {
+                continue;
+            }
+            if self.contains(url) {
+                return Err(SAME.into());
+            }
+            if name == probe {
+                fetch |= kind == "fetch)";
+                push |= kind == "push)";
+            }
+        }
+        if !fetch || !push {
+            return Err(UNKNOWN.into());
+        }
+        Ok(())
     }
 }
 
@@ -536,38 +582,120 @@ pub(crate) fn git_for_dir(dir: &Path) -> Command {
     cmd
 }
 
-fn read_remotes(common_dir: &Path, root: &Path) -> Option<ProjectRemotes> {
-    // Only the remote sync path needs this. Let Git handle quoted values, comments and includes.
-    let out = git_for_dir(common_dir)
-        .args([
-            "config",
-            "--local",
-            "--includes",
-            "--null",
-            "--get-regexp",
-            r"^remote\..*\.(url|pushurl)$",
-        ])
+fn probe_name(index: usize) -> String {
+    format!("rem-check-{}-{index}", std::process::id())
+}
+
+// Git lists inherited remotes here even when `remote get-url` rejects them.
+// Temporary remotes let Git expand additional URLs without storing them.
+fn list_remotes(cmd: &mut Command, extra: &[&str]) -> Option<String> {
+    for (i, url) in extra.iter().enumerate() {
+        let var = format!("REM_CHECK_URL_{i}");
+        cmd.env(&var, url)
+            .arg(format!("--config-env=remote.{}.url={var}", probe_name(i)));
+    }
+    let out = cmd
+        .env("LC_ALL", "C")
+        .args(["remote", "-v"])
         .output()
         .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let config = String::from_utf8_lossy(&out.stdout);
-    let (mut first, mut origin) = (None, None);
-    let mut urls = Vec::new();
-    for (name, url) in config.split('\0').filter_map(|s| s.split_once('\n')) {
-        if url.is_empty() {
-            continue;
+    out.status
+        .success()
+        .then(|| String::from_utf8(out.stdout).ok())?
+}
+
+fn listed_urls(listing: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    listing.lines().filter_map(|line| {
+        let (name, entry) = line.split_once('\t')?;
+        // A push-only remote has a blank fetch line.
+        let (url, kind) = entry.rsplit_once(" (")?;
+        Some((name, url, kind))
+    })
+}
+
+fn read_remotes(repo: &GitRepo) -> Option<ProjectRemotes> {
+    // All worktrees publish the same database. Use one identity from the
+    // primary checkout, but protect destinations from every live checkout.
+    let mut main = repo.common_dir.clone();
+    let mut linked = Vec::new();
+    for root in repo.live_roots() {
+        match repo_at(&root) {
+            RepoAt::Checkout(dir) if dir != repo.common_dir => linked.push((dir, root)),
+            _ => main = root,
         }
-        if name.ends_with(".url") {
-            first.get_or_insert(urls.len());
-            if name == "remote.origin.url" {
-                origin.get_or_insert(urls.len());
+    }
+    let mut urls = vec![format!("file://{}", repo.common_dir.display())];
+    let mut key = None;
+    for (dir, root) in std::iter::once((repo.common_dir.clone(), main)).chain(linked) {
+        let git = |args: &[&str]| {
+            let out = git_for_dir(&dir)
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .ok()?;
+            // config --get-regexp returns 1 when this checkout has no matches.
+            match (args[0], out.status.code()) {
+                (_, Some(0)) | ("config", Some(1)) => String::from_utf8(out.stdout).ok(),
+                _ => None,
+            }
+        };
+        let config = git(&[
+            "config",
+            "--includes",
+            "--show-scope",
+            "--null",
+            "--get-regexp",
+            r"^(remote\..*\.(url|pushurl)|url\..*\.(insteadof|pushinsteadof))$",
+        ])?;
+        let mut entries = config.split_terminator('\0');
+        let mut names = std::collections::BTreeSet::new();
+        let mut extra = Vec::new();
+        let (mut first, mut origin) = (None, None);
+        let mut rewrites = false;
+        while let Some(scope) = entries.next() {
+            let (name, url) = entries.next()?.split_once('\n')?;
+            if name.starts_with("url.") {
+                rewrites = true;
+                continue;
+            }
+            if url.is_empty() {
+                continue;
+            }
+            let (remote, field) = name.strip_prefix("remote.")?.rsplit_once('.')?;
+            // remote -v lists only the first fetch URL of each remote.
+            if field == "url" && !names.insert(remote) {
+                extra.push(url);
+            }
+            // Inherited remotes are guarded but cannot opt a project into sync.
+            if matches!(scope, "local" | "worktree") && field == "url" {
+                first.get_or_insert(remote);
+                if remote == "origin" {
+                    origin.get_or_insert(remote);
+                }
+            }
+            urls.push(normalize_git_url(url, &root));
+        }
+        let missing_primary = root == repo.common_dir && !read_core_config(&dir).1;
+        if dir == repo.common_dir {
+            // A raw URL can itself be the name of a different remote.
+            let fetch = git(&["remote", "get-url", "--", origin.or(first)?])?;
+            key = Some(project_key(&normalize_git_url(&fetch, &root))?);
+        }
+        if rewrites || missing_primary {
+            let listing = list_remotes(git_for_dir(&dir).current_dir(&root), &extra)?;
+            for (_, url, _) in listed_urls(&listing) {
+                // --separate-git-dir may leave a linked checkout with no
+                // way to establish the base of the primary's relative URLs.
+                if missing_primary
+                    && Path::new(url).is_relative()
+                    && !url.split('/').next()?.contains(':')
+                {
+                    return Some(ProjectRemotes { key: None, urls });
+                }
+                urls.push(normalize_git_url(url, &root));
             }
         }
-        urls.push(normalize_git_url(url, root));
     }
-    let key = project_key(&urls[origin.or(first)?])?;
     Some(ProjectRemotes { key, urls })
 }
 
@@ -629,28 +757,47 @@ fn normalize_git_url(raw: &str, root: &Path) -> String {
     if host.ends_with(default_port) {
         host.truncate(host.len() - default_port.len());
     }
-    let mut norm = if host.is_empty() || scheme == "file" {
+    if host.is_empty() || scheme == "file" {
         let path = if scheme == "file" {
             Path::new("/").join(percent_decode(path, false))
         } else {
             root.join(path)
         };
-        fs::canonicalize(&path)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .into_owned()
-    } else {
-        let path = path
-            .trim_start_matches('/')
-            .split(['?', '#'])
-            .next()
-            .unwrap_or_default();
-        let mut name = format!("{host}/{path}");
-        if host == "github.com" {
-            name.make_ascii_lowercase();
-        }
-        name
-    };
+        // Git tries a .git suffix when the exact path isn't a repository.
+        // Two existing bare repositories named app and app.git are distinct.
+        // Linked checkouts publish to the same refs as their common directory.
+        let local = |p: &Path| match repo_at(p) {
+            RepoAt::Checkout(dir) => common_dir(&dir),
+            RepoAt::Admin => common_dir(&fs::canonicalize(p).ok()?),
+            // Git also accepts a worktree's .git pointer as the URL itself.
+            _ if p.is_file() => {
+                let dir = git_cmd(
+                    Path::new("."),
+                    &["rev-parse", "--resolve-git-dir", p.to_str()?],
+                )?;
+                common_dir(&fs::canonicalize(dir).ok()?)
+            }
+            _ => None,
+        };
+        let dir = local(&path)
+            .or_else(|| {
+                local(Path::new(&format!(
+                    "{}.git",
+                    path.to_string_lossy().trim_end_matches('/')
+                )))
+            })
+            .unwrap_or_else(|| fs::canonicalize(&path).unwrap_or(path));
+        return format!("file://{}", dir.display());
+    }
+    let path = path
+        .trim_start_matches('/')
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default();
+    let mut norm = format!("{host}/{path}");
+    if host == "github.com" {
+        norm.make_ascii_lowercase();
+    }
     norm.truncate(norm.trim_end_matches('/').len());
     norm.strip_suffix(".git")
         .unwrap_or(&norm)
@@ -808,7 +955,7 @@ pub(crate) mod tests {
     #[test]
     fn core_worktree_retains_main_checkout_from_linked_worktree() {
         let base = temp_dir("core-wt");
-        let main_dir = base.join("main");
+        let main_dir = base.join("primary/main");
         let sep_git = base.join("repo.git");
         let wt_dir = base.join("wt1");
         git(
@@ -824,7 +971,7 @@ pub(crate) mod tests {
             .unwrap()
             .owns(&main_dir));
 
-        git(&main_dir, &["config", "core.worktree", "../main"]);
+        git(&main_dir, &["remote", "add", "origin", "../code.git"]);
         git(
             &main_dir,
             &[
@@ -838,6 +985,26 @@ pub(crate) mod tests {
             ],
         );
         let mut ctx = ProjectContext::resolve(Some(&wt_dir)).unwrap();
+        let target = base.join("primary/code.git");
+        git(&target, &["init", "-q", "--bare"]);
+        let primary = ProjectContext::resolve(Some(&main_dir))
+            .unwrap()
+            .remotes()
+            .unwrap();
+        assert!(primary.contains(target.to_str().unwrap()));
+        let cache = base.join("memory.git");
+        git(&cache, &["init", "-q", "--bare"]);
+        let err = ctx
+            .remotes()
+            .unwrap()
+            .check_destination(&cache, target.to_str().unwrap())
+            .unwrap_err();
+        assert!(err.contains("relative"), "{err}");
+        git(&main_dir, &["config", "core.worktree", "../primary/main"]);
+        ctx.refresh_worktrees();
+        let linked = ctx.remotes().unwrap();
+        assert_eq!(linked.key, primary.key);
+        assert!(linked.contains(target.to_str().unwrap()));
         assert!(ctx.owns(&main_dir) && ctx.owns(&wt_dir));
         fs::remove_file(main_dir.join(".git")).unwrap();
         assert!(ProjectContext::resolve(Some(&sep_git))
@@ -1109,7 +1276,7 @@ pub(crate) mod tests {
             .remotes()
             .unwrap();
         // Changing the key would strand existing replicas in a different namespace.
-        assert_eq!(remotes.key, "app-8841da6385913f66");
+        assert_eq!(remotes.key().unwrap(), "app-8841da6385913f66");
         assert!(remotes.contains("https://host/org/app"));
         assert!(remotes.contains("git@host:org/other.git"));
         assert!(remotes.contains(root.join("mirror").to_str().unwrap()));
@@ -1135,11 +1302,26 @@ pub(crate) mod tests {
         }
         // Without a git remote there is nothing to match across machines, so it never syncs.
         let dir = env::temp_dir().join(format!("rem-nokey-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        assert!(ProjectContext::resolve(Some(&dir))
-            .unwrap()
-            .remotes()
-            .is_none());
+        git(&dir, &["init", "-q"]);
+        let ctx = ProjectContext::resolve(Some(&dir)).unwrap();
+        assert!(ctx.remotes().is_none());
+
+        // A linked checkout can share a database without any remotes of its own.
+        git(&dir, &["config", "extensions.worktreeConfig", "true"]);
+        git(
+            &dir,
+            &["config", "--worktree", "remote.origin.url", urls[0]],
+        );
+        git(
+            &dir,
+            &[
+                "worktree", "add", "-q", "--orphan", "-b", "linked", "linked",
+            ],
+        );
+        let linked = ProjectContext::resolve(Some(&dir.join("linked"))).unwrap();
+        let key = project_key("github.com/jeremiahvuong/rem").unwrap();
+        assert_eq!(ctx.remotes().unwrap().key().unwrap(), key);
+        assert_eq!(linked.remotes().unwrap().key().unwrap(), key);
         let _ = fs::remove_dir_all(&dir);
     }
 }

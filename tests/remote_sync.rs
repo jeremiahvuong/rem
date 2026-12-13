@@ -335,6 +335,115 @@ fn rewritten_fork_does_not_block_other_files_providers_or_publication() {
 }
 
 #[test]
+fn git_rewrites_cannot_publish_to_a_project_remote() {
+    let p = Project::new("rewrite-destination");
+    let dir = p.0.canonicalize().unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        out.stdout
+    };
+    let code = dir.join("code.git");
+    let memory = dir.join("memory.git");
+    for repo in [&code, &memory] {
+        git(&["init", "-q", "--bare", repo.to_str().unwrap()]);
+    }
+    let config = dir.join("rewrites");
+    fs::write(
+        &config,
+        format!(
+            // publish:code.git fetches from memory but pushes to the project.
+            "[url \"{}/\"]\n    insteadOf = short:\n    pushInsteadOf = publish:\n\
+             [url \"{}\"]\n    insteadOf = publish:code.git\n",
+            dir.display(),
+            memory.display()
+        ),
+    )
+    .unwrap();
+    let sync = |target: &str| {
+        p.rem("sync")
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .env("REM_REMOTE", target)
+            .output()
+            .unwrap()
+    };
+    // The remote's worktrees and their Git directories share one set of refs.
+    git(&[
+        "-C", "code.git", "worktree", "add", "-q", "--orphan", "-b", "topic", "../topic",
+    ]);
+    let topic = dir.join("topic");
+    let gitfile = topic.join(".git");
+    let admin = format!("file://{}/worktrees/topic", code.display());
+    let code_url = code.to_str().unwrap();
+    for (origin, target) in [
+        ("short:code.git", code_url),
+        ("publish:code.git", code_url),
+        (code_url, "short:code.git"),
+        (code_url, "publish:code.git"),
+        (code_url, "short:code"),
+        (code_url, topic.to_str().unwrap()),
+        (topic.to_str().unwrap(), code_url),
+        (code_url, admin.as_str()),
+        (admin.as_str(), code_url),
+        (gitfile.to_str().unwrap(), code_url),
+        (code_url, gitfile.to_str().unwrap()),
+    ] {
+        git(&["remote", "set-url", "origin", origin]);
+        let out = sync(target);
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("project's own remote"),
+            "{origin} -> {target}: {out:?}"
+        );
+    }
+    // Even a sync started in the primary checkout must guard linked worktrees.
+    git(&["remote", "set-url", "origin", "team:code.git"]);
+    git(&["config", "extensions.worktreeConfig", "true"]);
+    git(&[
+        "worktree", "add", "-q", "--orphan", "-b", "linked", "linked",
+    ]);
+    for checkout in [&dir, &dir.join("linked")] {
+        let out = sync(checkout.to_str().unwrap());
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("project's own remote"),
+            "{checkout:?}: {out:?}"
+        );
+    }
+    let rewrite = format!("url.{}/.pushInsteadOf", dir.display());
+    for (key, value) in [("remote.publish.url", code_url), (&rewrite, "team:")] {
+        git(&["-C", "linked", "config", "--worktree", key, value]);
+        let out = sync(code_url);
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("project's own remote"),
+            "{key}: {out:?}"
+        );
+        git(&["-C", "linked", "config", "--worktree", "--unset", key]);
+    }
+    // Git lists inherited remotes but rejects individual get-url queries for them.
+    // A separate push URL also hides additional fetch URLs in the listing.
+    let mut global = fs::OpenOptions::new().append(true).open(&config).unwrap();
+    writeln!(global, "[remote \"inherited\"]\n url = short:other.git\n url = short:code.git\n pushurl = short:mirror.git").unwrap();
+    let out = sync(code_url);
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("project's own remote"),
+        "{out:?}"
+    );
+    let out = sync("short:memory.git");
+    assert!(out.status.success(), "{out:?}");
+    for (repo, empty) in [(&code, true), (&memory, false)] {
+        let refs = git(&["-C", repo.to_str().unwrap(), "for-each-ref", "refs/rem"]);
+        assert_eq!(refs.is_empty(), empty);
+    }
+}
+
+#[test]
 fn relative_git_environment_cannot_redirect_a_pinned_projects_remote() {
     let project = Project::new("pinned");
     let caller = Project::new("caller");

@@ -182,12 +182,14 @@ pub fn replica_id(store: &Store) -> Result<String, String> {
 pub fn print_status(store: &Store, ctx: &ProjectContext) -> Result<(), String> {
     let Some(url) = target() else { return Ok(()) };
     let st = load_state(store)?;
-    let project = ctx.remotes().map(|r| r.key);
+    let project = ctx.remotes();
     println!("remote       : {}", display_target(&url));
     println!(
         "project_key  : {}",
         project
-            .as_deref()
+            .as_ref()
+            .map(ProjectRemotes::key)
+            .transpose()?
             .unwrap_or("- (no git remote; not synced)")
     );
     println!(
@@ -274,9 +276,7 @@ impl Remote {
                 return Err(format!("failed to lock {}: {e}", path.display()))
             }
         }
-        let result = if self.project.contains(&self.url) {
-            Err("Choose a separate private Git repository for memory sync. This target is the project's own remote.".into())
-        } else {
+        let result = {
             // Use SQLite's bounded page cache for sequential scans, then restore the reader's settings.
             let conn = store.conn();
             let mmap = conn
@@ -309,6 +309,7 @@ impl Remote {
                 .map_err(|e| format!("failed to create {}: {e}", self.git.display()))?;
             git(&self.git, &["init", "--bare", "-q"], None, LOCAL_TIMEOUT)?;
         }
+        self.project.check_destination(&self.git, &self.url)?;
         let mut stats = RemoteSyncStats::default();
         let mut state = load_state(store)?;
         let target = format!("{:016x}", fnv1a_64(display_target(&self.url).as_bytes()));
@@ -335,7 +336,7 @@ impl Remote {
                 }
                 Publish::StaleCursor => {
                     // A new identity has no parent, so this can happen only once.
-                    state = reset_namespace(store, &self.project.key, &target, true)?;
+                    state = reset_namespace(store, self.project.key()?, &target, true)?;
                     stats.peers_synced = 0;
                     continue;
                 }
@@ -353,10 +354,10 @@ impl Remote {
         target: &str,
         pull: bool,
     ) -> Result<Vec<(String, String)>, String> {
-        let key = &self.project.key;
+        let key = self.project.key()?;
         let prefix = format!("refs/rem/{key}/");
-        let same =
-            state.target_hash.as_deref() == Some(target) && state.project_key.as_ref() == Some(key);
+        let same = state.target_hash.as_deref() == Some(target)
+            && state.project_key.as_deref() == Some(key);
         let cached = state
             .published_oid
             .as_ref()
@@ -921,7 +922,7 @@ impl Remote {
             args.extend(["-p", base]);
         }
         let commit = git_line(dir, &args, None)?;
-        let name = format!("refs/rem/{}/{}", self.project.key, st.replica);
+        let name = format!("refs/rem/{}/{}", self.project.key()?, st.replica);
         // Only extend our acknowledged parent. A concurrent writer or a copied DB must
         // never rewind the published ref, even if our local cache still has an older tip.
         let lease = format!(
@@ -1281,7 +1282,8 @@ mod tests {
         }
 
         fn chunk_count(&self) -> usize {
-            let key = self.ctx.remotes().unwrap().key;
+            let project = self.ctx.remotes().unwrap();
+            let key = project.key().unwrap();
             let tip = rev_parse(
                 &self.sync_git,
                 &format!("refs/rem/{key}/{}", replica_id(&self.store).unwrap()),
@@ -1310,6 +1312,49 @@ mod tests {
 
     fn count(store: &Store, sql: &str) -> i64 {
         store.conn().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn sync_uses_the_repository_behind_an_alias() {
+        use crate::project::tests::git;
+        let base = mk_tmp("alias");
+        let url = bare(&base);
+        let one = base.join("project");
+        let two = base.join("project.git");
+        for repo in [&one, &two] {
+            git(repo, &["init", "--bare", "-q"]);
+        }
+        for (alias, first, second) in [
+            (
+                "upstream",
+                "https://one.invalid/app.git",
+                "https://two.invalid/app.git",
+            ),
+            ("team-app", one.to_str().unwrap(), two.to_str().unwrap()),
+        ] {
+            let new = |name, dest| {
+                let m = Machine::new(&base, &format!("{alias}-{name}"), alias, "cache");
+                let dir = &m.ctx.canonical_root;
+                // The primary worktree's origin takes precedence over a shared upstream.
+                git(dir, &["config", "extensions.worktreeConfig", "true"]);
+                git(dir, &["config", "--unset", "remote.origin.url"]);
+                git(dir, &["config", "--worktree", "remote.origin.url", alias]);
+                git(
+                    dir,
+                    &["remote", "add", "upstream", "https://mirror.invalid/app"],
+                );
+                git(dir, &["config", &format!("url.{dest}.insteadOf"), alias]);
+                m
+            };
+            let a = new("a", first);
+            let b = new("b", second);
+            let clone = Machine::new(&base, &format!("{alias}-c"), first, "cache");
+            a.add("s", 0, "project one");
+            a.sync(&url);
+            assert_eq!(b.sync(&url).imported_events, 0, "{alias}");
+            assert_eq!(clone.sync(&url).imported_events, 1, "{alias}");
+        }
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -1658,17 +1703,25 @@ mod tests {
         let url = bare(&base);
         let new = |dir| Machine::new(&base, dir, "git@github.com:org/app", "cache");
         let (a, b, c) = (new("a"), new("b"), new("c"));
-        for (m, turn) in [(&a, "from a"), (&b, "from b")] {
+        for (m, turn, at) in [(&a, "from a", 101), (&b, "from b", 102)] {
             m.store.conn().execute_batch(
                 "CREATE TRIGGER no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'updated an event'); END;"
             ).unwrap();
+            // The first decision was copied. The next two were made independently.
+            let sid = "rem~t~T";
+            m.store.seed_session(sid, Some("T"), "agent", 100);
+            for ts in [100, at] {
+                m.store
+                    .append_event(sid, None, ts, "decision", None, "approved", None)
+                    .unwrap();
+            }
             m.add("identical", 0, "same");
             m.add("named", 0, "shared opening");
             m.add("named", 1, turn);
             m.add("named", 2, &format!("{turn} again"));
         }
         a.sync(&url);
-        assert_eq!(b.sync(&url).exported_events, 2);
+        assert_eq!(b.sync(&url).exported_events, 3);
         a.sync(&url);
         c.sync(&url);
         a.add("named", 3, "later update");
@@ -1682,9 +1735,14 @@ mod tests {
             assert_eq!(m.sync(&url).imported_events, 0);
             assert_eq!(
                 count(&m.store, "SELECT count(DISTINCT content) FROM events"),
-                7
+                8
             );
-            assert_eq!(count(&m.store, "SELECT count(*) FROM events"), 7);
+            assert_eq!(count(&m.store, "SELECT count(*) FROM events"), 10);
+            assert_eq!(
+                count(&m.store, "SELECT count(DISTINCT ts) FROM events JOIN sessions USING (session_id)
+                 WHERE thread_id='T' AND role='decision' AND content='approved' AND ts IN (100,101,102)"),
+                3
+            );
         }
         let _ = fs::remove_dir_all(&base);
     }
@@ -1801,7 +1859,8 @@ mod tests {
         let b = Machine::new(&base, "b", "git@github.com:org/app", "cache-b");
         a.add("healthy", 0, "healthy");
         a.sync(&url);
-        let key = a.ctx.remotes().unwrap().key;
+        let project = a.ctx.remotes().unwrap();
+        let key = project.key().unwrap();
         let bad = format!("refs/rem/{key}/0000000000000001");
         let oid = hash_object(&url, b"{").unwrap();
         let listing = format!("100644 blob {oid}\tmeta.json\n");

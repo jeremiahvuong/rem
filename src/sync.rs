@@ -90,8 +90,9 @@ fn sync_at(
         .conn()
         .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
         .map_err(|e| e.to_string())?;
-    // Only the current verified roots can make a skipped rollout eligible.
-    let scope = hints::hash(&ctx.worktree_roots);
+    // Invalidate old skip hints that could hide a temporarily missing cwd.
+    // Hints for ingested prefixes are independent of the skip policy.
+    let scope = hints::hash(&(2u8, &ctx.worktree_roots));
     let stamp = (version, scope);
     let mut cursors = match store.cursor_cache.take() {
         Some((cached, cursors)) if cached == stamp => cursors,
@@ -563,7 +564,9 @@ fn ingest_claude_file(
         is_adopted,
         parent_log,
     } = candidate;
-    let Some(mut log) = Jsonl::open(&path, cursors, |_| is_adopted) else {
+    // Claude candidates are already scoped to project directories or adopted IDs.
+    // A skipped file can become local again without its contents changing.
+    let Some(mut log) = Jsonl::open(&path, cursors, |_| true) else {
         return Ok(());
     };
     // Check from byte zero even for old positive cursors. A subagent can inherit its
@@ -585,7 +588,10 @@ fn ingest_claude_file(
         });
         let Some(cwd) = cwd else { return Ok(()) }; // No header yet. Retry without a cursor.
         if !matcher.matches(cwd) {
-            if cursors.get(&log.key).is_none_or(|old| old.seq == 0) {
+            if cursors
+                .get(&log.key)
+                .is_none_or(|old| old.seq == 0 && !old.unchanged(log.cursor.mtime, log.len))
+            {
                 log.cursor.offset = log.len;
                 skipped_cursors.push((log.key, log.cursor));
             }
@@ -915,12 +921,15 @@ fn ingest_codex_file(
     }
     let provider_id = meta_id.unwrap_or_else(|| rollout_id(stem));
     log.cursor.codex_id_hash = Some(hints::hash(if valid { provider_id } else { "" }));
-    let eligible = valid
-        && (scan.exact.contains(provider_id)
-            || payload["cwd"]
-                .as_str()
-                .is_some_and(|cwd| matcher.matches(cwd)));
+    let cwd = payload["cwd"].as_str();
+    let eligible =
+        valid && (scan.exact.contains(provider_id) || cwd.is_some_and(|cwd| matcher.matches(cwd)));
     if !eligible {
+        // Keep retrying an unresolved project directory. Only a successful
+        // ownership check or explicit adoption can authorize ingestion.
+        if valid && cwd.is_some_and(|cwd| matcher.ctx().missing_project_dir(Path::new(cwd))) {
+            return Ok(());
+        }
         // An outage or malformed replacement can't advance a previously ingested file.
         if let Some(old) = cursors.get_mut(&log.key) {
             if old.seq != 0 {
@@ -2144,6 +2153,55 @@ mod tests {
             .execute("UPDATE ingest_cursors SET next_seq = 2", [])
             .unwrap();
         assert_eq!(restored(), store.load_all_cursors().unwrap());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn missing_working_directory_is_rechecked_without_changing_the_log() {
+        let home = test_home("missing-cwd");
+        let claude = home
+            .join(".claude/projects")
+            .join(encode_claude_project_dir(&home));
+        fs::create_dir_all(&claude).unwrap();
+        let ctx = ProjectContext::resolve(Some(&home)).unwrap();
+        let sync = |s: &mut Store| {
+            sync_at(s, &ctx, &home, &home.join("absent"))
+                .unwrap()
+                .events_added
+        };
+        for cold in [false, true] {
+            let cwd = home.join("restored");
+            let nested = home.join("nested");
+            for (path, text) in [(&cwd, "ours"), (&nested, "foreign")] {
+                fs::write(
+                    claude.join(format!("{text}.jsonl")),
+                    format!("{}\n", claude_msg(path, text, text)),
+                )
+                .unwrap();
+                fs::write(
+                    home.join(format!(".codex/sessions/{text}.jsonl")),
+                    format!(
+                        "{}\n{}\n",
+                        codex_meta(&format!("cx-{text}"), path),
+                        codex_msg("user", text)
+                    ),
+                )
+                .unwrap();
+            }
+            let db = home.join(format!("{cold}.db"));
+            let mut store = Store::open(&db).unwrap();
+            assert_eq!(sync(&mut store), 0);
+            fs::create_dir(&cwd).unwrap();
+            git(&nested, &["init", "-q"]);
+            if cold {
+                store = Store::open(&db).unwrap();
+            }
+            assert_eq!(sync(&mut store), 2);
+            assert_eq!(sync(&mut store), 0);
+            assert_eq!(all_contents(&store), ["ours", "ours"]);
+            fs::remove_dir(cwd).unwrap();
+            fs::remove_dir_all(nested).unwrap();
+        }
         fs::remove_dir_all(home).unwrap();
     }
 

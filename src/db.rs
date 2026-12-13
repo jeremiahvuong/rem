@@ -2178,6 +2178,9 @@ fn classify_wrapped_line(
     let mut prev_byte = None::<u8>;
     let mut header_end: Option<usize> = None;
     let mut in_armor_quote: Option<(u8, usize)> = None;
+    let (mut brace, mut bracket) = (0usize, 0usize);
+    let mut unmatched_after_best = false;
+    let mut unmatched_after_header = false;
 
     while j < line_end {
         let Some((c, next)) = next_unescaped_byte(s, j) else {
@@ -2191,11 +2194,12 @@ fn classify_wrapped_line(
             break;
         }
         if matches!(c, b'"' | b'\'') && next <= line_end {
-            let w = next - j;
+            let w = if s[next - 1] == c { escape_width(next - j) } else { next - j };
             if let Some((aq, aw)) = in_armor_quote {
                 if c == aq && w == aw {
                     in_armor_quote = None;
-                    header_end.get_or_insert(next);
+                    header_end = Some(next);
+                    unmatched_after_header = false;
                 }
                 tok = PemTok::default();
                 prev_byte = Some(c);
@@ -2234,8 +2238,14 @@ fn classify_wrapped_line(
                 }
                 if (ws == next || saw_nl) && ws < line_end {
                     if let Some((q2, q2_next)) = next_unescaped_byte(s, ws) {
-                        if q2 == c && q2_next - ws == w && q2_next <= line_end {
-                            header_end.get_or_insert(q2_next);
+                        let w2 = if s[q2_next - 1] == q2 {
+                            escape_width(q2_next - ws)
+                        } else {
+                            q2_next - ws
+                        };
+                        if q2 == c && w2 == w && q2_next <= line_end {
+                            header_end = Some(q2_next);
+                            unmatched_after_header = false;
                         }
                     }
                 }
@@ -2246,6 +2256,21 @@ fn classify_wrapped_line(
             prev_byte = Some(c);
             j = next;
             continue;
+        }
+        match c {
+            b'{' => brace += 1,
+            b'}' if brace > 0 => brace -= 1,
+            b'}' => {
+                unmatched_after_best |= best_kind > 0;
+                unmatched_after_header |= header_end.is_some();
+            }
+            b'[' => bracket += 1,
+            b']' if bracket > 0 => bracket -= 1,
+            b']' => {
+                unmatched_after_best |= best_kind > 0;
+                unmatched_after_header |= header_end.is_some();
+            }
+            _ => {}
         }
         if base64_byte(c) {
             if tok.len == 0 {
@@ -2297,8 +2322,9 @@ fn classify_wrapped_line(
             (0, j, Some(c), next, next)
         };
         if tok.len >= 4 && pad_len <= 2 {
+            let has_body = saw_body || best_kind == 3;
             let starts_slash = tok.prefix[0] == b'/';
-            let looks_path = !(saw_body
+            let looks_path = !(has_body
                 && (pad_len > 0
                     || (tok.has_plus && (tok.has_upper || tok.has_digit))
                     || (prev_len >= 16 && tok.len == prev_len)))
@@ -2334,20 +2360,21 @@ fn classify_wrapped_line(
                         && (tok.len >= 32
                             || (tok.len >= 24 && (tok.has_plus || tok.slash_count > 0 || tok.has_upper2)))
                         && ((tok.has_upper && tok.has_lower) || tok.has_plus || tok.slash_count > 0))
-                    || (saw_body
+                    || (has_body
                         && tok.non_hex
                         && tok.len >= 16
                         && (has_sym || (tok.has_upper2 && tok.has_lower)))
-                    || (saw_body && pad_len > 0 && tok.len >= 4)
-                    || (saw_body && prev_len >= 8 && tok.len == prev_len);
+                    || (has_body && pad_len > 0 && tok.len >= 4)
+                    || (has_body && prev_len >= 8 && tok.len == prev_len);
                 let short_q = tok.non_hex
                     && tok.len >= 8
                     && ((has_sym && (tok.has_upper || tok.has_lower)) || (tok.has_upper2 && tok.has_lower));
                 let kind = if strong { 3 } else if short_q { 2 } else { 0 };
-                if kind > best_kind {
+                if kind > 0 && kind >= best_kind {
                     best_kind = kind;
                     best_end = tok_end;
                     best_len = tok.len;
+                    unmatched_after_best = false;
                 }
             }
         }
@@ -2356,15 +2383,10 @@ fn classify_wrapped_line(
         j = next_j;
     }
     if best_kind > 0 {
-        return (
-            best_kind,
-            best_end,
-            best_len,
-            has_unmatched_closer(line, best_end - line_start),
-        );
+        return (best_kind, best_end, best_len, unmatched_after_best);
     }
-    if let Some(he) = header_end.or(in_armor_quote.map(|_| line_end)) {
-        return (1, line_end, 0, has_unmatched_closer(line, he - line_start));
+    if header_end.is_some() || in_armor_quote.is_some() {
+        return (1, line_end, 0, unmatched_after_header && in_armor_quote.is_none());
     }
     let mut et = trimmed.len();
     while et > 0 && matches!(trimmed[et - 1], b';' | b',' | b')') {
@@ -4031,11 +4053,11 @@ mod tests {
             format!("10: k = \"-----BEGIN PRIVATE KEY-----\"\n11: k += \"{a}\"\n12: k += \"{c}\"\n13: KEEP"),
             format!("worker: echo \"-----BEGIN PRIVATE KEY-----\" > k\nworker: echo \"{a}\" >> k\nWarning: disk almost full\nworker: echo \"{c}\" >> k\nKEEP"),
             format!("echo \"-----BEGIN PRIVATE KEY-----\" > k\necho \"{a}\" >> k\n75%] [ok]\necho \"{c}\" >> k; }}\nKEEP"),
-            "1] k = \"-----BEGIN PGP PRIVATE KEY BLOCK-----\"\n2] k += \"Comment: \\\"prod\\\" 50%] key\"\n3] k += \"\\n\"\n4] k += \"lQOYBFCANARY1234567890abcdef1234567890\"\n5] KEEP".to_string(),
-            format!("chunks.append(\"-----BEGIN PRIVATE KEY-----\")\nchunks.extend([\"{a}\"])\nchunks.extend([\"{c}\"])\nKEEP"),
+            "1] k = \"-----BEGIN PGP PRIVATE KEY BLOCK-----\"\n2] k += \"Version: GnuPG\", \"Comment: \\\"prod\\\" 50%] key\"\n3] k += \"\\n\"\n4] k += \"lQOYBFCANARY1234567890abcdef1234567890\"\n5] KEEP".to_string(),
+            format!("chunks.append(\"-----BEGIN PGP PRIVATE KEY BLOCK-----\")\nchunks.extend([\"Comment: 50%] prod\"])\nchunks.extend([\"\\n\"])\nchunks.extend([\"{a}\", \"{c}\"])\nKEEP"),
             format!("echo \"-----BEGIN PRIVATE KEY-----\" > k\n{{ echo \"${{P1:-\"{a}\"}}\" >> k; }}\necho \"{c}\" >> k\nKEEP"),
             format!("let k = \"-----BEGIN PRIVATE KEY-----\\n\";\nk += \"{a}\\n\";\nk += \"/Ab+9xQk1\\n\";\nKEEP"),
-            format!("k = \"-----BEGIN PRIVATE KEY-----\"\nk += \"{a}\", \"next\": 1\nKEEP"),
+            format!("k = \"-----BEGIN PRIVATE KEY-----\"\nk += \"{a}\" + \"{c}\", \"next\": 1\nKEEP"),
         ] {
             let out = redact_secrets(&input);
             assert!(
@@ -4107,8 +4129,12 @@ mod tests {
                 "const cert = \"MIIDXTCC",
             ),
             (
-                "let k = \"-----BEGIN PGP PRIVATE KEY BLOCK-----\";\nlet a = \"Comment: see docs\", b = { \"token\": \"A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6\" };".to_string(),
+                "let k = \"-----BEGIN PGP PRIVATE KEY BLOCK-----\";\nlet a = \"Comment: path\\\\\", b = { \"token\": \"A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6\" };".to_string(),
                 "\"token\": \"A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6\"",
+            ),
+            (
+                "let k = \"-----BEGIN PGP PRIVATE KEY BLOCK-----\";\nlet a = \"Comment: {v1\\\\\"; }\nconst cert = \"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\";".to_string(),
+                "const cert = \"MIIDXTCC",
             ),
             (
                 format!("K=\"-----BEGIN PRIVATE KEY-----\"\nK+=\"{a}\"\nOUT=\"/tmp/g++/output\"\nKEEP"),

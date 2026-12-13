@@ -171,8 +171,12 @@ fn shared_transcript_keeps_each_writers_next_turn_in_both_arrival_orders() {
         sync(&a);
         sync(&b);
         for p in [&a, &b] {
-            sync(p);
             let db = Connection::open(p.0.join("rem.db")).unwrap();
+            // A restart without a usable hint must find both shared and forked source links.
+            db.execute("UPDATE ingest_cursors SET mtime_ms = 0", []).unwrap();
+            sync(p);
+            let links: i64 = db.query_row("SELECT count(*) FROM transcript_events", [], |r| r.get(0)).unwrap();
+            assert_eq!(links, 2);
             let turns: String = db.query_row(
                 "SELECT group_concat(content, '|') FROM (SELECT content FROM events ORDER BY content)",
                 [], |r| r.get(0),
@@ -200,7 +204,9 @@ fn rewritten_fork_does_not_block_other_files_providers_or_publication() {
     let turn = |text: &str| format!("{}\n", json!({"type":"user", "cwd":root,
         "message":{"role":"user","content":text}}));
     let log = dir.join("s.jsonl");
-    let original = turn("local history before a rewrite");
+    let first = format!("{}\n", json!({"type":"user","sessionId":"other","cwd":root,
+        "message":{"role":"user","content":"previous"}}));
+    let original = first.clone() + &turn("local history before a rewrite");
     fs::write(&log, &original).unwrap();
     assert!(p.rem("sync").output().unwrap().status.success());
     let cursor = || db.query_row(
@@ -208,7 +214,9 @@ fn rewritten_fork_does_not_block_other_files_providers_or_publication() {
         [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
     ).unwrap();
     let before = cursor();
-    fs::write(&log, turn("shorter")).unwrap();
+    // Insert a changed first turn before failing on the second. Its link, event,
+    // session update and FTS entry must all roll back with this file.
+    fs::write(&log, first.replace("previous", "transient") + &turn("shorter")).unwrap();
     fs::write(dir.join("z.jsonl"), turn("other Claude turn")).unwrap();
     let codex = p.0.join(".codex/sessions");
     fs::create_dir_all(&codex).unwrap();
@@ -222,24 +230,45 @@ fn rewritten_fork_does_not_block_other_files_providers_or_publication() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("unresolved local turn conflict"));
         assert_eq!(cursor(), before);
         let published: i64 = db.query_row("SELECT export_seq FROM remote_state", [], |r| r.get(0)).unwrap();
-        assert_eq!(published, 3);
+        assert_eq!(published, 4);
+        let links: i64 = db.query_row("SELECT count(*) FROM transcript_events", [], |r| r.get(0)).unwrap();
+        assert_eq!(links, 4);
+        let hits: i64 = db.query_row("SELECT count(*) FROM events_fts WHERE events_fts MATCH 'transient'", [], |r| r.get(0)).unwrap();
+        assert_eq!(hits, 0);
     }
     let texts: String = db.query_row(
         "SELECT group_concat(content, '|') FROM (SELECT content FROM events ORDER BY content)",
         [], |r| r.get(0),
     ).unwrap();
-    assert_eq!(texts, "Codex turn|local history before a rewrite|other Claude turn|peer");
+    assert_eq!(texts, "Codex turn|local history before a rewrite|other Claude turn|peer|previous");
+    let peer = Project::new("rewrite-peer");
+    for _ in 0..2 {
+        assert!(peer.rem("sync").env("REM_REMOTE", p.0.join("memory.git")).output().unwrap().status.success());
+    }
+    let reader = Connection::open(peer.0.join("rem.db")).unwrap();
+    let received: String = reader.query_row(
+        "SELECT group_concat(content, '|') FROM (SELECT content FROM events ORDER BY content)",
+        [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(received, "Codex turn|local history before a rewrite|other Claude turn|previous");
     fs::write(&log, original + &turn("resumed")).unwrap();
     assert!(p.rem("sync").output().unwrap().status.success());
-    assert_eq!(cursor().1, 2);
+    assert_eq!(cursor().1, 3);
 
-    // SQLite failures must still fail the sync.
-    db.execute_batch("CREATE TRIGGER fail_insert BEFORE INSERT ON events
+    // A storage failure writing a link after the event must still fail the sync.
+    db.execute_batch("CREATE TRIGGER fail_insert BEFORE INSERT ON transcript_events
                       BEGIN SELECT RAISE(ABORT, 'write failure'); END;").unwrap();
     fs::write(dir.join("next.jsonl"), turn("storage check")).unwrap();
     let output = p.rem("sync").output().unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("write failure"));
+    let retry = || db.query_row("SELECT (SELECT count(*) FROM events WHERE content = 'storage check'),
+        (SELECT count(*) FROM ingest_cursors WHERE file_path LIKE '%/next.jsonl')",
+        [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap();
+    assert_eq!(retry(), (0, 0));
+    db.execute_batch("DROP TRIGGER fail_insert").unwrap();
+    assert!(p.rem("sync").output().unwrap().status.success());
+    assert_eq!(retry(), (1, 1));
 }
 
 #[test]

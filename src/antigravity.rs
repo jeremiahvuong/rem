@@ -8,10 +8,10 @@
 //!   every step:       5.1.1 created-at (unix seconds)
 //! `conversation_summaries.db` maps each conversation to its title and workspace folders.
 
-use crate::db::{now_ms, open_foreign, AppendError, Store};
+use crate::db::{is_manual_session_id, now_ms, open_foreign, AppendError, Cursor, Store, Transcript};
 use crate::sync::{
     clean_user_prompt, extract_file_paths_from_json, file_mtime_and_len, first_line_title,
-    save_cursor, CursorMap, ProjectMatcher, SyncStats,
+    ExtractedEvent as Event, CursorMap, ProjectMatcher, SyncStats,
 };
 use rusqlite::Connection;
 use serde_json::Value;
@@ -25,8 +25,6 @@ const STEP_TOOL: i64 = 132;
 /// Steps below this status are still running; 3 is done and higher values are errors/cancels.
 const STATUS_DONE: i64 = 3;
 
-type Event = (String, Option<String>, String, Option<String>); // (role, tool_name, text, files)
-
 #[cfg(test)]
 pub fn sync_antigravity(
     store: &mut Store,
@@ -34,7 +32,7 @@ pub fn sync_antigravity(
     home: &Path,
     stats: &mut SyncStats,
 ) -> Result<(), String> {
-    let mut cursors = store.load_all_cursors();
+    let mut cursors = store.load_all_cursors().unwrap();
     let mut matcher = ProjectMatcher::new(ctx);
     sync_antigravity_with_cache(
         store,
@@ -68,7 +66,7 @@ pub(crate) fn sync_antigravity_with_cache(
                     .iter()
                     .filter_map(|u| u.strip_prefix("file://"))
                     .any(|p| matcher.matches(&p.replace("%20", " ")));
-            if !include {
+            if !include || is_manual_session_id(&id) {
                 continue;
             }
             stats.files_scanned += 1;
@@ -83,7 +81,7 @@ pub(crate) fn sync_antigravity_with_cache(
 /// T3 Code keeps one Antigravity data dir per install; the standalone CLI uses ~/.gemini.
 fn data_dirs(home: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![home.join(".gemini/antigravity-cli")];
-    if let Ok(entries) = fs::read_dir(home.join(".t3/userdata/providers/antigravity")) {
+    if let Ok(entries) = fs::read_dir(crate::t3::userdata(home).join("providers/antigravity")) {
         dirs.extend(entries.flatten().map(|e| e.path().join("antigravity-acp")));
     }
     dirs.retain(|d| d.join("conversation_summaries.db").is_file());
@@ -93,8 +91,20 @@ fn data_dirs(home: &Path) -> Vec<PathBuf> {
 fn list_conversations(summaries: &Connection) -> rusqlite::Result<Vec<(String, String, String)>> {
     let mut stmt =
         summaries.prepare("SELECT conversation_id, title, workspace_uris FROM conversation_summaries")?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-    rows.collect()
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let Ok(id) = row.get::<_, String>(0) else {
+            continue;
+        };
+        if id.trim().is_empty() {
+            continue;
+        }
+        let title = row.get::<_, Option<String>>(1).ok().flatten().unwrap_or_default();
+        let uris = row.get::<_, Option<String>>(2).ok().flatten().unwrap_or_default();
+        out.push((id, title, uris));
+    }
+    Ok(out)
 }
 
 fn ingest_conversation(
@@ -118,8 +128,9 @@ fn ingest_conversation(
     let key = db.to_string_lossy().to_string();
     // For Antigravity the cursor's byte_offset column holds the next step idx to read.
     // Re-check files modified within the last 2s to avoid missing same-ms status flips.
-    let (start_idx, prev_mtime, mut next_seq) = cursors.get(&key).copied().unwrap_or((0, 0, 0));
-    if prev_mtime == mtime && now_ms().saturating_sub(mtime) >= 2_000 {
+    let (start_idx, prev_mtime, next_seq) = cursors.get(&key).map(|c| (c.offset, c.mtime, c.seq)).unwrap_or_default();
+    let is_recent = now_ms().saturating_sub(mtime) < 2_000;
+    if prev_mtime != 0 && prev_mtime == mtime && !is_recent {
         return Ok(());
     }
     let Some(conn) = open_foreign(db) else {
@@ -135,210 +146,182 @@ fn ingest_conversation(
     };
     let title = (!title.is_empty()).then_some(title);
 
-    let added = {
-        let tx = store.conn().unchecked_transaction().map_err(|e| e.to_string())?;
-        let mut next_idx = start_idx as i64;
-        let mut added = 0usize;
-        let mut stopped_on_running = false;
-        let mut session_ensured = false;
-        let mut session_max_ts = 0i64;
-        let mut session_thread_id: Option<String> = None;
-        let mut session_auto_title: Option<String> = None;
-        let mut session_dirty = false;
+    let tx = store.conn().unchecked_transaction()?;
+    let mut source = Transcript::new(store, &key, next_seq);
+    let mut next_idx = start_idx as i64;
+    let mut added = 0usize;
+    let mut session_ensured = false;
+    let mut session_max_ts = 0i64;
+    let mut session_thread_id: Option<String> = None;
+    let mut session_auto_title: Option<String> = None;
+    let mut session_dirty = false;
 
-        while let Ok(Some(row)) = rows.next() {
-            let (Ok(idx), Ok(step_type), Ok(status)) =
-                (row.get::<_, i64>(0), row.get::<_, i64>(1), row.get::<_, i64>(2))
-            else {
-                break;
-            };
-            // Like a half-written JSONL line: stop at a running step and resume here next sync.
-            if status < STATUS_DONE {
-                stopped_on_running = true;
-                break;
+    // Only a clean EOF settles the mtime. Zero forces a retry, even without a timestamp change.
+    let cursor_mtime = loop {
+        let row = match rows.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => break mtime,
+            Err(_) => break 0,
+        };
+        let Ok(idx) = row.get::<_, i64>(0) else {
+            break 0;
+        };
+        next_idx = idx.saturating_add(1);
+        let (Ok(step_type), Ok(status)) = (row.get::<_, i64>(1), row.get::<_, i64>(2)) else {
+            continue; // malformed row with a known index
+        };
+        if status < STATUS_DONE {
+            next_idx = idx;
+            break 0;
+        }
+        if !matches!(step_type, STEP_USER | STEP_MODEL | STEP_TOOL) {
+            continue;
+        }
+        let decoded = match row.get_ref(3) {
+            Ok(rusqlite::types::ValueRef::Blob(bytes)) => step_events_and_ts(step_type, bytes),
+            Ok(rusqlite::types::ValueRef::Null) => continue,
+            Ok(_) => Err(()),
+            Err(_) => {
+                next_idx = idx;
+                break 0;
             }
-            next_idx = idx + 1;
-            let payload: Vec<u8> = row.get::<_, Option<Vec<u8>>>(3).ok().flatten().unwrap_or_default();
-            let (events, thread_id, created_secs) = step_events_and_ts(step_type, &payload);
-            if events.is_empty() && thread_id.is_none() {
+        };
+        let Ok((events, thread_id, created_ms)) = decoded else {
+            // A recent row may still be changing. Older corrupt payloads must not block later turns.
+            if !is_recent {
                 continue;
             }
-            let ts = created_secs.map_or(mtime, |s| s as i64 * 1000);
-            let auto_title = if title.is_none() && session_auto_title.is_none() {
-                events
-                    .iter()
-                    .find(|(r, _, _, _)| r == "user")
-                    .map(|(_, _, text, _)| first_line_title(text))
-                    .filter(|t| !t.is_empty())
-            } else {
-                None
-            };
-            if !session_ensured {
-                let (sess_title, overwrite) = match title {
-                    Some(t) => (Some(t), true),
-                    None => (auto_title.as_deref(), false),
-                };
-                store.upsert_session(id, thread_id.as_deref(), "antigravity", None, None, ts, sess_title, overwrite)?;
-                session_ensured = true;
-                session_max_ts = ts;
-                session_thread_id = thread_id;
-                session_auto_title = auto_title;
-            } else {
-                if ts > session_max_ts {
-                    session_max_ts = ts;
-                    session_dirty = true;
-                }
-                if let Some(tid) = thread_id {
-                    if session_thread_id.as_deref() != Some(tid.as_str()) {
-                        session_thread_id = Some(tid);
-                        session_dirty = true;
-                    }
-                }
-                if session_auto_title.is_none() && auto_title.is_some() {
-                    session_auto_title = auto_title;
-                    session_dirty = true;
-                }
-            }
-            for (role, tool_name, text, files) in events {
-                store.append_event(
-                    id,
-                    Some(next_seq),
-                    ts,
-                    &role,
-                    tool_name.as_deref(),
-                    &text,
-                    files.as_deref(),
-                )?;
-                next_seq += 1;
-                added += 1;
-            }
+            next_idx = idx;
+            break 0;
+        };
+        if events.is_empty() && thread_id.is_none() {
+            continue;
         }
-        if session_dirty {
+        let ts = created_ms.unwrap_or(mtime);
+        let auto_title = if title.is_none() && session_auto_title.is_none() {
+            events
+                .iter()
+                .find(|(r, _, _, _)| r == "user")
+                .map(|(_, _, text, _)| first_line_title(text))
+                .filter(|t| !t.is_empty())
+        } else {
+            None
+        };
+        if !session_ensured {
             let (sess_title, overwrite) = match title {
                 Some(t) => (Some(t), true),
-                None => (session_auto_title.as_deref(), false),
+                None => (auto_title.as_deref(), false),
             };
-            store.upsert_session(
-                id,
-                session_thread_id.as_deref(),
-                "antigravity",
-                None,
-                None,
-                session_max_ts,
-                sess_title,
-                overwrite,
-            )?;
+            store.upsert_session(id, thread_id.as_deref(), "antigravity", None, None, ts, sess_title, overwrite)?;
+            session_ensured = true;
+            session_max_ts = ts;
+            session_thread_id = thread_id;
+            session_auto_title = auto_title;
+        } else {
+            if ts > session_max_ts {
+                session_max_ts = ts;
+                session_dirty = true;
+            }
+            if let Some(tid) = thread_id {
+                if session_thread_id.as_deref() != Some(tid.as_str()) {
+                    session_thread_id = Some(tid);
+                    session_dirty = true;
+                }
+            }
+            if session_auto_title.is_none() && auto_title.is_some() {
+                session_auto_title = auto_title;
+                session_dirty = true;
+            }
         }
-        // When stopped on a running step, save mtime=0 so the next sync re-checks even within the same ms.
-        let cursor_mtime = if stopped_on_running { 0 } else { mtime };
-        save_cursor(store, &key, next_idx as u64, cursor_mtime, next_seq)?;
-        tx.commit().map_err(|e| e.to_string())?;
-        cursors.insert(key, (next_idx as u64, cursor_mtime, next_seq));
-        added
+        added += source.ingest(id, idx as u64, created_ms, mtime, events)?;
     };
-    if added > 0 {
-        stats.files_ingested += 1;
-        stats.events_added += added;
+    if session_dirty {
+        let (sess_title, overwrite) = match title {
+            Some(t) => (Some(t), true),
+            None => (session_auto_title.as_deref(), false),
+        };
+        store.upsert_session(
+            id,
+            session_thread_id.as_deref(),
+            "antigravity",
+            None,
+            None,
+            session_max_ts,
+            sess_title,
+            overwrite,
+        )?;
     }
-    Ok(())
+    let cursor = Cursor { offset: next_idx as u64, mtime: cursor_mtime, seq: source.next_seq, ..Cursor::default() };
+    Ok(cursor.commit(tx, key, cursors, stats, added)?)
 }
 
-#[cfg(test)]
-fn step_events(step_type: i64, p: &[u8]) -> (Vec<Event>, Option<String>) {
-    let (ev, tid, _) = step_events_and_ts(step_type, p);
-    (ev, tid)
-}
+type Step = (Vec<Event>, Option<String>, Option<i64>);
 
-/// Single-pass extraction of both timestamp (5.1.1) and step-type payload without intermediate Vecs.
-fn step_events_and_ts(step_type: i64, p: &[u8]) -> (Vec<Event>, Option<String>, Option<u64>) {
-    let mut out: Vec<Event> = Vec::new();
-    let mut thread_id: Option<String> = None;
-    let mut created_secs: Option<u64> = None;
-    let mut user_seen = false;
+/// Decode the whole step before emitting anything, including nested messages.
+fn step_events_and_ts(step_type: i64, p: &[u8]) -> Result<Step, ()> {
+    let mut out = Vec::new();
+    let mut thread_id = None;
+    let mut created_ms = None;
     let mut reply_seen = false;
-    let mut tool_res_text: Option<&str> = None;
-    let mut tool_url: Option<&str> = None;
-
-    for (field, wire, _, data) in PbIter::new(p) {
-        if wire != 2 {
-            continue;
-        }
-        if field == 5 && created_secs.is_none() {
-            for (f1, w1, _, d1) in PbIter::new(data) {
-                if f1 == 1 && w1 == 2 {
-                    for (f2, w2, v2, _) in PbIter::new(d1) {
-                        if f2 == 1 && w2 == 0 {
-                            created_secs = Some(v2);
-                            break;
+    let mut tool_text = None;
+    let mut tool_url = None;
+    let mut step = Pb(p);
+    while let Some((field, data)) = step.bytes()? {
+        let mut msg = Pb(data);
+        match (step_type, field) {
+            (_, 5) if created_ms.is_none() => {
+                while let Some((f, d)) = msg.bytes()? {
+                    if f != 1 { continue; }
+                    let mut timestamp = Pb(d);
+                    while let Some((n, value)) = timestamp.field()? {
+                        if let (1, Wire::Int(seconds), None) = (n, value, created_ms) {
+                            let secs = i64::try_from(seconds).map_err(|_| ())?;
+                            created_ms = Some(secs.checked_mul(1000).ok_or(())?);
                         }
-                    }
-                    if created_secs.is_some() {
-                        break;
                     }
                 }
             }
-            continue;
-        }
-        match (step_type, field) {
-            (STEP_USER, 19) if !user_seen => {
-                if let Some(t) = pb_first_str(data, 2) {
+            (STEP_USER, 19) if out.is_empty() => {
+                if let Some(t) = msg.first_str(2)? {
                     let (cleaned, tid) = clean_user_prompt(t);
                     thread_id = tid;
                     out.push(("user".into(), None, cleaned, None));
-                    user_seen = true;
                 }
             }
             (STEP_MODEL, 20) => {
-                for (f, w, _, d) in PbIter::new(data) {
-                    if w != 2 {
-                        continue;
-                    }
+                while let Some((f, d)) = msg.bytes()? {
                     if f == 1 && !reply_seen {
-                        if let Ok(s) = std::str::from_utf8(d) {
-                            if !s.is_empty() {
-                                out.push(("assistant".into(), None, s.to_string(), None));
-                                reply_seen = true;
-                            }
+                        if let Some(s) = nonempty_str(d) {
+                            out.push(("assistant".into(), None, s.into(), None));
+                            reply_seen = true;
                         }
                     } else if f == 7 {
-                        let mut name: Option<&str> = None;
-                        let mut args: Option<&str> = None;
-                        for (cf, cw, _, cd) in PbIter::new(d) {
-                            if cw != 2 {
-                                continue;
-                            }
-                            if cf == 2 && name.is_none() {
-                                name = std::str::from_utf8(cd).ok().filter(|s| !s.is_empty());
-                            } else if cf == 3 && args.is_none() {
-                                args = std::str::from_utf8(cd).ok().filter(|s| !s.is_empty());
+                        let mut call = Pb(d);
+                        let (mut name, mut args) = (None, None);
+                        while let Some((n, bytes)) = call.bytes()? {
+                            match n {
+                                2 if name.is_none() => name = nonempty_str(bytes),
+                                3 if args.is_none() => args = nonempty_str(bytes),
+                                _ => {}
                             }
                         }
-                        let name_s = name.unwrap_or("tool");
-                        let args_s = args.unwrap_or("");
-                        let files = serde_json::from_str::<Value>(args_s)
-                            .ok()
+                        let name = name.unwrap_or("tool");
+                        let args = args.unwrap_or("");
+                        let files = serde_json::from_str::<Value>(args).ok()
                             .and_then(|v| extract_file_paths_from_json(&v));
-                        out.push((
-                            "tool_call".into(),
-                            Some(name_s.to_string()),
-                            format!("{name_s}: {args_s}"),
-                            files,
-                        ));
+                        out.push(("tool_call".into(), Some(name.into()), format!("{name}: {args}"), files));
                     }
                 }
             }
             (STEP_TOOL, 140) => {
-                for (f, w, _, d) in PbIter::new(data) {
-                    if f == 2 && w == 2 {
-                        for (tf, tw, _, td) in PbIter::new(d) {
-                            if tw != 2 {
-                                continue;
-                            }
-                            if tf == 1 && tool_res_text.is_none() {
-                                tool_res_text = std::str::from_utf8(td).ok().filter(|s| !s.is_empty());
-                            } else if tf == 6 && tool_url.is_none() {
-                                tool_url = pb_first_str(td, 1);
-                            }
+                while let Some((f, d)) = msg.bytes()? {
+                    if f != 2 { continue; }
+                    let mut result = Pb(d);
+                    while let Some((n, bytes)) = result.bytes()? {
+                        match n {
+                            1 if tool_text.is_none() => tool_text = nonempty_str(bytes),
+                            6 if tool_url.is_none() => tool_url = Pb(bytes).first_str(1)?,
+                            _ => {}
                         }
                     }
                 }
@@ -346,108 +329,84 @@ fn step_events_and_ts(step_type: i64, p: &[u8]) -> (Vec<Event>, Option<String>, 
             _ => {}
         }
     }
-    if let Some(t) = tool_res_text {
+    if let Some(t) = tool_text {
         let tool = tool_url.and_then(|u| u.rsplit('.').next().map(str::to_string));
-        out.push(("tool_result".into(), tool, t.to_string(), None));
+        out.push(("tool_result".into(), tool, t.into(), None));
     }
     out.retain(|e| !e.2.trim().is_empty());
-    (out, thread_id, created_secs)
+    Ok((out, thread_id, created_ms))
 }
 
-// --- Zero-allocation schema-less protobuf iterator ---------------------------------------------
-
-struct PbIter<'a> {
-    b: &'a [u8],
-    i: usize,
+fn nonempty_str(b: &[u8]) -> Option<&str> {
+    std::str::from_utf8(b).ok().filter(|s| !s.is_empty())
 }
 
-impl<'a> PbIter<'a> {
-    fn new(b: &'a [u8]) -> Self {
-        Self { b, i: 0 }
+// Zero-copy protobuf reader. Only an empty input at a field boundary is a clean EOF.
+struct Pb<'a>(&'a [u8]);
+enum Wire<'a> {
+    Int(u64),
+    Bytes(&'a [u8]),
+}
+
+impl<'a> Pb<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], ()> {
+        let (value, rest) = self.0.split_at_checked(n).ok_or(())?;
+        self.0 = rest;
+        Ok(value)
     }
-}
 
-impl<'a> Iterator for PbIter<'a> {
-    type Item = (u64, u64, u64, &'a [u8]);
+    fn varint(&mut self) -> Result<u64, ()> {
+        let mut value = 0;
+        for shift in (0..64).step_by(7) {
+            let byte = self.take(1)?[0];
+            if shift == 63 && byte > 1 {
+                return Err(());
+            }
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                return Ok(value);
+            }
+        }
+        Err(())
+    }
 
-    fn next(&mut self) -> Option<Self::Item> {
-        while self.i < self.b.len() {
-            let key = varint(self.b, &mut self.i)?;
-            let (field, wire) = (key >> 3, key & 7);
-            match wire {
-                0 => {
-                    let v = varint(self.b, &mut self.i)?;
-                    return Some((field, wire, v, &self.b[..0]));
-                }
-                1 => {
-                    self.i = self.i.checked_add(8)?;
-                }
-                5 => {
-                    self.i = self.i.checked_add(4)?;
-                }
+    fn field(&mut self) -> Result<Option<(u64, Wire<'a>)>, ()> {
+        while !self.0.is_empty() {
+            let key = self.varint()?;
+            let field = key >> 3;
+            if field == 0 { return Err(()); }
+            match key & 7 {
+                0 => return Ok(Some((field, Wire::Int(self.varint()?)))),
                 2 => {
-                    let n = varint(self.b, &mut self.i)?;
-                    let end = self.i.checked_add(n as usize).filter(|&e| e <= self.b.len())?;
-                    let slice = &self.b[self.i..end];
-                    self.i = end;
-                    return Some((field, wire, 0, slice));
+                    let n = usize::try_from(self.varint()?).map_err(|_| ())?;
+                    return Ok(Some((field, Wire::Bytes(self.take(n)?))));
                 }
-                _ => return None,
+                1 => { self.take(8)?; }
+                5 => { self.take(4)?; }
+                _ => return Err(()),
             }
         }
-        None
+        Ok(None)
     }
-}
 
-fn pb_first_str(b: &[u8], target_field: u64) -> Option<&str> {
-    for (field, wire, _, data) in PbIter::new(b) {
-        if field == target_field && wire == 2 {
-            if let Ok(s) = std::str::from_utf8(data) {
-                if !s.is_empty() {
-                    return Some(s);
-                }
+    fn bytes(&mut self) -> Result<Option<(u64, &'a [u8])>, ()> {
+        while let Some((field, value)) = self.field()? {
+            if let Wire::Bytes(data) = value {
+                return Ok(Some((field, data)));
             }
         }
+        Ok(None)
     }
-    None
-}
 
-fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
-    let mut r = 0u64;
-    for shift in (0..64).step_by(7) {
-        let x = *b.get(*i)?;
-        *i += 1;
-        r |= u64::from(x & 0x7f) << shift;
-        if x < 0x80 {
-            return Some(r);
-        }
-    }
-    None
-}
-
-#[cfg(test)]
-fn pb_varint(b: &[u8], path: &[u64]) -> Option<u64> {
-    let (&last, parent) = path.split_last()?;
-    let mut cur = vec![b];
-    for &seg in parent {
-        let mut next = Vec::new();
-        for slice in cur {
-            for (f, w, _, d) in PbIter::new(slice) {
-                if f == seg && w == 2 {
-                    next.push(d);
-                }
+    fn first_str(&mut self, target: u64) -> Result<Option<&'a str>, ()> {
+        let mut found = None;
+        while let Some((field, bytes)) = self.bytes()? {
+            if field == target && found.is_none() {
+                found = nonempty_str(bytes);
             }
         }
-        cur = next;
+        Ok(found)
     }
-    for slice in cur {
-        for (f, w, v, _) in PbIter::new(slice) {
-            if f == last && w == 0 {
-                return Some(v);
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -487,6 +446,10 @@ mod tests {
         ld(5, &ld(1, &vi(1, secs)))
     }
 
+    fn step_events(step_type: i64, p: &[u8]) -> Step {
+        step_events_and_ts(step_type, p).unwrap()
+    }
+
     #[test]
     fn decodes_user_model_and_tool_steps() {
         let user = [
@@ -498,25 +461,25 @@ mod tests {
         let model = [ld(20, &[ld(1, b"Looking at the parser."), ld(7, &call)].concat())].concat();
         let tool = ld(140, &ld(2, &[ld(1, b"fn parse() {}"), ld(6, &ld(1, b"type.googleapis.com/x.tools.ViewFile"))].concat()));
 
-        assert_eq!(pb_varint(&user, &[5, 1, 1]), Some(1_796_510_102));
+        assert_eq!(step_events(STEP_USER, &user).2, Some(1_796_510_102_000));
         assert_eq!(step_events(STEP_USER, &user).0[0].2, "Fix the parser");
         // Prompt mentioning </user_request> uses rsplit_once and is not truncated early.
         let nested = ld(19, &ld(2, b"<user_request>Handle </user_request> tags</user_request>"));
         assert_eq!(step_events(STEP_USER, &nested).0[0].2, "Handle </user_request> tags");
 
-        let (m, _) = step_events(STEP_MODEL, &model);
+        let (m, _, _) = step_events(STEP_MODEL, &model);
         assert_eq!(m.len(), 2);
         assert_eq!(m[0], ("assistant".into(), None, "Looking at the parser.".into(), None));
         assert_eq!(m[1].1.as_deref(), Some("view_file"));
         assert_eq!(m[1].3.as_deref(), Some("/repo/src/parser.rs"));
 
-        let (t, _) = step_events(STEP_TOOL, &tool);
+        let (t, _, _) = step_events(STEP_TOOL, &tool);
         assert_eq!(t[0].0, "tool_result");
         assert_eq!(t[0].1.as_deref(), Some("ViewFile"));
         assert_eq!(t[0].2, "fn parse() {}");
 
         // Garbage never panics.
-        assert!(step_events(STEP_MODEL, &[0xff, 0xff, 0x07, 0x12, 0x80]).0.is_empty());
+        assert!(step_events_and_ts(STEP_MODEL, &[0xff, 0xff, 0x07, 0x12, 0x80]).is_err());
 
         // Repeated top-level fields must not produce duplicate user/assistant/tool_result events.
         let dup_user = [ld(19, &ld(2, b"first")), ld(19, &ld(2, b"second"))].concat();
@@ -570,6 +533,8 @@ mod tests {
         sync_antigravity(&mut store, &ctx, &home, &mut stats).unwrap();
         assert_eq!((stats.files_scanned, stats.events_added), (1, 1));
 
+        // Replay after a lost cursor. The completed step must keep its identity.
+        store.conn().execute("DELETE FROM ingest_cursors", []).unwrap();
         // The running step finishes immediately (even within the same ms, without bumping mtime).
         insert(1, STEP_MODEL, 3, ld(20, &ld(1, b"Done: parser fixed")));
         let mut stats = SyncStats::default();
@@ -582,10 +547,127 @@ mod tests {
         let sessions = store.list_sessions(None, Some("antigravity"), None, None, 10).unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].title.as_deref(), Some("Parser fix"));
+        store.conn().execute("DELETE FROM ingest_cursors", []).unwrap();
+        let mut replay = SyncStats::default();
+        sync_antigravity(&mut store, &ctx, &home, &mut replay).unwrap();
+        assert_eq!((replay.files_ingested, replay.events_added), (0, 0));
 
         let _ = fs::remove_dir_all(&home);
     }
 
+    fn conversation(tag: &str) -> (PathBuf, Connection) {
+        let path = env::temp_dir().join(format!("rem-ag-{tag}-{}-{}.db", std::process::id(), now_ms()));
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type, status, step_payload)").unwrap();
+        db.execute("INSERT INTO steps VALUES (0, ?1, 3, ?2)", params![STEP_USER, ld(19, &ld(2, b"First"))]).unwrap();
+        (path, db)
+    }
+
+    fn read_steps(store: &mut Store, path: &Path, mtime: std::time::SystemTime, expected: &[&str]) -> Cursor {
+        fs::File::open(path).unwrap().set_modified(mtime).unwrap();
+        let mut cursors = store.load_all_cursors().unwrap();
+        ingest_conversation(store, path, "conv", "", &mut cursors, &mut SyncStats::default()).unwrap();
+        let events = store.read_session("conv", 0, None, crate::db::ReadOptions::capped(4096), &[]).unwrap().events;
+        assert_eq!(events.iter().map(|e| e.content.as_str()).collect::<Vec<_>>(), expected);
+        cursors.remove(path.to_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn antigravity_bad_rows_do_not_stall() {
+        let (path, db) = conversation("bad-rows");
+        db.execute_batch("INSERT INTO steps VALUES
+            (1, 15, NULL, NULL), (2, 'bad', 3, NULL), (3, 999, 3, 'unsupported'),
+            (4, 15, 3, X'0A1041'), (5, 15, 3, 'wrong type');").unwrap();
+        db.execute("INSERT INTO steps VALUES (6, ?1, 3, ?2)", params![STEP_MODEL, ld(20, &ld(1, b"Last"))]).unwrap();
+        drop(db);
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let c = read_steps(&mut Store::in_memory(), &path, old, &["First", "Last"]);
+        assert_eq!((c.offset, c.mtime), (7, 100_000));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn antigravity_iteration_failure_retries() {
+        let (path, db) = conversation("row-retry");
+        let mut store = Store::in_memory();
+        db.execute("INSERT INTO steps VALUES (1, ?1, 3, ?2)", params![STEP_MODEL, ld(20, &ld(1, b"Second"))]).unwrap();
+        db.execute_batch("ALTER TABLE steps RENAME TO raw_steps").unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        // Fail SQLite iteration, then return an unreadable index, then repair without changing mtime.
+        for projection in [
+            "idx, step_type, CASE WHEN idx = 1 THEN abs(-9223372036854775808) ELSE status END AS status",
+            "CASE WHEN idx = 1 THEN 'bad' ELSE idx END AS idx, step_type, status",
+        ] {
+            db.execute_batch(&format!("CREATE VIEW steps AS SELECT {projection}, step_payload FROM raw_steps")).unwrap();
+            let c = read_steps(&mut store, &path, old, &["First"]);
+            assert_eq!((c.offset, c.mtime, c.seq), (1, 0, 1));
+            db.execute_batch("DROP VIEW steps").unwrap();
+        }
+        db.execute_batch("ALTER TABLE raw_steps RENAME TO steps").unwrap();
+        drop(db);
+        let c = read_steps(&mut store, &path, old, &["First", "Second"]);
+        assert_eq!((c.offset, c.mtime), (2, 100_000));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn antigravity_running_and_recent_malformed_steps() {
+        let (path, db) = conversation("recent");
+        let mut store = Store::in_memory();
+        let now = std::time::SystemTime::now();
+        let mut truncated = ld(20, &ld(1, b"partial-must-not-commit"));
+        truncated.extend_from_slice(&[0x09, 0x01, 0x02]);
+        for (status, payload) in [(3, truncated), (2, ld(20, &ld(1, b"streaming")))] {
+            db.execute("INSERT OR REPLACE INTO steps VALUES (1, ?1, ?2, ?3)", params![STEP_MODEL, status, payload]).unwrap();
+            let c = read_steps(&mut store, &path, now, &["First"]);
+            assert_eq!((c.offset, c.mtime, c.seq), (1, 0, 1));
+        }
+        db.execute("UPDATE steps SET status = 3, step_payload = ?1 WHERE idx = 1", [ld(20, &ld(1, b"Complete"))]).unwrap();
+        drop(db);
+        let c = read_steps(&mut store, &path, now, &["First", "Complete"]);
+        assert_eq!(c.offset, 2);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn protobuf_truncation_and_overflow() {
+        for bytes in [
+            &[0x09, 1, 2, 3][..], // truncated fixed64
+            &[0x0d, 1, 2],         // truncated fixed32
+            &[0x0a, 10, 1, 2],     // truncated length-delimited field
+            &[8, 128, 128, 128, 128, 128, 128, 128, 128, 128, 2], // overflowing varint
+        ] {
+            assert!(Pb(bytes).field().is_err());
+        }
+        let nested = ld(20, &[ld(1, b"ok"), vec![(7 << 3) | 2, 20, b'x']].concat());
+        let timestamp = [created(u64::MAX), ld(19, &ld(2, b"Hello"))].concat();
+        assert!(step_events_and_ts(STEP_MODEL, &nested).is_err());
+        assert!(step_events_and_ts(STEP_USER, &timestamp).is_err());
+    }
+
+    #[test]
+    fn antigravity_bad_summary_is_isolated() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id, title, workspace_uris);
+             INSERT INTO conversation_summaries VALUES
+                (NULL, 'missing-id', '[]'),
+                ('   ', 'blank-id', '[]'),
+                (123, 'int-id', '[]'),
+                ('ok-null-fields', NULL, NULL),
+                ('ok-full', 'Good Title', '[\"file:///repo\"]');",
+        )
+        .unwrap();
+
+        let convs = list_conversations(&db).unwrap();
+        assert_eq!(
+            convs,
+            vec![
+                ("ok-null-fields".to_string(), String::new(), String::new()),
+                ("ok-full".to_string(), "Good Title".to_string(), r#"["file:///repo"]"#.to_string()),
+            ]
+        );
+    }
     #[test]
     fn excludes_nested_repo_workspace_and_allows_adopted_session() {
         let home = env::temp_dir().join(format!("rem-ag-iso-{}", now_ms()));
@@ -610,6 +692,7 @@ mod tests {
             .unwrap();
         for (id, ws) in [
             ("conv-local", canon_proj.display().to_string()),
+            ("rem~s~spoof", canon_proj.display().to_string()),
             ("conv-nested", canon_nested.display().to_string()),
             ("conv-adopted", canon_foreign.display().to_string()),
             ("conv-foreign", canon_foreign.display().to_string()),

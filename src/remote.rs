@@ -438,7 +438,7 @@ impl WireEvent {
         if inserted > 0 {
             return Ok(Import::Inserted);
         }
-        let same = text.matching_row(db, sid, self.seq, self.ts, &self.role, false)?;
+        let same = text.matching_row(db, sid, self.seq, self.ts, &self.role)?;
         let Some((id, remote)) = same else { return Ok(Import::Conflict) };
         if !remote {
             db.prepare_cached("INSERT OR IGNORE INTO remote_duplicates(event_id) VALUES (?1)")?.execute([id])?;
@@ -1147,15 +1147,14 @@ mod tests {
         let store = Store::open(Path::new(":memory:")).unwrap();
         store.upsert_session("s", None, "agent", None, None, 1, None, false).unwrap();
         let raw = "sk-proj-1234567890abcdef1234567890";
-        let mut ev = WireEvent {
+        let ev = WireEvent {
             wire_seq: 1, session_id: "s".into(), seq: 0, ts: 1, role: "tool_call".into(),
             tool_name: Some(raw.into()), content: raw.into(), files_touched: Some(raw.into()),
         };
         WireSession { agent: "remote".into(), ..Default::default() }.merge(&store, "r", "peer").unwrap();
         assert!(matches!(ev.insert(&store, "r", "peer").unwrap(), Import::Inserted));
         assert!(matches!(ev.insert(&store, "r", "peer").unwrap(), Import::Duplicate));
-        store.append_event("s", Some(1), 1, &ev.role, Some(raw), raw, Some(raw)).unwrap();
-        ev.seq = 1;
+        store.append_event("s", Some(0), 1, &ev.role, Some(raw), raw, Some(raw)).unwrap();
         assert!(matches!(ev.insert(&store, "s", "peer").unwrap(), Import::Duplicate));
         assert_eq!(count(&store, "SELECT count(*) FROM events
             WHERE tool_name = 'sk-proj-[REDACTED]' AND content = tool_name AND files_touched = tool_name"), 2);

@@ -1030,7 +1030,7 @@ impl QuoteState {
             i += nl + 1;
         }
         while i < slice.len() {
-            if self.top > 0 && self.stack[self.top - 1].0 == b'\'' {
+            if self.stack[..self.top].iter().any(|&(sq, _, _)| sq == b'\'') {
                 if slice[i..].starts_with(b"'\\''") {
                     i += 4;
                     continue;
@@ -1159,7 +1159,13 @@ fn armor_metadata_end(
                 Some(d) if w < d => return clipped.or(soft_clipped).unwrap_or(pos + slashes - w),
                 Some(_) => {}
                 None if newline.is_none_or(|(nw, _)| w < nw) => {
-                    newline = Some((w, pos + slashes - w));
+                    let line = pem_line_start(s, next).0;
+                    let continues = s[line..].starts_with(b"MII")
+                        || scan(s, line, base64_byte) - line >= 16
+                        || armor_header(&s[line..]);
+                    if clipped.is_none() || continues {
+                        newline = Some((w, pos + slashes - w));
+                    }
                 }
                 None => {}
             }
@@ -1172,8 +1178,8 @@ fn armor_metadata_end(
                     continue;
                 }
                 // Inside opposite-quote repr (`'{"key": "..."}'` or `"'...'"`), doubled `\\"` / `\\'`
-                // (slashes % 4 == 2) is an escaped inner quote, not a closing delimiter.
-                let ambiguous_py = wrapped && b == oq && slashes % 4 == 2;
+                // (slashes % 4 == 2) is an escaped inner quote unless depth=1 already rules out repr.
+                let ambiguous_py = wrapped && b == oq && slashes % 4 == 2 && depth != Some(1);
                 let outer_w = (!ambiguous_py)
                     .then(|| next_unescaped_byte(s, next))
                     .flatten()
@@ -1181,7 +1187,7 @@ fn armor_metadata_end(
                     .map(|(_, p)| p - next);
                 if !ambiguous_py && b == b'"' && oq == b'"' && w < ow && closes_literal(s, next) {
                     let line_end = newline.filter(|&(nw, _)| depth.is_some() || nw <= ow).map(|(_, i)| i);
-                    return line_end.unwrap_or(end);
+                    return line_end.or(clipped).unwrap_or(end);
                 }
                 if b == oq && w == ow && (outer_w.is_some() || depth.is_none_or(|d| w <= d)) {
                     let max_nw = outer_w.map_or(if wrapped { 2 } else { w }, |ow2| w.max(ow2).max(if wrapped { 2 } else { 0 }));
@@ -1199,15 +1205,23 @@ fn armor_metadata_end(
                             return end;
                         }
                         let after = scan(s, next, horizontal);
-                        let hard_close = matches!(
-                            next_unescaped_byte(s, after),
-                            None | Some((b',' | b'}' | b']' | b'\n' | b'\r', _))
-                        );
+                        let after_byte = next_unescaped_byte(s, after);
+                        let hard_close = match after_byte {
+                            None | Some((b'}' | b']' | b';' | b'\n' | b'\r', _)) => true,
+                            Some((b',', comma_next)) => {
+                                let sib = scan(s, comma_next, |c| c.is_ascii_whitespace());
+                                matches!(
+                                    next_unescaped_byte(s, sib),
+                                    None | Some((b'"' | b'\'' | b'{' | b'[' | b'-', _))
+                                ) || s.get(sib).is_some_and(u8::is_ascii_digit)
+                            }
+                            _ => false,
+                        };
                         if !ambiguous_py && hard_close && s.get(after).is_none() {
                             return line_end.or(clipped).or(soft_clipped).unwrap_or(end);
                         }
-                        if !ambiguous_py && json && hard_close {
-                            return line_end.unwrap_or(end);
+                        if !ambiguous_py && json && matches!(after_byte, None | Some((b',' | b'}' | b']' | b'\n' | b'\r', _))) {
+                            return line_end.or(clipped).or(soft_clipped).unwrap_or(end);
                         }
                         if hard_close && !ambiguous_py {
                             clipped.get_or_insert(end);
@@ -1426,11 +1440,18 @@ pub(crate) fn redact_secrets(input: &str) -> Cow<'_, str> {
         }
         out.push_str(&input[copied..i + start]);
         out.push_str(if start == 0 { PEM_MARKER } else { "[REDACTED]" });
+        let raw_end = end;
         if let Some(quote) = first_quote.take() {
             end = close_split_literal(&input[i..], end, quote, &mut out);
         }
+        let start_i = i;
         i += end;
         if start == 0 {
+            if bytes[start_i..i].iter().any(|&c| matches!(c, b'\n' | b'\r')) {
+                quote_state.top = 0;
+            } else if end > raw_end {
+                quote_state.top = quote_state.top.saturating_sub(1);
+            }
             quote_state.pos = i;
         }
         copied = i;
@@ -2181,11 +2202,40 @@ mod tests {
                     format!("\"{pgp}{sep}Comment: test\"\n"),
                     format!("\"{PEM_MARKER}\"\n"),
                 ),
+                (
+                    serde_json::json!({"payload": format!("[\"{pgp}{sep}Comment: test\", \"keep\"]")}).to_string(),
+                    serde_json::json!({"payload": format!("[\"{PEM_MARKER}\", \"keep\"]")}).to_string(),
+                ),
+                (
+                    format!("[\"{pgp}{sep}Comment: test\", \"line1\\nline2\"]"),
+                    format!("[\"{PEM_MARKER}\", \"line1\\nline2\"]"),
+                ),
+                (
+                    serde_json::json!({"cmd": format!("echo \"{pgp}{sep}Comment: test\"; echo done"), "next": "keep"}).to_string(),
+                    serde_json::json!({"cmd": format!("echo \"{PEM_MARKER}\"; echo done"), "next": "keep"}).to_string(),
+                ),
+                (
+                    format!("curl -d '{{\"k\": \"{pgp}{sep}Comment: end\\\\\", \"next\": \"keep\"}}'"),
+                    format!("curl -d '{{\"k\": \"{PEM_MARKER}\", \"next\": \"keep\"}}'"),
+                ),
             ];
             for (input, expected) in cases {
                 assert_eq!(redact_secrets(&input), expected, "sep={sep:?} input={input}");
             }
         }
+        // Quote state stays synced after multiline PEMs and split-literal joins on the same line.
+        assert_eq!(
+            redact_secrets(&format!(
+                "Say \"hi: -----BEGIN PRIVATE KEY-----\nMIIE123456789012\n-----END PRIVATE KEY----- {{\"k\": \"{pgp} Comment: test\", \"next\": \"keep\"}}"
+            )),
+            "Say \"hi: [PRIVATE KEY REDACTED] {\"k\": \"[PRIVATE KEY REDACTED]\", \"next\": \"keep\"}"
+        );
+        assert_eq!(
+            redact_secrets(&format!(
+                "[\"-----BEGIN PRIVATE KEY-----\\n\", 'MIIE123456789012\\n']; {{\"k\": \"{pgp} Comment: test\", \"next\": \"keep\"}}"
+            )),
+            "[\"[PRIVATE KEY REDACTED]\\n\"]; {\"k\": \"[PRIVATE KEY REDACTED]\", \"next\": \"keep\"}"
+        );
     }
 
     #[test]
@@ -2200,6 +2250,13 @@ mod tests {
                 redact_secrets(&sibling),
                 format!(r#"curl -d '{{"key":"{PEM_MARKER}","z":"it{splice}s"}}'"#)
             );
+            for sep in [" ", r"\n"] {
+                let prior = format!(r#"curl -d '{{"a":"it{splice}s","key":"{pgp}{sep}Comment: test","next":"keep"}}'"#);
+                assert_eq!(
+                    redact_secrets(&prior),
+                    format!(r#"curl -d '{{"a":"it{splice}s","key":"{PEM_MARKER}","next":"keep"}}'"#)
+                );
+            }
         }
     }
 }

@@ -1227,6 +1227,7 @@ mod tests {
             r#"\"QkJDRkVFRHhJ\\n\", \"-----END PRIVATE KEY-----\", \"keep\"","#,
             r#""TargetFile":"arg: \"-----BEGIN PGP PRIVATE KEY BLOCK----- Comment: Bob\\notes extra\n\nlQOYBFpgpcanary1234\"","#,
             r#""clipped":"KEY='-----BEGIN PGP PRIVATE KEY BLOCK-----\\nComment: Bob\", key'","#,
+            r#""wrapped":"k=\"-----BEGIN PRIVATE KEY-----\"\nk+=\"MIIEcodexwrap1234567890abcdef1234567890\"\nk+=\"Zm9vYmFyY29kZXh3cmFwMTIzNDU2Nzg5MA==\"\nKEEP","#,
             r#""auth":"bearer\u0020abc\u002bbearercanary123456","keep":1}"#
         );
         let lines = [
@@ -1284,11 +1285,14 @@ mod tests {
         let args: Value = serde_json::from_str(row.content.strip_prefix("fetch: ").unwrap()).unwrap();
         assert_eq!(args, serde_json::json!({
             "path":url, "filename":filename, "TargetFile":target,
-            "clipped":"KEY='[PRIVATE KEY REDACTED]'", "auth":"bearer [REDACTED]", "keep":1
+            "clipped":"KEY='[PRIVATE KEY REDACTED]'",
+            "wrapped":"k=\"[PRIVATE KEY REDACTED]\"\nKEEP",
+            "auth":"bearer [REDACTED]", "keep":1
         }));
         let sql = "SELECT count(*) FROM events_fts WHERE events_fts MATCH
                    'quotedcanary OR u003durlcanary OR urlcanary OR u002bbearercanary123456 OR MIIEcodexfixture1234567
-                    OR QkJDRkVFRHhJ OR lQOYBFpgpcanary1234 OR nlQOYBFpgpcanary1234'";
+                    OR QkJDRkVFRHhJ OR lQOYBFpgpcanary1234 OR nlQOYBFpgpcanary1234
+                    OR MIIEcodexwrap1234567890abcdef1234567890 OR Zm9vYmFyY29kZXh3cmFwMTIzNDU2Nzg5MA'";
         assert_eq!(store.conn().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap(), 0);
 
         let _ = fs::remove_dir_all(&base);
@@ -1426,7 +1430,11 @@ mod tests {
         let log = env::temp_dir().join(format!("rem-tool-{}.jsonl", now_ms()));
         let tool = serde_json::json!({
             "type": "tool_use", "name": "fetch?sig=toolcanary123",
-            "input": {"path": "https://x.test/?X-Goog-Signature=filecanary123", "auth": "bearer\tcontentcanary12345"}
+            "input": {
+                "path": "https://x.test/?X-Goog-Signature=filecanary123",
+                "auth": "bearer\tcontentcanary12345",
+                "command": "k=\"-----BEGIN PRIVATE KEY-----\"\nk+=\"MIIEclaudewrap1234567890abcdef1234567890\"\nk+=\"Zm9vYmFyY2xhdWRld3JhcDEyMzQ1Njc4OTA=\"\nKEEP"
+            }
         });
         let line = serde_json::json!({"type":"assistant","sessionId":"s","message":{"content":[tool]}});
         fs::write(&log, format!("{line}\n")).unwrap();
@@ -1437,7 +1445,17 @@ mod tests {
         assert_eq!(event.tool_name.as_deref(), Some("fetch?sig=[REDACTED]"));
         assert_eq!(event.files_touched.as_deref(), Some("https://x.test/?X-Goog-Signature=[REDACTED]"));
         assert!(event.content.contains(r"bearer\t[REDACTED]"));
-        assert!(!event.content.contains("canary"));
+        assert!(event.content.contains("[PRIVATE KEY REDACTED]") && event.content.contains("KEEP"));
+        assert!(!event.content.contains("canary") && !event.content.contains("MIIEclaudewrap") && !event.content.contains("Zm9vYmFy"));
+        let fts_hits: i64 = store
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM events_fts WHERE events_fts MATCH 'MIIEclaudewrap1234567890abcdef1234567890 OR Zm9vYmFyY2xhdWRld3JhcDEyMzQ1Njc4OTA'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_hits, 0);
     }
 
     #[test]

@@ -2221,9 +2221,11 @@ fn classify_wrapped_line(
                 continue;
             }
             // Never cross into a sibling JSON/YAML property (`"key": "..."`, `\"key\":`, or `key: "..."`).
-            let colon_after = next < line_end
-                && next_unescaped_byte(s, scan(s, next, horizontal))
-                    .is_some_and(|(ch, _)| ch == b':');
+            let colon_after = next < line_end && {
+                let after_ws = scan(s, next, horizontal);
+                after_ws < line_end
+                    && next_unescaped_byte(s, after_ws).is_some_and(|(ch, _)| ch == b':')
+            };
             if s[line_start..j].trim_ascii_end().ends_with(b":") || colon_after {
                 return if best_kind > 0 {
                     (best_kind, best_end, best_len, true)
@@ -2396,6 +2398,7 @@ fn classify_wrapped_line(
                     || (tok.slash_count >= 2 && !tok.has_upper2 && !tok.has_plus));
             let after_word = after.is_some_and(|b| base64_byte(b) || b == b'_' || b == b'-');
             let quote_pad_ok = !matches!(after, Some(b'"' | b'\''))
+                || after_next >= line_end
                 || s.get(after_next).is_none_or(|&b| {
                     b.is_ascii_whitespace()
                         || matches!(b, b',' | b')' | b']' | b'}' | b';' | b'+' | b'|' | b'>' | b'&' | b'.' | b':' | b'\\')
@@ -2496,44 +2499,222 @@ fn classify_wrapped_line(
     }
 }
 
-fn extend_wrapped_truncated_pem(bytes: &[u8], base: usize, partial: usize) -> usize {
+fn next_wrapped_line(
+    s: &[u8],
+    mut pos: usize,
+    nl_depth: usize,
+    outer: &[(u8, usize, bool)],
+) -> Option<(usize, usize, usize, bool)> {
+    if nl_depth == 0 {
+        while pos < s.len() && matches!(s[pos], b'\n' | b'\r') {
+            pos += 1;
+        }
+        if pos >= s.len() {
+            return None;
+        }
+        let line_end = s[pos..]
+            .iter()
+            .position(|&b| matches!(b, b'\n' | b'\r'))
+            .map_or(s.len(), |n| pos + n);
+        return Some((pos, line_end, line_end, false));
+    }
+    if outer.is_empty() {
+        return None;
+    }
+    while pos < s.len() {
+        if matches!(s[pos], b'\n' | b'\r') {
+            return None;
+        }
+        if s[pos] == b'\\' {
+            let slashes = s[pos..].iter().take_while(|&&b| b == b'\\').count();
+            if s.get(pos + slashes).is_some_and(|&c| matches!(c, b'n' | b'r'))
+                && escape_width(slashes) == nl_depth
+            {
+                pos += slashes + 1;
+                continue;
+            }
+        }
+        break;
+    }
+    if pos >= s.len() {
+        return None;
+    }
+    let line_start = pos;
+    let mut p = pos;
+    while p < s.len() {
+        if matches!(s[p], b'\n' | b'\r') {
+            return Some((line_start, p, s.len(), true));
+        }
+        if s[p] == b'\\' {
+            let slashes = s[p..].iter().take_while(|&&b| b == b'\\').count();
+            match s.get(p + slashes) {
+                Some(&(b'n' | b'r')) if escape_width(slashes) == nl_depth => {
+                    return Some((line_start, p + slashes - nl_depth, p + slashes + 1, false));
+                }
+                Some(&(b'n' | b'r')) if escape_width(slashes) < nl_depth => {
+                    return Some((line_start, p + slashes - escape_width(slashes), s.len(), true));
+                }
+                Some(&q)
+                    if outer
+                        .iter()
+                        .any(|&(oq, ow, _)| q == oq && escape_width(slashes + 1) <= ow) =>
+                {
+                    let q_start = p + slashes + 1 - escape_width(slashes + 1);
+                    return Some((line_start, q_start, s.len(), true));
+                }
+                Some(_) => {
+                    p += slashes + 1;
+                    continue;
+                }
+                None => {
+                    p += slashes;
+                    break;
+                }
+            }
+        }
+        if outer.iter().any(|&(oq, ow, _)| s[p] == oq && ow == 1) {
+            return Some((line_start, p, s.len(), true));
+        }
+        p += 1;
+    }
+    Some((line_start, p, p, true))
+}
+
+fn extend_wrapped_truncated_pem(
+    bytes: &[u8],
+    base: usize,
+    partial: usize,
+    quote_state: &QuoteState,
+) -> usize {
     let s = &bytes[base..];
-    let mut nl_rel = None;
+    let outer_idx = quote_state.stack[..quote_state.top]
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, &(_, _, json))| (json || idx + 1 < quote_state.top).then_some(idx));
+    let outer = outer_idx.map_or(&[][..], |idx| &quote_state.stack[..=idx]);
+    let outer_w = outer.last().map(|&(_, w, _)| w);
+    let mut nl_info = None::<(usize, usize)>;
     let (mut brace, mut bracket) = (0usize, 0usize);
-    for (k, &b) in s[partial..].iter().enumerate().take(128) {
-        if matches!(b, b'\n' | b'\r') {
-            nl_rel = Some(k);
+    let mut k = 0usize;
+    let limit = s.len().min(partial + 128);
+    while partial + k < limit {
+        let idx = partial + k;
+        if s[idx..].starts_with(PEM_BEGIN) {
+            return partial;
+        }
+        if matches!(s[idx], b'\n' | b'\r') {
+            nl_info = Some((k, 0));
             break;
         }
-        match b {
+        if let Some(ow) = outer_w {
+            if s[idx] == b'\\' {
+                let slashes = s[idx..].iter().take_while(|&&b| b == b'\\').count();
+                match s.get(idx + slashes) {
+                    Some(&(b'n' | b'r')) if escape_width(slashes) == ow => {
+                        nl_info = Some((k + slashes - ow, ow));
+                        break;
+                    }
+                    Some(&(b'n' | b'r')) if escape_width(slashes) < ow => return partial,
+                    Some(&q)
+                        if outer
+                            .iter()
+                            .any(|&(oq, fw, _)| q == oq && escape_width(slashes + 1) <= fw) =>
+                    {
+                        return partial;
+                    }
+                    Some(_) => {
+                        k += slashes + 1;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            if outer.iter().any(|&(oq, fw, _)| s[idx] == oq && fw == 1) {
+                return partial;
+            }
+        }
+        match s[idx] {
             b'{' => brace += 1,
             b'}' if brace > 0 => brace -= 1,
             b'[' => bracket += 1,
             b']' if bracket > 0 => bracket -= 1,
             b',' | b'}' | b']' => return partial,
-            b';' if s[partial + k + 1..]
-                .iter()
-                .take_while(|&&c| !matches!(c, b'\n' | b'\r'))
-                .any(|&c| !horizontal(c)) =>
-            {
-                return partial;
+            b';' => {
+                let mut q = idx + 1;
+                while q < limit && horizontal(s[q]) {
+                    q += 1;
+                }
+                let ok_end = q < s.len()
+                    && (matches!(s[q], b'\n' | b'\r')
+                        || outer_w.is_some_and(|ow| {
+                            outer.iter().any(|&(oq, fw, _)| s[q] == oq && fw == 1)
+                                || (s[q] == b'\\' && {
+                                    let sl = s[q..].iter().take_while(|&&b| b == b'\\').count();
+                                    match s.get(q + sl) {
+                                        Some(&(b'n' | b'r')) => escape_width(sl) <= ow,
+                                        Some(&ch) => outer
+                                            .iter()
+                                            .any(|&(oq, fw, _)| ch == oq && escape_width(sl + 1) <= fw),
+                                        None => false,
+                                    }
+                                })
+                        }));
+                if !ok_end {
+                    return partial;
+                }
             }
-            _ if s[partial + k..].starts_with(PEM_BEGIN) => return partial,
             _ => {}
         }
+        k += 1;
     }
-    let Some(nl_rel) = nl_rel else {
+    let Some((nl_rel, nl_depth)) = nl_info else {
         return partial;
     };
-    let begin_line_start = bytes[..base]
+    let win_start = base.saturating_sub(128);
+    let win = &bytes[win_start..base];
+    let mut line_off = win
         .iter()
         .rposition(|&b| matches!(b, b'\n' | b'\r'))
         .map_or(0, |n| n + 1);
-    let has_bracket_prefix = bytes[begin_line_start..base]
+    if nl_depth > 0 && !outer.is_empty() {
+        let mut p = line_off;
+        while p < win.len() {
+            if win[p] == b'\\' {
+                let sl = win[p..].iter().take_while(|&&b| b == b'\\').count();
+                match win.get(p + sl) {
+                    Some(&(b'n' | b'r')) if escape_width(sl) <= nl_depth => {
+                        line_off = p + sl + 1;
+                        p = line_off;
+                        continue;
+                    }
+                    Some(&q)
+                        if outer
+                            .iter()
+                            .any(|&(oq, fw, _)| q == oq && escape_width(sl + 1) <= fw) =>
+                    {
+                        line_off = p + sl + 1;
+                        p = line_off;
+                        continue;
+                    }
+                    Some(_) => {
+                        p += sl + 1;
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            if outer.iter().any(|&(oq, fw, _)| win[p] == oq && fw == 1) {
+                line_off = p + 1;
+            }
+            p += 1;
+        }
+    }
+    let has_bracket_prefix = win[line_off..]
         .iter()
         .position(|&b| b == b']')
         .is_some_and(|rb| {
-            let pre = bytes[begin_line_start..begin_line_start + rb].trim_ascii_start();
+            let pre = win[line_off..line_off + rb].trim_ascii_start();
             !pre.is_empty()
                 && !pre.iter().any(|b| {
                     b.is_ascii_whitespace()
@@ -2548,20 +2729,15 @@ fn extend_wrapped_truncated_pem(bytes: &[u8], base: usize, partial: usize) -> us
     let mut short_state = (0usize, 0usize);
     let mut interrupted = false;
 
-    while pos < s.len() {
-        while pos < s.len() && matches!(s[pos], b'\n' | b'\r') {
-            pos += 1;
-        }
-        if pos >= s.len() {
+    while let Some((line_start, line_end, next_pos, container_closed)) =
+        next_wrapped_line(s, pos, nl_depth, outer)
+    {
+        if line_start == line_end && container_closed {
             break;
         }
-        let line_end = s[pos..]
-            .iter()
-            .position(|&b| matches!(b, b'\n' | b'\r'))
-            .map_or(s.len(), |n| pos + n);
         let (kind, tok_end, tok_len, stop_after) = classify_wrapped_line(
             s,
-            pos,
+            line_start,
             line_end,
             saw_body,
             prev_len,
@@ -2581,18 +2757,18 @@ fn extend_wrapped_truncated_pem(bytes: &[u8], base: usize, partial: usize) -> us
                 pending_headers += 1;
             }
             _ => {
-                if saw_body && !interrupted && !stop_after {
+                if saw_body && !interrupted && !stop_after && !container_closed {
                     interrupted = true;
-                    pos = line_end;
+                    pos = next_pos;
                     continue;
                 }
                 break;
             }
         }
-        if stop_after {
+        if stop_after || container_closed {
             break;
         }
-        pos = line_end;
+        pos = next_pos;
     }
     if saw_body { best_end } else { partial }
 }
@@ -2756,7 +2932,7 @@ fn pem_end(
         if let Some(end_pos) = find_matching_pem_end(s, partial, end, marker) {
             return Some(end_pos);
         }
-        let ext = extend_wrapped_truncated_pem(bytes, base, partial);
+        let ext = extend_wrapped_truncated_pem(bytes, base, partial, quote_state);
         if ext > partial {
             return Some(ext);
         }
@@ -4150,6 +4326,9 @@ mod tests {
             format!("\x1b]133;D;0\x07\x1b]133;A\x07$ k=\"-----BEGIN PRIVATE KEY-----\"\n\x1b]133;D;0\x07\x1b]133;A\x07$ k+=\"{a}\"\n\x1b]133;D;0\x07\x1b]133;A\x07$ k+=\"{c}\"\nKEEP"),
             format!("let mut k = String::from(\"-----BEGIN PRIVATE KEY-----\");\nk += \"{a}\";\nlet _tag: &'static str = \"done }}\";\nk += \"{c}\";\nKEEP"),
             format!("k = \"-----BEGIN PRIVATE KEY-----\"\nk += \"{a}\"\nlog(\"step \" + 'static }}')\nk += \"{c}\"\nKEEP"),
+            format!(r#"Bash: {{"command":"k=\"-----BEGIN PRIVATE KEY-----\"\nk+=\"{a}\"\nk+=\"/Ab+9xQk1\"\nKEEP","next":"ok"}}"#),
+            format!(r#"fetch: {{"args":"{{\"command\":\"k=\\\"-----BEGIN PRIVATE KEY-----\\\"\\nk+=\\\"{a}\\\"\\nk+=\\\"{c}\\\"\\nKEEP\"}}","next":"ok"}}"#),
+            r#"Write: {"content":"let k = \"-----BEGIN PGP PRIVATE KEY BLOCK-----\\n\";\nk += \"Comment: prod\\n\";\nk += \"\\n\";\nk += \"lQOYBFCANARY1234567890abcdef1234567890\\n\";\nKEEP"}"#.to_string(),
             "chunks.append(\"-----BEGIN PRIVATE KEY-----\")\nchunks.extend([\"MIIE1234567890abcdef1234567890ab\", \"0123456789abcdef0123456789abcdef\"])\nKEEP".to_string(),
             format!("echo \"-----BEGIN PRIVATE KEY-----\" > k\n{{ echo \"${{P1:-\"{a}\"}}\" >> k; }}\necho \"{c}\" >> k\nKEEP"),
             format!("let k = \"-----BEGIN PRIVATE KEY-----\\n\";\nk += \"{a}\\n\";\nk += \"/Ab+9xQk1\\n\";\nKEEP"),
@@ -4254,6 +4433,10 @@ mod tests {
             (
                 format!("xs = [\n  wrap(\"-----BEGIN PRIVATE KEY-----\")\n  + wrap(\"{a}\"),\n  0] or [\"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\"]"),
                 "or [\"MIIDXTCC",
+            ),
+            (
+                r#"{"key":"-----BEGIN PRIVATE KEY-----\n","next":"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV"}"#.to_string(),
+                r#""next":"MIIDXTCC"#,
             ),
             (
                 format!("{{\n  let k = \"-----BEGIN PRIVATE KEY-----\";\n  k += \"{a}\";\n  let msg = p + 'foo bar'; }} log('ok');\nconst cert = \"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\";"),

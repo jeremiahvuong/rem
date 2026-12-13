@@ -1120,13 +1120,45 @@ fn pem_continuation(s: &[u8], line: usize) -> (bool, bool) {
     (n >= 16, n >= 16 && has_sym_or_digit)
 }
 
+fn has_odd_closing_quote(s: &[u8], start: usize, oq: u8, ow: usize) -> bool {
+    let mut p = start;
+    let mut count = 0usize;
+    let mut last_closes = false;
+    while p < s.len() {
+        let Some((b, next)) = next_unescaped_byte(s, p) else {
+            p += s[p..].iter().take_while(|&&c| c == b'\\').count().max(1);
+            continue;
+        };
+        if matches!(b, b'\n' | b'\r') {
+            break;
+        }
+        if b == oq && (next - p == ow || (oq == b'"' && next - p < ow && closes_literal(s, next))) {
+            count += 1;
+            last_closes = s.get(next).is_none_or(|&c| !is_word_byte(c));
+        }
+        p = next;
+    }
+    count % 2 == 1 && last_closes
+}
+
 // True when `line` starts a genuine multi-line PEM continuation (base64 chunks / armor headers /
-// PGP CRC24 checksum) that reaches `-----END ` or cleanly closes the enclosing quote `open`.
-fn closes_continued_pem(s: &[u8], mut line: usize, open: Option<(u8, usize, bool, bool)>) -> bool {
+// PGP CRC24 checksum) that reaches `-----END `, EOF/`...`, or cleanly closes the enclosing quote.
+// Updates `continued_until` on success so repeated header checks stay O(N).
+fn closes_continued_pem(
+    s: &[u8],
+    mut line: usize,
+    blank_before: bool,
+    open: Option<(u8, usize, bool, bool)>,
+    continued_until: &mut usize,
+) -> bool {
+    if line < *continued_until {
+        return true;
+    }
     let mut saw_body = false;
     let mut saw_non_hex = false;
     loop {
         if s[line..].starts_with(PEM_END) {
+            *continued_until = line;
             return true;
         }
         if s[line..].starts_with(PEM_BEGIN) {
@@ -1154,16 +1186,39 @@ fn closes_continued_pem(s: &[u8], mut line: usize, open: Option<(u8, usize, bool
                     }
                     continue;
                 }
-                Some((q, next)) => open.is_some_and(|(oq, ow, _, _)| {
-                    q == oq && next - end == ow && s.get(next).is_none_or(|&c| !is_word_byte(c))
-                }),
-                None => open.is_none(),
+                Some((q, next)) => {
+                    let closes = open.is_some_and(|(oq, ow, _, _)| {
+                        q == oq
+                            && (next - end == ow
+                                || (oq == b'"' && next - end < ow && closes_literal(s, next)))
+                            && s.get(next).is_none_or(|&c| !is_word_byte(c))
+                    });
+                    if closes {
+                        *continued_until = next;
+                    }
+                    closes
+                }
+                None => {
+                    if open.is_none() || saw_non_hex {
+                        *continued_until = end;
+                        true
+                    } else {
+                        false
+                    }
+                }
             };
         }
         if !saw_body && armor_header(&s[line..]) {
             let mut p = line;
             let mut nl = None;
-            while let Some((b, next)) = next_unescaped_byte(s, p) {
+            while p < s.len() {
+                if s[p..].starts_with(PEM_BEGIN) {
+                    return false;
+                }
+                let Some((b, next)) = next_unescaped_byte(s, p) else {
+                    p += s[p..].iter().take_while(|&&c| c == b'\\').count().max(1);
+                    continue;
+                };
                 if matches!(b, b'\n' | b'\r') {
                     nl = Some(skip_line_numbers(s, next));
                     break;
@@ -1179,14 +1234,36 @@ fn closes_continued_pem(s: &[u8], mut line: usize, open: Option<(u8, usize, bool
         let d = scan(s, line, base64_byte);
         let pad = scan(s, d, |b| b == b'=');
         let strong = pem_continuation(s, line).1;
+        let non_hex = d > line && s[line..d].iter().any(|b| !b.is_ascii_hexdigit());
         let end = scan(s, pad, horizontal);
         if d > line && pad - d <= 2 {
+            let at_ellipsis = s[end..].starts_with(b"...") || s[end..].starts_with("…".as_bytes());
+            let strong_non_hex_end = (saw_non_hex && (strong || pad > d)) || (strong && non_hex);
             let Some((b, next)) = next_unescaped_byte(s, end) else {
-                return open.is_none() && (strong || saw_body);
+                let ok = (open.is_none() && (saw_body || strong)) || strong_non_hex_end;
+                if ok {
+                    *continued_until = end;
+                }
+                return ok;
             };
+            if at_ellipsis && strong_non_hex_end {
+                *continued_until = end;
+                return true;
+            }
             if let Some((oq, ow, _, _)) = open {
-                if b == oq && next - end == ow && s.get(next).is_none_or(|&c| !is_word_byte(c)) {
-                    return strong || saw_body;
+                let matches_quote = b == oq
+                    && (next - end == ow
+                        || (oq == b'"'
+                            && (saw_non_hex || non_hex)
+                            && next - end < ow
+                            && closes_literal(s, next)))
+                    && s.get(next).is_none_or(|&c| !is_word_byte(c));
+                if matches_quote {
+                    let ok = strong || pad > d || (blank_before && saw_non_hex);
+                    if ok {
+                        *continued_until = next;
+                    }
+                    return ok;
                 }
             }
             if matches!(b, b'\n' | b'\r') {
@@ -1196,26 +1273,30 @@ fn closes_continued_pem(s: &[u8], mut line: usize, open: Option<(u8, usize, bool
                         || (saw_body && (pad > d || d - line >= 4))
                         || (d - line >= 4 && s[next_line..].starts_with(PEM_END)))
                 {
-                    saw_non_hex |= s[line..d]
-                        .iter()
-                        .any(|b| !(b.is_ascii_digit() || matches!(b, b'a'..=b'f')));
+                    saw_non_hex |= non_hex;
                     saw_body = true;
                     line = next_line;
                     continue;
                 }
+                return false;
+            }
+            // Same-line space-separated chunks or trailing note after a genuine strong non-hex chunk
+            // (e.g. `MIIE111... CANARY222..."` or `MIIE... note"`), requiring odd closing quote parity.
+            if strong && non_hex {
+                if let Some((oq, ow, _, _)) = open {
+                    if has_odd_closing_quote(s, end, oq, ow) {
+                        *continued_until = end;
+                        return true;
+                    }
+                }
+                return false;
             }
         }
-        if saw_non_hex {
+        if blank_before && saw_non_hex {
             if let Some((oq, ow, _, _)) = open {
-                let mut p = line;
-                while let Some((b, next)) = next_unescaped_byte(s, p) {
-                    if matches!(b, b'\n' | b'\r') {
-                        break;
-                    }
-                    if b == oq {
-                        return next - p == ow && s.get(next).is_none_or(|&c| !is_word_byte(c));
-                    }
-                    p = next;
+                if has_odd_closing_quote(s, line, oq, ow) {
+                    *continued_until = line;
+                    return true;
                 }
             }
         }
@@ -1225,22 +1306,35 @@ fn closes_continued_pem(s: &[u8], mut line: usize, open: Option<(u8, usize, bool
 
 fn has_strong_pem_in(s: &[u8], start: usize, end: usize) -> bool {
     let mut i = start;
-    let mut word_start = true;
     while i < end {
+        if s[i..].starts_with(PEM_END) || armor_header(&s[i..]) {
+            return true;
+        }
         let Some((b, next)) = next_unescaped_byte(s, i) else {
-            i += 1;
-            word_start = true;
+            i += s[i..end].iter().take_while(|&&c| c == b'\\').count().max(1);
             continue;
         };
-        if b.is_ascii_whitespace() {
-            word_start = true;
-        } else if word_start {
-            if pem_continuation(s, i).1 {
-                return true;
-            }
-            word_start = false;
+        if !base64_byte(b) {
+            i = next;
+            continue;
         }
-        i = next;
+        let d = scan(s, i, base64_byte).min(end);
+        if pem_continuation(s, i).1 {
+            return true;
+        }
+        let p = scan(s, d, |c| c == b'=').min(end);
+        let padded = p > d
+            && p - d <= 2
+            && d - i >= 4
+            && next_unescaped_byte(s, p).is_none_or(|(c, _)| !base64_byte(c));
+        let all_alpha_key = d - i >= 16
+            && s[i..d]
+                .windows(2)
+                .any(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase());
+        if padded || all_alpha_key {
+            return true;
+        }
+        i = p.max(next);
     }
     false
 }
@@ -1250,6 +1344,7 @@ fn armor_metadata_end(
     mut pos: usize,
     depth: Option<usize>,
     open: Option<(u8, usize, bool, bool)>,
+    continued_until: &mut usize,
 ) -> usize {
     let mut newline = None::<(usize, usize, bool)>;
     let mut clipped = None;
@@ -1279,14 +1374,19 @@ fn armor_metadata_end(
         if matches!(b, b'\n' | b'\r') {
             if slashes == 0 {
                 let line = skip_line_numbers(s, next);
+                let blank_before = line > next && s[next..line].iter().any(|&c| matches!(c, b'\n' | b'\r'));
                 if depth.is_some_and(|d| d > 0) {
                     if let Some(c) = clipped.or(soft_clipped) {
-                        return if closes_continued_pem(s, line, open) { pos } else { c };
+                        return if closes_continued_pem(s, line, blank_before, open, continued_until) {
+                            pos
+                        } else {
+                            c
+                        };
                     }
                     return pos;
                 }
                 if let Some(c) = clipped.or(soft_clipped) {
-                    if !closes_continued_pem(s, line, open) {
+                    if !closes_continued_pem(s, line, blank_before, open, continued_until) {
                         return newline
                             .filter(|&(_, nl, cont)| cont && nl > c)
                             .map_or(c, |(_, nl, _)| nl);
@@ -1333,7 +1433,13 @@ fn armor_metadata_end(
                     let start = pos + slashes - w;
                     if let Some(c) = clipped.or(soft_clipped) {
                         let line = skip_line_numbers(s, next);
-                        return if closes_continued_pem(s, line, open) { start } else { c };
+                        let blank_before = line > next
+                            && next_unescaped_byte(s, next).is_some_and(|(b, _)| matches!(b, b'\n' | b'\r'));
+                        return if closes_continued_pem(s, line, blank_before, open, continued_until) {
+                            start
+                        } else {
+                            c
+                        };
                     }
                     return start;
                 }
@@ -1513,6 +1619,7 @@ fn pem_end(
     *first_quote = split;
     let mut split_state = *quote_state;
     split_state.pos = 0;
+    let mut continued_until = 0usize;
     while armor_header(&s[pos..]) {
         let open = if first_quote.is_some() {
             split_state.advance(s, pos);
@@ -1520,7 +1627,7 @@ fn pem_end(
         } else {
             quote_state.current()
         };
-        end = armor_metadata_end(s, pos, depth, open);
+        end = armor_metadata_end(s, pos, depth, open, &mut continued_until);
         if depth.is_none() && matches!(next_unescaped_byte(s, end), Some((b'\n' | b'\r', _))) {
             depth = Some(s[end..].iter().take_while(|&&b| b == b'\\').count());
         }
@@ -1594,11 +1701,14 @@ fn partial_pem_end(s: &[u8], mut end: usize, mut pos: usize, marker: &[u8]) -> u
                 || {
                     let d = scan(s, tail, base64_byte);
                     let p = scan(s, d, |b| b == b'=');
+                    let padded_tail = p > d
+                        && p - d <= 2
+                        && d - tail >= 2
+                        && next_unescaped_byte(s, p).is_none_or(|(b, _)| !base64_byte(b));
                     let delim_after_p = matches!(
                         next_unescaped_byte(s, scan(s, p, horizontal)).map(|(b, _)| b),
-                        None | Some(b'"' | b'\'' | b'\n' | b'\r')
+                        None | Some(b'"' | b'\'' | b'\n' | b'\r' | b';' | b',' | b')' | b'}' | b']')
                     );
-                    let padded_tail = p > d && p - d <= 2 && d - tail >= 2 && delim_after_p;
                     let final_chunk = len >= 16
                         && strong_cur
                         && delim_after_p
@@ -1610,7 +1720,7 @@ fn partial_pem_end(s: &[u8], mut end: usize, mut pos: usize, marker: &[u8]) -> u
                 });
         let key_prefix = s[pos..].starts_with(b"MII");
         let fragment = len >= 4 && (padded > data || key_prefix);
-        let short_tail = same_literal && complete;
+        let short_tail = same_literal && (complete || matches!(after, Some(b';' | b',' | b')' | b'}' | b']')));
         let prose = tail > padded && !space_b64 && !strong_cur && after.is_some_and(|b| b.is_ascii_alphabetic());
         let (next, split) = pem_line_start(s, tail);
         if complete && len >= 4 {
@@ -2639,6 +2749,18 @@ mod tests {
             "KEY=\"-----BEGIN RSA PRIVATE KEY-----\\nComment: \"x\"}; ok\nProc-Type: 4,ENCRYPTED\nMIIECANARY0123456789abcdefABCDEF\n-----END RSA PRIVATE KEY-----\"",
             // Non-split `"x", "1234..."` inside multi-header inline comment must not block post-clip upgrade.
             "KEY=\"-----BEGIN RSA PRIVATE KEY----- Comment: a\\nMIIE1234567890123456 \"x\", \"1234567890123456\"\\nMIIECANARY0123456789abcdefABCDEF\"",
+            // Continued PEMs with non-escape backslash headers, space-separated/trailing-note lines, unclosed EOF/`...`, outer JSON close.
+            "KEY=\"-----BEGIN RSA PRIVATE KEY-----\\nComment: \"x\"}; ok\nComment: C:\\users\\bob\nMIIECANARY0123456789abcdefABCDEF\n-----END RSA PRIVATE KEY-----\"",
+            "KEY=\"-----BEGIN RSA PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY1111111111111111111111 CANARY22222222222222222222222222\"; echo KEEP",
+            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY0123456789abcdefABCDEF note\"; echo KEEP",
+            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY1111111111111111111111\nCANARY22222222222222222222222222",
+            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY1111111111111111111111\nCANARY22222222222222222222222222...",
+            "{\"k\":\"KEY=\\\"-----BEGIN PRIVATE KEY-----\\\\nComment: \\\"x\\\"}; ok\\nMIIECANARY1111111111111111111111\\nCANARY22222222222222222222222222\",\"next\":\"keep\"}",
+            // Punctuation-prefixed, short padded, and all-alpha key tokens after `\notes`.
+            "{\"k\": \"-----BEGIN PRIVATE KEY----- Comment: Bob\\notes:MIIECANARY0123456789abcdefABCDEF\", \"next\": \"keep\"}",
+            "KEY=\"-----BEGIN PRIVATE KEY----- Comment: Bob\\notes(MIIECANARY0123456789abcdefABCDEF)\"",
+            "{\"k\": \"-----BEGIN PRIVATE KEY----- Comment: Bob\\notes CANARYshortkey==\", \"next\": \"keep\"}",
+            "{\"k\": \"-----BEGIN OPENSSH PRIVATE KEY----- Comment: Bob\\notes AAAJCANARYabcdef\", \"next\": \"keep\"}",
         ] {
             let redacted = redact_secrets(input);
             assert!(!redacted.contains("CANARY"), "leaked body for {input:?} -> {redacted:?}");
@@ -2665,6 +2787,30 @@ mod tests {
             (
                 "x = \"-----BEGIN PRIVATE KEY-----\\nComment: x\"; y = \"KEEP1\"\n7e174854876e9cc6bc4f5623d4d82cb30e42f23b commit: \"(fix)\"\nKEEP2",
                 "x = \"[PRIVATE KEY REDACTED]\"; y = \"KEEP1\"\n7e174854876e9cc6bc4f5623d4d82cb30e42f23b commit: \"(fix)\"\nKEEP2",
+            ),
+            (
+                "x = \"-----BEGIN PRIVATE KEY-----\\nComment: x\"; y = \"KEEP1\"\n7E174854876E9CC6BC4F5623D4D82CB30E42F23B\ncommit: \"(fix)\"\nKEEP2",
+                "x = \"[PRIVATE KEY REDACTED]\"; y = \"KEEP1\"\n7E174854876E9CC6BC4F5623D4D82CB30E42F23B\ncommit: \"(fix)\"\nKEEP2",
+            ),
+            (
+                "x = \"-----BEGIN PRIVATE KEY-----\\nComment: x\"; y = \"KEEP1\"\nabc123def456ghi789jkl\nKEEP2 = \"\"\nKEEP3",
+                "x = \"[PRIVATE KEY REDACTED]\"; y = \"KEEP1\"\nabc123def456ghi789jkl\nKEEP2 = \"\"\nKEEP3",
+            ),
+            (
+                "x = \"-----BEGIN PRIVATE KEY-----\\nComment: x\"; y = \"KEEP1\"\nabc123def456ghi789jkl\nprint(\"\")\nKEEP3",
+                "x = \"[PRIVATE KEY REDACTED]\"; y = \"KEEP1\"\nabc123def456ghi789jkl\nprint(\"\")\nKEEP3",
+            ),
+            (
+                "x = \"-----BEGIN PRIVATE KEY-----\\nComment: x\"; y = \"KEEP1\"\nTroubleshootingGuide2024\nKEEP2\"",
+                "x = \"[PRIVATE KEY REDACTED]\"; y = \"KEEP1\"\nTroubleshootingGuide2024\nKEEP2\"",
+            ),
+            (
+                "x = \"-----BEGIN PRIVATE KEY-----\\nComment: x\"; y = \"KEEP1\"\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nDone \"",
+                "x = \"[PRIVATE KEY REDACTED]\"; y = \"KEEP1\"\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nDone \"",
+            ),
+            (
+                "x = \"-----BEGIN PRIVATE KEY----- Comment: x\"; y = \"KEEP1\"\nabc123def456ghi789jkl\nKEEP2 = \"\"\nKEEP3",
+                "x = \"[PRIVATE KEY REDACTED]\"; y = \"KEEP1\"\nabc123def456ghi789jkl\nKEEP2 = \"\"\nKEEP3",
             ),
             (
                 "KEY=\"-----BEGIN PGP PRIVATE KEY BLOCK-----\\nComment: x\"; echo done\nVersion: \"\"",
@@ -2727,6 +2873,26 @@ mod tests {
             (
                 "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 PATH=/usr/bin",
                 "KEY=[PRIVATE KEY REDACTED] PATH=/usr/bin",
+            ),
+            (
+                "-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYab==,",
+                "[PRIVATE KEY REDACTED],",
+            ),
+            (
+                "-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYab== please",
+                "[PRIVATE KEY REDACTED] please",
+            ),
+            (
+                "KEY=-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYtail1234==; echo KEEP",
+                "KEY=[PRIVATE KEY REDACTED]; echo KEEP",
+            ),
+            (
+                "KEY=-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARY9a; echo KEEP",
+                "KEY=[PRIVATE KEY REDACTED]; echo KEEP",
+            ),
+            (
+                "(-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARY9a)",
+                "([PRIVATE KEY REDACTED])",
             ),
             (
                 "{\"k\":\"-----BEGIN RSA PRIVATE KEY----- Comment: work\\n\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYMjPm7U1Sb5c2xF0KuzeQx9IpqN3dYmQHkFoTgL2lZr8bKfUo4WnZcEjA0y CANARYtail1234==\",\"next\":\"keep\"}",

@@ -1060,11 +1060,7 @@ fn is_non_quote_apostrophe(line: &[u8], qpos: usize, opening: bool) -> bool {
     if id_len > 0 && after.get(id_len) != Some(&b'\'') {
         let prev = qpos.checked_sub(1).map(|k| line[k]);
         if matches!(prev, Some(b'&' | b'<'))
-            || &after[..id_len] == b"static"
-            || (prev.is_some_and(horizontal) && {
-                let before = line[..qpos].trim_ascii_end();
-                before.ends_with(b"mut") || before.ends_with(b"+") || before.ends_with(b":")
-            })
+            || (prev.is_some_and(horizontal) && line[..qpos].trim_ascii_end().ends_with(b"mut"))
         {
             return true;
         }
@@ -2308,10 +2304,12 @@ fn classify_wrapped_line(
                         return (1, line_end, 0, true);
                     }
                     let is_prefix = c == b']'
-                        && ((j > line_start && s[j - 1] == 0x1b) || {
+                        && (prev_byte == Some(0x1b) || {
                             let pre = s[line_start..j].trim_ascii_start();
                             !pre.is_empty()
-                                && (pre.iter().all(|b| b.is_ascii_digit() || *b == b'%')
+                                && ((pre.len() >= 2
+                                    && pre.ends_with(b"%")
+                                    && pre[..pre.len() - 1].iter().all(u8::is_ascii_digit))
                                     || (has_bracket_prefix
                                         && !pre.iter().any(|b| {
                                             b.is_ascii_whitespace()
@@ -4151,6 +4149,7 @@ mod tests {
             format!("1] echo \"-----BEGIN PRIVATE KEY-----\" > k\n2] echo \"{a}\" >> k\n3] # rotated\n4] echo \"{c}\" >> k\n5] KEEP"),
             format!("\x1b]133;D;0\x07\x1b]133;A\x07$ k=\"-----BEGIN PRIVATE KEY-----\"\n\x1b]133;D;0\x07\x1b]133;A\x07$ k+=\"{a}\"\n\x1b]133;D;0\x07\x1b]133;A\x07$ k+=\"{c}\"\nKEEP"),
             format!("let mut k = String::from(\"-----BEGIN PRIVATE KEY-----\");\nk += \"{a}\";\nlet _tag: &'static str = \"done }}\";\nk += \"{c}\";\nKEEP"),
+            format!("k = \"-----BEGIN PRIVATE KEY-----\"\nk += \"{a}\"\nlog(\"step \" + 'static }}')\nk += \"{c}\"\nKEEP"),
             "chunks.append(\"-----BEGIN PRIVATE KEY-----\")\nchunks.extend([\"MIIE1234567890abcdef1234567890ab\", \"0123456789abcdef0123456789abcdef\"])\nKEEP".to_string(),
             format!("echo \"-----BEGIN PRIVATE KEY-----\" > k\n{{ echo \"${{P1:-\"{a}\"}}\" >> k; }}\necho \"{c}\" >> k\nKEEP"),
             format!("let k = \"-----BEGIN PRIVATE KEY-----\\n\";\nk += \"{a}\\n\";\nk += \"/Ab+9xQk1\\n\";\nKEEP"),
@@ -4253,8 +4252,12 @@ mod tests {
                 "const CERT: &'static str = \"MIIDXTCC",
             ),
             (
-                format!("xs = [\n  wrap(\"-----BEGIN PRIVATE KEY-----\")\n  + wrap(\"{a}\"),\n  None] or [\"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\"]"),
+                format!("xs = [\n  wrap(\"-----BEGIN PRIVATE KEY-----\")\n  + wrap(\"{a}\"),\n  0] or [\"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\"]"),
                 "or [\"MIIDXTCC",
+            ),
+            (
+                format!("{{\n  let k = \"-----BEGIN PRIVATE KEY-----\";\n  k += \"{a}\";\n  let msg = p + 'foo bar'; }} log('ok');\nconst cert = \"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\";"),
+                "const cert = \"MIIDXTCC",
             ),
             (
                 format!("{{\n  let k = \"-----BEGIN PRIVATE KEY-----\";\n  k += \"{a}\";\n}} const cert = \"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\";"),

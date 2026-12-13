@@ -1121,13 +1121,13 @@ pub(crate) fn user_title(events: &[ExtractedEvent]) -> Option<String> {
 }
 
 fn first_line_title(s: &str) -> String {
-    let line = s
+    let redacted = crate::db::redact_secrets(s);
+    let line = redacted
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty() && !l.starts_with('<'))
         .unwrap_or("");
-    let redacted = crate::db::redact_secrets(line);
-    let mut chars = redacted.chars();
+    let mut chars = line.chars();
     let mut short: String = chars.by_ref().take(100).collect();
     if chars.next().is_some() {
         short.push_str("...");

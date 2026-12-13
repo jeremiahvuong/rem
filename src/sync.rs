@@ -1349,82 +1349,39 @@ mod tests {
         stats.events_added
     }
 
-    #[test]
-    fn half_written_line_is_preserved_until_newline() {
-        let base = env::temp_dir().join(format!("rem-sync-partial-{}", now_ms()));
-        fs::create_dir_all(&base).unwrap();
-        let db_path = base.join("rem.db");
-        let log_path = base.join("sess.jsonl");
-        let base_str = fs::canonicalize(&base)
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
-
-        // Write one complete line and one partial line without trailing '\n'.
-        let part1 = format!(
-            r#"{{"type":"user","cwd":"{base_str}","sessionId":"s1","sentAtMs":1000,"message":{{"role":"user","content":"Hello world"}}}}"#
-        );
-        let part2_a = r#"{"type":"assistant","sessionId":"s1","sentAtMs":1001,"message":{"role":"assistant","content":"Partial "#;
-        let part2_b = "finished\"}}\n";
-
-        fs::write(&log_path, format!("{part1}\n{part2_a}")).unwrap();
-
-        let mut store = Store::open(&db_path).unwrap();
-        assert_eq!(ingest_local_claude(&mut store, &log_path), 1);
-
-        // Now flush the rest of line 2.
-        let mut f = fs::OpenOptions::new().append(true).open(&log_path).unwrap();
-        f.write_all(part2_b.as_bytes()).unwrap();
-        drop(f);
-
-        assert_eq!(ingest_local_claude(&mut store, &log_path), 1);
-
-        let evs = store
-            .read_session("s1", 0, Some(10), crate::db::ReadOptions::capped(4096), &[])
-            .unwrap()
-            .events;
-        assert_eq!(evs.len(), 2);
-        assert_eq!(evs[1].content, "Partial finished");
-
-        let _ = fs::remove_dir_all(&base);
+    fn write_rollout(home: &Path, id: &str, git: Value, items: &[Value]) {
+        let mut file = File::create(home.join(".codex/sessions/rollout.jsonl")).unwrap();
+        let meta = json!({"type":"session_meta","payload":{"id":id,"cwd":home,"git":git}});
+        writeln!(file, "{meta}").unwrap();
+        for (i, payload) in items.iter().enumerate() {
+            let item = json!({"type":"response_item","payload":payload,
+                "timestamp":format!("2026-12-05T10:00:{i:02}Z")});
+            writeln!(file, "{item}").unwrap();
+        }
     }
 
     #[test]
     fn codex_ingests_custom_tool_call_and_array_output() {
-        let base = env::temp_dir().join(format!("rem-sync-codex-{}", now_ms()));
-        fs::create_dir_all(&base).unwrap();
-        let db_path = base.join("rem.db");
-        let log_path = base.join("rollout.jsonl");
+        let base = test_home("custom-call");
+        let user = |text: &str| {
+            json!({"type":"message","role":"user","content":[
+                {"type":"input_text","text":text}
+            ]})
+        };
+        write_rollout(
+            &base,
+            "codex-1",
+            json!({"branch":"feat/parser","commit_hash":"deadbeef1234"}),
+            &[
+                user("# AGENTS.md instructions for /repo"),
+                user("Fix the parser bug"),
+                json!({"type":"custom_tool_call","name":"exec","input":"cargo test"}),
+                json!({"type":"custom_tool_call_output","output":[{"type":"input_text","text":"test result: ok"}]}),
+            ],
+        );
 
-        let proj_str = base.to_string_lossy().to_string();
-        let lines = [
-            format!(r#"{{"type":"session_meta","payload":{{"id":"codex-1","cwd":"{proj_str}","git":{{"branch":"feat/parser","commit_hash":"deadbeef1234"}}}}}}"#),
-            r##"{"type":"response_item","timestamp":"2026-12-05T10:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /repo"}]}}"##.to_string(),
-            r#"{"type":"response_item","timestamp":"2026-12-05T10:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix the parser bug"}]}}"#.to_string(),
-            r#"{"type":"response_item","timestamp":"2026-12-05T10:00:02Z","payload":{"type":"custom_tool_call","name":"exec","input":"cargo test"}}"#.to_string(),
-            r#"{"type":"response_item","timestamp":"2026-12-05T10:00:03Z","payload":{"type":"custom_tool_call_output","output":[{"type":"input_text","text":"test result: ok"}]}}"#.to_string(),
-        ];
-        fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
-
-        let mut store = Store::open(&db_path).unwrap();
-        let mut cursors = CursorMap::new();
-        let mut skipped = Vec::new();
-        let mut stats = SyncStats::default();
-        let ctx = ProjectContext::resolve(Some(&base)).unwrap();
-        let mut matcher = ProjectMatcher::new(&ctx);
-        ingest_codex_file(
-            &mut store,
-            &mut matcher,
-            &CodexScan::new(&HashSet::new()),
-            &log_path,
-            &mut cursors,
-            &mut skipped,
-            &mut stats,
-        )
-        .unwrap();
-
-        // Injected `# AGENTS.md instructions` user message is stripped; 3 real events remain.
-        assert_eq!(stats.events_added, 3);
+        let mut store = Store::in_memory();
+        assert_eq!(sync_rollouts(&mut store, &base, &[]), 3);
         let sessions = store
             .list_sessions(Some("feat/parser"), Some("codex"), None, None, 10)
             .unwrap();
@@ -1432,113 +1389,28 @@ mod tests {
         assert_eq!(sessions[0].title.as_deref(), Some("Fix the parser bug"));
         assert_eq!(sessions[0].git_sha.as_deref(), Some("deadbeef1234"));
 
-        let hits = store
-            .search("cargo test", None, Some("tool_call"), None, None, None, 10)
-            .unwrap();
-        assert_eq!(hits.len(), 1);
-        let out_hits = store
-            .search(
-                "test result",
-                None,
-                Some("tool_result"),
-                None,
-                None,
-                None,
-                10,
-            )
-            .unwrap();
-        assert_eq!(out_hits.len(), 1);
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn adopted_codex_file_ignores_earlier_skip_cursor() {
-        let base = env::temp_dir().join(format!("rem-sync-adopt-{}", now_ms()));
-        let (proj, other) = (base.join("proj"), base.join("blog"));
-        fs::create_dir_all(&proj).unwrap();
-        fs::create_dir_all(&other).unwrap();
-        let id = "01a1ae2c-eb40-7780-a3ad-3e5d1cba3b4c";
-        let log = base.join(format!("rollout-2026-12-07T10-00-00-{id}.jsonl"));
-        let other_str = other.to_string_lossy();
-        fs::write(
-            &log,
-            format!(
-                r#"{{"type":"session_meta","payload":{{"id":"{id}","cwd":"{other_str}"}}}}
-{{"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"Write the post"}}]}}}}
-"#
-            ),
-        )
-        .unwrap();
-
-        let mut store = Store::open(&base.join("rem.db")).unwrap();
-        let ctx = ProjectContext::resolve(Some(&proj)).unwrap();
-        let mut matcher = ProjectMatcher::new(&ctx);
-        let (mut cursors, mut stats) = (CursorMap::new(), SyncStats::default());
-        let mut ingest = |store: &mut Store, adopted: &HashSet<String>, cursors: &mut CursorMap| {
-            let mut skipped = Vec::new();
-            ingest_codex_file(
-                store,
-                &mut matcher,
-                &CodexScan::new(adopted),
-                &log,
-                cursors,
-                &mut skipped,
-                &mut stats,
-            )
-            .unwrap();
-            cursors.extend(skipped);
-        };
-
-        // Outside the project: skipped, leaving a cursor at the end of the file.
-        ingest(&mut store, &HashSet::new(), &mut cursors);
-        assert!(store
-            .read_session(id, 0, Some(5), crate::db::ReadOptions::capped(4096), &[])
-            .unwrap()
-            .events
-            .is_empty());
-
-        // Once adopted, the whole file is ingested despite that cursor.
-        ingest(&mut store, &HashSet::from([id.to_string()]), &mut cursors);
-        assert_eq!(
-            store
-                .read_session(id, 0, Some(5), crate::db::ReadOptions::capped(4096), &[])
-                .unwrap()
-                .events
-                .len(),
-            1
-        );
-        let _ = fs::remove_dir_all(&base);
+        for (query, role) in [("cargo test", "tool_call"), ("test result", "tool_result")] {
+            let hits = store
+                .search(query, None, Some(role), None, None, None, 10)
+                .unwrap();
+            assert_eq!(hits.len(), 1, "{role}");
+        }
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
     fn adopted_header_only_cursor_does_not_replay_the_parent() {
-        let base = env::temp_dir().join(format!("rem-sync-header-{}", now_ms()));
-        fs::create_dir_all(&base).unwrap();
+        let home = test_home("header");
         let id = "01a1ae2c-eb40-7780-a3ad-3e5d1cba3b4c";
-        let log = base.join(format!("rollout-{id}.jsonl"));
-        let meta =
-            serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":"/elsewhere"}});
-        let header = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user",
-            "content":"Context handoff (full_thread_summary):\nProvider context handoff. Thread: parent."}});
+        let log = home.join(format!(".codex/sessions/rollout-{id}.jsonl"));
+        let meta = codex_meta(id, Path::new("/elsewhere"));
+        let header = codex_msg(
+            "user",
+            "Context handoff (full_thread_summary):\nProvider context handoff. Thread: parent.",
+        );
         fs::write(&log, format!("{meta}\n{header}\n")).unwrap();
-        let mut store = Store::open(&base.join("rem.db")).unwrap();
-        let ctx = ProjectContext::resolve(Some(&base)).unwrap();
-        let ingest = |store: &mut Store| {
-            let mut cursors = store.load_all_cursors().unwrap();
-            let mut matcher = ProjectMatcher::new(&ctx);
-            ingest_codex_file(
-                store,
-                &mut matcher,
-                &CodexScan::new(&HashSet::from([id.to_string()])),
-                &log,
-                &mut cursors,
-                &mut Vec::new(),
-                &mut SyncStats::default(),
-            )
-            .unwrap();
-        };
-        ingest(&mut store);
+        let mut store = Store::in_memory();
+        assert_eq!(sync_rollouts(&mut store, &home, &[id]), 0);
         store
             .conn()
             .execute(
@@ -1547,17 +1419,11 @@ mod tests {
             )
             .unwrap();
         let writes = store.conn().total_changes();
-        ingest(&mut store);
+        assert_eq!(sync_rollouts(&mut store, &home, &[id]), 0);
         assert_eq!(store.conn().total_changes(), writes);
         let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
-        writeln!(
-            file,
-            "{}",
-            serde_json::json!({"type":"response_item","payload":{
-            "type":"message","role":"user","content":"First turn"}})
-        )
-        .unwrap();
-        ingest(&mut store);
+        writeln!(file, "{}", codex_msg("user", "First turn")).unwrap();
+        assert_eq!(sync_rollouts(&mut store, &home, &[id]), 1);
         let page = store
             .read_thread(
                 "side",
@@ -1569,54 +1435,25 @@ mod tests {
             .unwrap();
         assert_eq!(page.events[0].seq, 0);
         assert_eq!(page.events[0].content, "First turn");
-        let _ = fs::remove_dir_all(&base);
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn claude_subagent_namespaces_session_id() {
-        let base = env::temp_dir().join(format!("rem-sync-subagent-{}", now_ms()));
-        fs::create_dir_all(&base).unwrap();
-        let db_path = base.join("rem.db");
-        let parent_log = base.join("parent.jsonl");
-        let sub_log = base.join("agent-abc.jsonl");
-        let base_str = fs::canonicalize(&base)
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
-
-        fs::write(
-            &parent_log,
-            format!(r#"{{"type":"user","cwd":"{base_str}","sessionId":"p1","sentAtMs":1000,"message":{{"role":"user","content":"Parent turn"}}}}"#) + "\n",
-        )
-        .unwrap();
-        fs::write(
-            &sub_log,
-            format!(r#"{{"type":"user","cwd":"{base_str}","sessionId":"p1","agentId":"abc","sentAtMs":1001,"message":{{"role":"user","content":"Subagent turn"}}}}"#) + "\n",
-        )
-        .unwrap();
-
-        let mut store = Store::open(&db_path).unwrap();
-        assert_eq!(ingest_local_claude(&mut store, &parent_log), 1);
-        assert_eq!(ingest_local_claude(&mut store, &sub_log), 1);
-
-        let parent_evs = store
-            .read_session("p1", 0, Some(5), crate::db::ReadOptions::capped(4096), &[])
-            .unwrap()
-            .events;
-        let sub_evs = store
-            .read_session(
-                "p1:subagent:abc",
-                0,
-                Some(5),
-                crate::db::ReadOptions::capped(4096),
-                &[],
-            )
-            .unwrap()
-            .events;
-        assert_eq!(parent_evs.len(), 1);
-        assert_eq!(sub_evs.len(), 1);
-
-        let _ = fs::remove_dir_all(&base);
+        let home = temp_dir("subagent");
+        let mut store = Store::in_memory();
+        for (file, agent, text) in [
+            ("parent", None, "Parent turn"),
+            ("agent-abc", Some("abc"), "Subagent turn"),
+        ] {
+            let log = home.join(format!("{file}.jsonl"));
+            let turn = json!({"type":"user","cwd":home,"sessionId":"p1","agentId":agent,"message":{"content":text}});
+            fs::write(&log, format!("{turn}\n")).unwrap();
+            assert_eq!(ingest_local_claude(&mut store, &log), 1);
+        }
+        assert_eq!(contents(&store, "p1"), ["Parent turn"]);
+        assert_eq!(contents(&store, "p1:subagent:abc"), ["Subagent turn"]);
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -1701,69 +1538,48 @@ mod tests {
     }
 
     #[test]
-    fn session_branch_updates_to_latest_mid_session() {
-        let base = env::temp_dir().join(format!("rem-sync-branch-{}", now_ms()));
-        fs::create_dir_all(&base).unwrap();
-        let db_path = base.join("rem.db");
-        let log_path = base.join("sess.jsonl");
-        let base_str = fs::canonicalize(&base)
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
-
-        let lines = [
-            format!(r#"{{"type":"user","cwd":"{base_str}","sessionId":"s-br","gitBranch":"main","sentAtMs":1000,"message":{{"role":"user","content":"Start on main"}}}}"#),
-            r#"{"type":"assistant","sessionId":"s-br","gitBranch":"feat/new","sentAtMs":2000,"message":{"role":"assistant","content":"Switched branch"}}"#.to_string(),
-        ];
-        fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
-
-        let mut store = Store::open(&db_path).unwrap();
-        ingest_local_claude(&mut store, &log_path);
-
+    fn claude_keeps_latest_branch_custom_title_and_max_timestamp() {
+        let home = temp_dir("session-changes");
+        let log = home.join("sess.jsonl");
+        let mut file = File::create(&log).unwrap();
+        for line in [
+            json!({"type":"user","cwd":home,"gitBranch":"main","sentAtMs":1000,"message":{"content":"Start on main"}}),
+            json!({"type":"assistant","gitBranch":"feat/new","sentAtMs":2000,"message":{"content":"Switched branch"}}),
+            json!({"type":"custom-title","sentAtMs":1500,"customTitle":"Explicit title"}),
+        ] {
+            writeln!(file, "{line}").unwrap();
+        }
+        let mut store = Store::in_memory();
+        assert_eq!(ingest_local_claude(&mut store, &log), 2);
         let sessions = store
             .list_sessions(Some("feat/new"), None, None, None, 10)
             .unwrap();
         assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].branch.as_deref(), Some("feat/new"));
-
-        let _ = fs::remove_dir_all(&base);
+        let session = &sessions[0];
+        assert_eq!(session.branch.as_deref(), Some("feat/new"));
+        assert_eq!(session.title.as_deref(), Some("Explicit title"));
+        assert_eq!((session.started_at, session.updated_at), (1000, 2000));
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn unreadable_codex_file_does_not_abort_remaining_sync() {
         use std::os::unix::fs::PermissionsExt;
-        let base = env::temp_dir().join(format!("rem-sync-unreadable-{}", now_ms()));
-        let proj = base.join("proj");
+        let base = test_home("unreadable");
         let codex_dir = base.join(".codex/sessions/2026/12/05");
-        fs::create_dir_all(&proj).unwrap();
         fs::create_dir_all(&codex_dir).unwrap();
-        let db_path = base.join("rem.db");
-
         let bad_file = codex_dir.join("01-unreadable.jsonl");
         let good_file = codex_dir.join("02-good.jsonl");
         fs::write(&bad_file, "secret\n").unwrap();
         fs::set_permissions(&bad_file, fs::Permissions::from_mode(0o000)).unwrap();
-        let meta = codex_meta("c-good", &proj);
+        let meta = codex_meta("c-good", &base);
         let item = codex_msg("user", "Still synced");
         fs::write(&good_file, format!("{meta}\n{item}\n")).unwrap();
 
-        let mut store = Store::open(&db_path).unwrap();
-        let mut cursors = CursorMap::new();
-        let mut stats = SyncStats::default();
-        let ctx = ProjectContext::resolve(Some(&proj)).unwrap();
-        let mut matcher = ProjectMatcher::new(&ctx);
-        sync_codex(
-            &mut store,
-            &mut matcher,
-            &HashSet::new(),
-            &base,
-            &mut cursors,
-            &mut stats,
-        )
-        .unwrap();
-        assert_eq!(stats.events_added, 1);
-
+        let mut store = Store::in_memory();
+        assert_eq!(sync_rollouts(&mut store, &base, &[]), 1);
+        assert_eq!(contents(&store, "c-good"), ["Still synced"]);
         let _ = fs::set_permissions(&bad_file, fs::Permissions::from_mode(0o644));
         let _ = fs::remove_dir_all(&base);
     }
@@ -1833,32 +1649,31 @@ mod tests {
 
     #[test]
     fn claude_attachments_become_markers_without_storing_bytes() {
-        let base = env::temp_dir().join(format!("rem-sync-attach-{}", now_ms()));
-        fs::create_dir_all(&base).unwrap();
-        let db_path = base.join("rem.db");
+        let base = temp_dir("claude-attach");
         let log = base.join("s.jsonl");
-        let base_str = fs::canonicalize(&base)
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
-        let payload = "QUJD".repeat(1000); // 3000 decoded bytes, never stored
-        let lines = [
-            // Image + prompt: marker trails the prompt so the session title stays the prompt.
-            format!(
-                r#"{{"type":"user","cwd":"{base_str}","sessionId":"img","sentAtMs":1000,"message":{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{payload}"}}}},{{"type":"text","text":"why is this orange?"}}]}}}}"#
-            ),
-            // Image-only message still yields an event.
-            format!(
-                r#"{{"type":"user","sessionId":"img","sentAtMs":1001,"message":{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/jpeg","data":"{payload}"}}}}]}}}}"#
-            ),
-            // Tool result with screenshot keeps text + marker in order.
-            format!(
-                r#"{{"type":"user","sessionId":"img","sentAtMs":1002,"message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":[{{"type":"text","text":"captured"}},{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{payload}"}}}}]}}]}}}}"#
-            ),
-        ];
-        fs::write(&log, format!("{}\n", lines.join("\n"))).unwrap();
+        let payload = "QUJD".repeat(1000); // 3000 decoded bytes
+        let image = |mime: &str| {
+            json!({"type":"image","source":{
+                "type":"base64","media_type":mime,"data":payload
+            }})
+        };
+        let mut file = File::create(&log).unwrap();
+        for (i, content) in [
+            json!([image("image/png"), {"type":"text","text":"why is this orange?"}]),
+            json!([image("image/jpeg")]),
+            json!([{"type":"tool_result","tool_use_id":"t1","content":[
+                {"type":"text","text":"captured"},image("image/png")
+            ]}]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let msg = json!({"type":"user","cwd":base,"sessionId":"img","sentAtMs":1000+i,
+                "message":{"role":"user","content":content}});
+            writeln!(file, "{msg}").unwrap();
+        }
 
-        let mut store = Store::open(&db_path).unwrap();
+        let mut store = Store::in_memory();
         assert_eq!(ingest_local_claude(&mut store, &log), 3);
 
         let evs = store
@@ -1881,7 +1696,6 @@ mod tests {
             ]
         );
         assert_eq!(evs[2].role, "tool_result");
-        assert!(contents.iter().all(|c| !c.contains("QUJD")));
 
         let sessions = store
             .list_sessions(None, Some("claude-code"), None, None, 10)
@@ -1898,52 +1712,26 @@ mod tests {
 
     #[test]
     fn codex_attachments_become_markers() {
-        let base = env::temp_dir().join(format!("rem-sync-codex-attach-{}", now_ms()));
-        fs::create_dir_all(&base).unwrap();
-        let db_path = base.join("rem.db");
-        let log_path = base.join("rollout.jsonl");
-        let proj_str = base.to_string_lossy().to_string();
-        let lines = [
-            format!(r#"{{"type":"session_meta","payload":{{"id":"codex-img","cwd":"{proj_str}"}}}}"#),
-            r#"{"type":"response_item","timestamp":"2026-12-05T10:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Remove export button"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}}"#.to_string(),
-            r#"{"type":"response_item","timestamp":"2026-12-05T10:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/jpeg;base64,AAAA"}]}}"#.to_string(),
-            r#"{"type":"response_item","timestamp":"2026-12-05T10:00:03Z","payload":{"type":"function_call_output","output":[{"type":"input_image","image_url":"data:image/png;base64,AAAAAAAA"}]}}"#.to_string(),
-        ];
-        fs::write(&log_path, format!("{}\n", lines.join("\n"))).unwrap();
+        let base = test_home("codex-attach");
+        let image = |url: &str| json!({"type":"input_image","image_url":url});
+        write_rollout(
+            &base,
+            "codex-img",
+            Value::Null,
+            &[
+                json!({"type":"message","role":"user","content":[
+                    {"type":"input_text","text":"Remove export button"},image("data:image/png;base64,AAAA")
+                ]}),
+                json!({"type":"message","role":"user","content":[image("data:image/jpeg;base64,AAAA")]}),
+                json!({"type":"function_call_output","output":[image("data:image/png;base64,AAAAAAAA")]}),
+            ],
+        );
 
-        let mut store = Store::open(&db_path).unwrap();
-        let mut cursors = CursorMap::new();
-        let mut skipped = Vec::new();
-        let mut stats = SyncStats::default();
-        let ctx = ProjectContext::resolve(Some(&base)).unwrap();
-        let mut matcher = ProjectMatcher::new(&ctx);
-        ingest_codex_file(
-            &mut store,
-            &mut matcher,
-            &CodexScan::new(&HashSet::new()),
-            &log_path,
-            &mut cursors,
-            &mut skipped,
-            &mut stats,
-        )
-        .unwrap();
-
-        // Previously the image-only message and image-only tool output were dropped (1 event).
-        assert_eq!(stats.events_added, 3);
-        let evs = store
-            .read_session(
-                "codex-img",
-                0,
-                Some(10),
-                crate::db::ReadOptions::capped(4096),
-                &[],
-            )
-            .unwrap()
-            .events;
-        let contents: Vec<&str> = evs.iter().map(|e| e.content.as_str()).collect();
+        let mut store = Store::in_memory();
+        assert_eq!(sync_rollouts(&mut store, &base, &[]), 3);
         assert_eq!(
-            contents,
-            vec![
+            contents(&store, "codex-img"),
+            [
                 "Remove export button\n[image: image/png, 3 B]",
                 "[image: image/jpeg, 3 B]",
                 "[image: image/png, 6 B]",
@@ -1954,7 +1742,7 @@ mod tests {
             .unwrap();
         assert_eq!(sessions[0].title.as_deref(), Some("Remove export button"));
 
-        let _ = fs::remove_dir_all(&base);
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -2138,46 +1926,38 @@ mod tests {
 
     #[test]
     fn codex_excludes_nested_repo_unless_adopted_and_skips_unchanged_files() {
-        let home = temp_dir("codex-iso");
-        let repo = home.join("repo");
-        let nested = repo.join("nested");
-        git(&repo, &["init", "-q"]);
+        let home = test_home("codex-iso");
+        let nested = home.join("nested");
+        git(&home, &["init", "-q"]);
         git(&nested, &["init", "-q"]);
-        let dir = home.join(".codex/sessions");
-        fs::create_dir_all(&dir).unwrap();
         let side = "11111111-2222-3333-4444-555555555555";
-        for (id, cwd) in [("local", &repo), ("foreign", &nested), (side, &nested)] {
-            let meta = json!({"type":"session_meta","payload":{"id":id,"cwd":cwd}});
-            let turn = json!({"type":"response_item","payload":{"type":"message","role":"user",
-                "content":[{"type":"input_text","text":id}]}});
-            fs::write(
-                dir.join(format!("rollout-{id}.jsonl")),
-                format!("{meta}\n{turn}\n"),
-            )
-            .unwrap();
-        }
-        let ctx = ProjectContext::resolve(Some(&repo)).unwrap();
-        let mut store = Store::open(&home.join("rem.db")).unwrap();
-        let adopted = HashSet::from([side.to_string()]);
-        let sync = |store: &mut Store| {
-            let mut cursors = store.load_all_cursors().unwrap();
-            sync_codex(
-                store,
-                &mut ProjectMatcher::new(&ctx),
-                &adopted,
-                &home,
-                &mut cursors,
-                &mut SyncStats::default(),
-            )
-            .unwrap();
+        let path = |id| {
+            home.join(format!(
+                ".codex/sessions/rollout-2026-12-07T10-00-00-{id}.jsonl"
+            ))
         };
-        sync(&mut store);
+        for (id, cwd) in [("local", &home), ("foreign", &nested), (side, &nested)] {
+            let meta = codex_meta(id, cwd);
+            let turn = codex_msg("user", id);
+            fs::write(path(id), format!("{meta}\n{turn}\n")).unwrap();
+        }
+        let mut store = Store::in_memory();
+        assert_eq!(sync_rollouts(&mut store, &home, &[]), 1);
+        assert_eq!(all_contents(&store), ["local"]);
+        let skipped = store.load_all_cursors().unwrap();
+        let cursor = &skipped[path(side).to_str().unwrap()];
+        assert_eq!(cursor.seq, 0);
+        assert_eq!(cursor.offset, fs::metadata(path(side)).unwrap().len());
+
+        // Adoption reopens the skipped file once even though it hasn't changed.
+        assert_eq!(sync_rollouts(&mut store, &home, &[side]), 1);
         assert_eq!(all_contents(&store), [side, "local"]);
         let writes = store.conn().total_changes();
-        sync(&mut store);
+        assert_eq!(sync_rollouts(&mut store, &home, &[side]), 0);
         assert_eq!(store.conn().total_changes(), writes);
         fs::remove_dir_all(home).unwrap();
     }
+
     fn codex_meta(id: &str, cwd: &Path) -> String {
         serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":cwd}}).to_string()
     }
@@ -2503,6 +2283,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let claude = dir.join("claude.jsonl");
         let codex = home.join(".codex/sessions/codex.jsonl");
+        let mut tails = Vec::new();
         for (id, path) in [("claude", &claude), ("codex", &codex)] {
             let msg = |text| {
                 if id == "codex" {
@@ -2517,7 +2298,9 @@ mod tests {
             }
             writeln!(f, "{}", msg("one")).unwrap();
             f.write_all(b"\xff\xfe\n{not-json}\n").unwrap();
-            write!(f, "{}\n{}", msg("two"), msg("three")).unwrap();
+            let mut tail = msg("three");
+            tails.push((path, tail.split_off(tail.len() / 2)));
+            write!(f, "{}\n{tail}", msg("two")).unwrap();
         }
         let sync = |s: &mut Store| {
             sync_at(
@@ -2529,13 +2312,15 @@ mod tests {
             .unwrap()
         };
         assert_eq!(sync(&mut store).events_added, 4);
+        // Completing the JSON still isn't enough. Both providers wait for the newline.
+        for (path, tail) in tails {
+            let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+            write!(file, "{tail}").unwrap();
+        }
+        assert_eq!(sync(&mut store).events_added, 0);
         for path in [&claude, &codex] {
-            fs::OpenOptions::new()
-                .append(true)
-                .open(path)
-                .unwrap()
-                .write_all(b"\n")
-                .unwrap();
+            let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(file).unwrap();
         }
         assert_eq!(sync(&mut store).events_added, 2);
         for id in ["claude", "codex"] {

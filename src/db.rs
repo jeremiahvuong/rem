@@ -1135,8 +1135,17 @@ fn is_pad_terminator(s: &[u8], p: usize, pad_len: usize, open_quote: Option<(u8,
         Some((b, np)) => {
             horizontal(b)
                 || matches!(b, b'\n' | b'\r' | b';' | b',' | b')' | b'}' | b']')
-                || (b == b'`' && s.get(np).is_none_or(|&c| !is_word_byte(c)))
-                || (b == b'<' && s.get(np) == Some(&b'/'))
+                || (b == b'`'
+                    && s.get(np).is_none_or(|&c| {
+                        c.is_ascii_whitespace()
+                            || matches!(c, b',' | b'.' | b';' | b':' | b')' | b']' | b'}' | b'<' | b'"' | b'\'')
+                    }))
+                || (b == b'<'
+                    && s.get(np) == Some(&b'/')
+                    && {
+                        let tag = scan(s, np + 1, |c| c.is_ascii_alphanumeric());
+                        tag > np + 1 && s.get(tag) == Some(&b'>')
+                    })
                 || (b == b'.'
                     && (next_unescaped_byte(s, np)
                         .is_none_or(|(c, _)| !is_word_byte(c) && c != b'/' && c != b'.')
@@ -1144,7 +1153,11 @@ fn is_pad_terminator(s: &[u8], p: usize, pad_len: usize, open_quote: Option<(u8,
                             && s.get(np) == Some(&b'.')
                             && s.get(np + 1)
                                 .is_none_or(|&c| !is_word_byte(c) && c != b'/' && c != b'.'))))
-                || (open_quote == Some((b, np - p)) && s.get(np).is_none_or(|&c| !is_word_byte(c)))
+                || open_quote.is_some_and(|(oq, ow)| {
+                    b == oq
+                        && (np - p == ow || (oq == b'"' && np - p < ow && closes_literal(s, np)))
+                        && s.get(np).is_none_or(|&c| !is_word_byte(c))
+                })
         }
     }
 }
@@ -1694,59 +1707,97 @@ const PEM_BEGIN: &[u8] = b"-----BEGIN ";
 const PEM_END: &[u8] = b"-----END ";
 const PEM_MARKER: &str = "[PRIVATE KEY REDACTED]";
 
-fn strip_line_prefix(s: &[u8], mut pos: usize, prefix: Option<&[u8]>) -> (usize, bool) {
-    loop {
-        pos = skip_line_numbers(s, pos);
-        let Some(pfx) = prefix else {
-            return (pos, false);
-        };
-        let next = if s[pos..].starts_with(pfx) {
-            Some(pos + pfx.len())
+fn skip_ws_and_cont(s: &[u8], i: usize) -> usize {
+    let mut pos = scan(s, i, |b| b.is_ascii_whitespace());
+    while s.get(pos) == Some(&b'\\') && matches!(s.get(pos + 1), Some(b'\n' | b'\r')) {
+        pos = scan(s, pos + 1, |b| b.is_ascii_whitespace());
+    }
+    pos
+}
+
+fn match_prefix_skeleton(rest: &[u8], pfx: &[u8]) -> Option<usize> {
+    let (mut ri, mut pi) = (0, 0);
+    while pi < pfx.len() {
+        if pfx[pi].is_ascii_digit() {
+            while pi < pfx.len() && pfx[pi].is_ascii_digit() {
+                pi += 1;
+            }
+            let d0 = ri;
+            while ri < rest.len() && rest[ri].is_ascii_digit() {
+                ri += 1;
+            }
+            if !(1..=9).contains(&(ri - d0)) {
+                return None;
+            }
+        } else if horizontal(pfx[pi]) {
+            let prev_alnum = pi > 0 && pfx[pi - 1].is_ascii_alphanumeric();
+            while pi < pfx.len() && horizontal(pfx[pi]) {
+                pi += 1;
+            }
+            let h0 = ri;
+            while ri < rest.len() && horizontal(rest[ri]) {
+                ri += 1;
+            }
+            if pi == pfx.len() {
+                if ri == h0 && prev_alnum && !rest.get(ri).is_none_or(|b| b.is_ascii_whitespace()) {
+                    return None;
+                }
+            } else if ri == h0 {
+                return None;
+            }
         } else {
-            let trimmed = pfx.trim_ascii_end();
-            let digit_match = pfx.iter().rposition(|c| c.is_ascii_digit()).and_then(|d_end| {
-                let d_start = pfx[..=d_end]
-                    .iter()
-                    .rposition(|c| !c.is_ascii_digit())
-                    .map_or(0, |n| n + 1);
-                let head = &pfx[..d_start];
-                let tail = &pfx[d_end + 1..];
-                let tail_trimmed = tail.trim_ascii_end();
-                s[pos..].strip_prefix(head).and_then(|after_head| {
-                    let digits = after_head.iter().take_while(|c| c.is_ascii_digit()).count();
-                    if !(1..=9).contains(&digits) {
-                        return None;
-                    }
-                    let rest = &after_head[digits..];
-                    if rest.starts_with(tail) {
-                        Some(pos + head.len() + digits + tail.len())
-                    } else if !tail_trimmed.is_empty()
-                        && tail_trimmed.len() < tail.len()
-                        && rest.starts_with(tail_trimmed)
-                    {
-                        Some(scan(s, pos + head.len() + digits + tail_trimmed.len(), horizontal))
-                    } else if tail_trimmed.is_empty()
-                        && !tail.is_empty()
-                        && rest.first().is_none_or(|b| b.is_ascii_whitespace())
-                    {
-                        Some(scan(s, pos + head.len() + digits, horizontal))
-                    } else {
-                        None
-                    }
-                })
-            });
-            digit_match.or_else(|| {
-                (!trimmed.is_empty() && trimmed.len() < pfx.len() && s[pos..].starts_with(trimmed))
-                    .then(|| scan(s, pos + trimmed.len(), horizontal))
-            })
-        };
-        let Some(n) = next else {
-            return (pos, false);
-        };
-        pos = scan(s, n, horizontal);
-        if !matches!(s.get(pos), Some(b'\n' | b'\r')) {
-            return (pos, true);
+            if rest.get(ri) != Some(&pfx[pi]) {
+                return None;
+            }
+            ri += 1;
+            pi += 1;
         }
+    }
+    Some(ri)
+}
+
+fn strip_line_prefix(s: &[u8], mut pos: usize, prefix: Option<&[u8]>) -> (usize, bool) {
+    let Some(pfx) = prefix else {
+        return (skip_line_numbers(s, pos), false);
+    };
+    let mut matched_any = false;
+    loop {
+        let p = skip_ws_and_cont(s, pos);
+        if let Some(len) = match_prefix_skeleton(&s[p..], pfx) {
+            matched_any = true;
+            pos = scan(s, p + len, horizontal);
+            if !matches!(s.get(pos), Some(b'\n' | b'\r')) {
+                return (pos, true);
+            }
+            continue;
+        }
+        return (if matched_any { p } else { skip_line_numbers(s, p) }, false);
+    }
+}
+
+fn advance_pem_line(
+    s: &[u8],
+    start: usize,
+    prefix: Option<&[u8]>,
+) -> (usize, Option<std::ops::Range<usize>>, bool) {
+    if prefix.is_some() {
+        let raw_ws_end = s[start..]
+            .iter()
+            .position(|&b| !b.is_ascii_whitespace())
+            .map_or(s.len(), |n| start + n);
+        if s[start..raw_ws_end].iter().any(|&b| matches!(b, b'\n' | b'\r')) {
+            let (p, matched) = strip_line_prefix(s, start, prefix);
+            if matched || !matches!(next_unescaped_byte(s, p), Some((b'"' | b'\'', _))) {
+                return (p, None, matched);
+            }
+        }
+    }
+    let (n, sp) = pem_line_start(s, start);
+    if sp.is_none() {
+        let (p, matched) = strip_line_prefix(s, n, prefix);
+        (p, None, matched)
+    } else {
+        (n, sp, false)
     }
 }
 
@@ -1789,7 +1840,11 @@ fn infer_multiline_quote(bytes: &[u8], i: usize) -> Option<(u8, usize)> {
     while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
         prev -= 1;
     }
-    if prev == i || prev == 0 || !matches!(bytes[prev - 1], b'"' | b'\'') {
+    if prev == i
+        || prev == 0
+        || !bytes[prev..i].iter().any(|&c| matches!(c, b'\n' | b'\r'))
+        || !matches!(bytes[prev - 1], b'"' | b'\'')
+    {
         return None;
     }
     let q = bytes[prev - 1];
@@ -1837,8 +1892,9 @@ fn find_matching_pem_end(s: &[u8], partial: usize, end: usize, marker: &[u8]) ->
     let mut finish_tok = |tok: &mut PemTok, pad_len: usize, after: Option<u8>, after_next: usize| {
         if tok.len >= 8 && tok.non_hex && !saw_key_data {
             let starts_slash = tok.prefix[0] == b'/';
-            let looks_path =
-                starts_slash || (tok.slash_count >= 2 && !tok.has_upper2 && !tok.has_plus);
+            let looks_path = starts_slash
+                || (tok.slash_count > 0 && !tok.has_upper && !tok.has_plus)
+                || (tok.slash_count >= 2 && !tok.has_upper2 && !tok.has_plus);
             let after_word = after.is_some_and(|c| base64_byte(c) || c == b'_' || c == b'-');
             let quote_pad_ok = !matches!(after, Some(b'"' | b'\''))
                 || s.get(after_next).is_none_or(|&c| {
@@ -1856,7 +1912,9 @@ fn find_matching_pem_end(s: &[u8], partial: usize, end: usize, marker: &[u8]) ->
                 let known_prefix = tok.prefix.starts_with(b"MII")
                     || tok.prefix.starts_with(b"MC4")
                     || tok.prefix.starts_with(b"MHc")
+                    || tok.prefix.starts_with(b"MHQ")
                     || tok.prefix.starts_with(b"MIG")
+                    || tok.prefix.starts_with(b"MIH")
                     || tok.prefix.starts_with(b"b3Bl")
                     || (tok.prefix.starts_with(b"lQ") && tok.has_upper2);
                 let strong_padded = pad_len > 0
@@ -1960,13 +2018,234 @@ fn find_matching_pem_end(s: &[u8], partial: usize, end: usize, marker: &[u8]) ->
     None
 }
 
+// Classify a single wrapped line (e.g. `K+="..."`, `echo "..." >> k`, `f.write("...\n")`)
+// for truncated keys that lack `-----END`. Returns `(kind, tok_end, tok_len)`:
+// kind 0 = non-key, 1 = pending header/empty quote, 2 = short quoted chunk, 3 = strong body line.
+fn classify_wrapped_line(s: &[u8], line_start: usize, line_end: usize, saw_body: bool, prev_len: usize) -> (u8, usize, usize) {
+    let line = &s[line_start..line_end];
+    if line.windows(PEM_BEGIN.len()).any(|w| w == PEM_BEGIN) {
+        return (0, line_start, 0);
+    }
+    let mut j = line_start;
+    let mut best_kind = 0u8;
+    let mut best_end = line_start;
+    let mut best_len = 0usize;
+    let mut tok = PemTok::default();
+    let mut prev_byte = None::<u8>;
+    let mut saw_header_or_empty = false;
+
+    while j < line_end {
+        if (s[j] == b'"' || s[j] == b'\'') && j + 1 < line_end {
+            let q = s[j];
+            // Never cross into a sibling JSON/YAML property (`"key": "..."` or `key: "..."`).
+            if s[line_start..j].trim_ascii_end().ends_with(b":")
+                || s.get(scan(s, j + 1, horizontal)) == Some(&b':')
+            {
+                return (0, line_start, 0);
+            }
+            if s[j + 1] == q || armor_header(&s[j + 1..line_end]) {
+                saw_header_or_empty = true;
+            }
+        }
+        let Some((c, next)) = next_unescaped_byte(s, j) else {
+            let skip = s[j..line_end].iter().take_while(|&&x| x == b'\\').count().max(1);
+            tok = PemTok::default();
+            prev_byte = Some(b'\\');
+            j += skip;
+            continue;
+        };
+        if next > line_end {
+            break;
+        }
+        if base64_byte(c) {
+            if tok.len == 0 {
+                tok.prev_tok_byte = prev_byte;
+            }
+            if tok.len < 4 {
+                tok.prefix[tok.len] = c;
+            }
+            tok.len += 1;
+            let upper = c.is_ascii_uppercase();
+            tok.has_upper |= upper;
+            tok.has_lower |= c.is_ascii_lowercase();
+            tok.has_upper2 |= tok.prev_upper && upper;
+            tok.prev_upper = upper;
+            tok.has_digit |= c.is_ascii_digit();
+            tok.has_plus |= c == b'+';
+            if c == b'/' {
+                tok.slash_count += 1;
+            }
+            tok.non_hex |= !c.is_ascii_hexdigit();
+            prev_byte = Some(c);
+            j = next;
+            if j < line_end {
+                continue;
+            }
+        }
+        let (pad_len, tok_end, after, after_next, next_j) = if c == b'=' && tok.len > 0 {
+            let mut pl = 1usize;
+            let mut p = next;
+            while p < line_end {
+                if let Some((b'=', np)) = next_unescaped_byte(s, p) {
+                    if np <= line_end {
+                        pl += 1;
+                        p = np;
+                        continue;
+                    }
+                }
+                break;
+            }
+            let (ab, an) = if p < line_end {
+                next_unescaped_byte(s, p).map_or((None, p), |(b, n)| (Some(b), n))
+            } else {
+                (None, p)
+            };
+            (pl, p, ab, an, p)
+        } else if base64_byte(c) {
+            (0, j, None, j, j)
+        } else {
+            (0, j, Some(c), next, next)
+        };
+        if tok.len >= 4 && pad_len <= 2 {
+            let starts_slash = tok.prefix[0] == b'/';
+            let looks_path = starts_slash
+                || (tok.slash_count > 0 && !tok.has_upper && !tok.has_plus)
+                || (tok.slash_count >= 2 && !tok.has_upper2 && !tok.has_plus);
+            let after_word = after.is_some_and(|b| base64_byte(b) || b == b'_' || b == b'-');
+            let quote_pad_ok = !matches!(after, Some(b'"' | b'\''))
+                || s.get(after_next).is_none_or(|&b| {
+                    b.is_ascii_whitespace()
+                        || matches!(b, b',' | b')' | b']' | b'}' | b';' | b'+' | b'|' | b'>' | b'&' | b'.' | b':' | b'\\')
+                });
+            let looks_call = after == Some(b'(') || tok.prev_tok_byte == Some(b'.');
+            let looks_kwarg = pad_len > 0 && (after_word || !quote_pad_ok);
+            let has_sym = tok.has_digit || tok.has_plus || tok.slash_count > 0;
+            let in_quotes = matches!(tok.prev_tok_byte, Some(b'"' | b'\''))
+                && matches!(after, Some(b'"' | b'\'' | b'\n' | b'\r'));
+            if !looks_path && !looks_call && !looks_kwarg && in_quotes {
+                let known_prefix = tok.len >= 16
+                    && tok.has_upper
+                    && tok.has_lower
+                    && (tok.prefix.starts_with(b"MII")
+                        || tok.prefix.starts_with(b"MC4")
+                        || tok.prefix.starts_with(b"MHc")
+                        || tok.prefix.starts_with(b"MHQ")
+                        || tok.prefix.starts_with(b"MIG")
+                        || tok.prefix.starts_with(b"MIH")
+                        || tok.prefix.starts_with(b"b3Bl")
+                        || (tok.prefix.starts_with(b"lQ") && tok.has_upper2));
+                let strong = (tok.non_hex && known_prefix)
+                    || (tok.non_hex
+                        && tok.len >= 24
+                        && has_sym
+                        && ((tok.has_upper && tok.has_lower) || tok.has_plus || tok.slash_count > 0))
+                    || (saw_body
+                        && tok.non_hex
+                        && tok.len >= 16
+                        && (has_sym || (tok.has_upper2 && tok.has_lower)))
+                    || (saw_body && pad_len > 0 && tok.len >= 4)
+                    || (saw_body && prev_len >= 8 && tok.len == prev_len);
+                let short_q = tok.non_hex
+                    && tok.len >= 8
+                    && ((has_sym && (tok.has_upper || tok.has_lower)) || (tok.has_upper2 && tok.has_lower));
+                let kind = if strong { 3 } else if short_q { 2 } else { 0 };
+                if kind > best_kind {
+                    best_kind = kind;
+                    best_end = tok_end;
+                    best_len = tok.len;
+                }
+            }
+        }
+        tok = PemTok::default();
+        prev_byte = if c == b'=' { Some(b'=') } else { Some(c) };
+        j = next_j;
+    }
+    if best_kind > 0 {
+        (best_kind, best_end, best_len)
+    } else if saw_header_or_empty {
+        (1, line_end, 0)
+    } else {
+        (0, line_start, 0)
+    }
+}
+
+fn extend_wrapped_truncated_pem(s: &[u8], partial: usize) -> usize {
+    let mut nl_rel = None;
+    for (k, &b) in s[partial..].iter().enumerate().take(128) {
+        if matches!(b, b'\n' | b'\r') {
+            nl_rel = Some(k);
+            break;
+        }
+        if matches!(b, b',' | b'}' | b']' | b';') || s[partial + k..].starts_with(PEM_BEGIN) {
+            return partial;
+        }
+    }
+    let Some(nl_rel) = nl_rel else {
+        return partial;
+    };
+    let mut pos = partial + nl_rel;
+    let mut saw_body = false;
+    let mut best_end = partial;
+    let mut prev_len = 0usize;
+    let mut pending_headers = 0usize;
+    let mut short_chunks = 0usize;
+    let mut short_bytes = 0usize;
+    let mut interrupted = false;
+
+    while pos < s.len() {
+        while pos < s.len() && matches!(s[pos], b'\n' | b'\r') {
+            pos += 1;
+        }
+        if pos >= s.len() {
+            break;
+        }
+        let line_end = s[pos..]
+            .iter()
+            .position(|&b| matches!(b, b'\n' | b'\r'))
+            .map_or(s.len(), |n| pos + n);
+        let (kind, tok_end, tok_len) = classify_wrapped_line(s, pos, line_end, saw_body, prev_len);
+        match kind {
+            3 => {
+                saw_body = true;
+                best_end = tok_end;
+                prev_len = tok_len;
+                interrupted = false;
+            }
+            2 => {
+                short_chunks += 1;
+                short_bytes += tok_len;
+                prev_len = tok_len;
+                if saw_body || (short_chunks >= 2 && short_bytes >= 24) {
+                    saw_body = true;
+                    best_end = tok_end;
+                    interrupted = false;
+                }
+            }
+            1 if !saw_body && pending_headers < 8 => {
+                pending_headers += 1;
+            }
+            _ => {
+                if saw_body && !interrupted {
+                    interrupted = true;
+                    pos = line_end;
+                    continue;
+                }
+                break;
+            }
+        }
+        pos = line_end;
+    }
+    if saw_body { best_end } else { partial }
+}
+
 fn pem_end(
-    s: &[u8],
+    bytes: &[u8],
+    base: usize,
     quote_state: &QuoteState,
     first_quote: &mut Option<std::ops::Range<usize>>,
     prefix: Option<&[u8]>,
-    multiline_quote: Option<(u8, usize)>,
 ) -> Option<usize> {
+    let s = &bytes[base..];
     let after_begin = s.strip_prefix(PEM_BEGIN)?;
     let len = after_begin.windows(5).take(65).position(|w| w == b"-----")?;
     let label = &after_begin[..len];
@@ -1977,19 +2256,18 @@ fn pem_end(
     {
         return None;
     }
+    let multiline_quote = quote_state
+        .current()
+        .is_none()
+        .then(|| infer_multiline_quote(bytes, base))
+        .flatten();
     let marker = &after_begin[..len + 5];
     let header = PEM_BEGIN.len() + marker.len();
     let start = scan(s, header, horizontal);
     let mut inline = !matches!(next_unescaped_byte(s, start), Some((b'\n' | b'\r', _)));
     let mut depth = (!inline).then(|| s[start..].iter().take_while(|&&b| b == b'\\').count());
     let mut end = header;
-    let (mut pos, split) = pem_line_start(s, start);
-    let mut had_prefix = false;
-    if split.is_none() {
-        let (p, matched) = strip_line_prefix(s, pos, prefix);
-        pos = p;
-        had_prefix |= matched;
-    }
+    let (mut pos, split, mut had_prefix) = advance_pem_line(s, start, prefix);
     if let Some(after_br) = skip_html_break(s, pos) {
         let (p, matched) = strip_line_prefix(s, after_br, prefix);
         pos = p;
@@ -2023,7 +2301,10 @@ fn pem_end(
                     found_nl = Some((next, slashes));
                     break;
                 }
-                if open_q.is_some_and(|(oq, ow)| b == oq && next - p == ow) {
+                if open_q.is_some_and(|(oq, ow)| {
+                    b == oq
+                        && (next - p == ow || (oq == b'"' && next - p < ow && closes_literal(s, next)))
+                }) {
                     break;
                 }
                 p = next;
@@ -2068,14 +2349,12 @@ fn pem_end(
         if depth.is_none() && matches!(next_unescaped_byte(s, end), Some((b'\n' | b'\r', _))) {
             depth = Some(s[end..].iter().take_while(|&&b| b == b'\\').count());
         }
-        let (mut line, split) = pem_line_start(s, end);
+        let (mut line, split, matched) = advance_pem_line(s, end, prefix);
+        had_prefix |= matched;
         if let Some(after_br) = skip_html_break(s, line) {
-            line = after_br;
-        }
-        if split.is_none() {
-            let (p, matched) = strip_line_prefix(s, line, prefix);
+            let (p, m) = strip_line_prefix(s, after_br, prefix);
             line = p;
-            had_prefix |= matched;
+            had_prefix |= m;
         }
         if first_quote.is_none() {
             *first_quote = split;
@@ -2108,12 +2387,17 @@ fn pem_end(
     }
     .map(|(oq, ow, _, _)| (oq, ow))
     .or(multiline_quote);
-    let partial = partial_pem_end(s, end, pos, marker, prefix, had_prefix, open_quote);
+    let ctx = PemScanCtx { marker, prefix, open_quote };
+    let partial = partial_pem_end(s, end, pos, &ctx, had_prefix, !inline || end > header);
     // Fail closed: if a matching `-----END <marker>` appears before the next `-----BEGIN ` AND
     // genuine key data was seen between them, redact through it even across line-by-line wrappers.
     if partial == header || !s[..partial].ends_with(marker) {
         if let Some(end_pos) = find_matching_pem_end(s, partial, end, marker) {
             return Some(end_pos);
+        }
+        let ext = extend_wrapped_truncated_pem(s, partial);
+        if ext > partial {
+            return Some(ext);
         }
     }
     Some(partial)
@@ -2132,7 +2416,7 @@ fn pem_trailer_end(s: &[u8], mut pos: usize, marker: &[u8], prefix: Option<&[u8]
             return None;
         }
         checksum = Some(i);
-        pos = strip_line_prefix(s, pem_line_start(s, i).0, prefix).0;
+        pos = advance_pem_line(s, i, prefix).0;
     }
     if s[pos..].strip_prefix(PEM_END).is_some_and(|rest| rest.starts_with(marker)) {
         return Some(pos + PEM_END.len() + marker.len());
@@ -2140,23 +2424,123 @@ fn pem_trailer_end(s: &[u8], mut pos: usize, marker: &[u8], prefix: Option<&[u8]
     checksum
 }
 
+fn is_short_b64_line(s: &[u8], pos: usize, saw_body: bool, prev_len: usize) -> bool {
+    let d = scan(s, pos, base64_byte);
+    let p = scan(s, d, |b| b == b'=');
+    let len = d - pos;
+    if len < 8 || p - d > 2 {
+        return false;
+    }
+    let tail = scan(s, p, horizontal);
+    if !matches!(
+        next_unescaped_byte(s, tail).map(|(b, _)| b),
+        None | Some(b'\n' | b'\r' | b'"' | b'\'')
+    ) && skip_html_break(s, tail).is_none()
+    {
+        return false;
+    }
+    if saw_body && prev_len >= 8 && len == prev_len {
+        return true;
+    }
+    let slice = &s[pos..d];
+    let has_sym = slice.iter().any(|&b| b.is_ascii_digit() || matches!(b, b'+' | b'/'));
+    let has_lower = slice.iter().any(u8::is_ascii_lowercase);
+    let has_upper2 = slice
+        .windows(2)
+        .any(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase());
+    let non_hex = slice.iter().any(|b| !b.is_ascii_hexdigit());
+    non_hex && (has_sym || (has_upper2 && has_lower) || p > d)
+}
+
+fn peek_interrupted_pem_line(
+    s: &[u8],
+    pos: usize,
+    prefix: Option<&[u8]>,
+    had_prefix: bool,
+    open_quote: Option<(u8, usize)>,
+) -> Option<(usize, bool)> {
+    let mut p = pos;
+    let mut after_nl = None;
+    while p < s.len() && !s[p..].starts_with(PEM_BEGIN) {
+        let slashes = s[p..].iter().take_while(|&&c| c == b'\\').count();
+        let Some((b, next)) = next_unescaped_byte(s, p) else {
+            p += slashes.max(1);
+            continue;
+        };
+        if matches!(b, b'\n' | b'\r') {
+            after_nl = Some(next);
+            break;
+        }
+        if open_quote.is_some_and(|(oq, ow)| {
+            b == oq
+                && (next - p == ow || (oq == b'"' && next - p < ow && closes_literal(s, next)))
+        }) {
+            return None;
+        }
+        p = next;
+    }
+    let next_start = after_nl?;
+    let (next_line, _, matched) = advance_pem_line(s, next_start, prefix);
+    if had_prefix && !matched {
+        return None;
+    }
+    let d = scan(s, next_line, base64_byte);
+    let pad = scan(s, d, |b| b == b'=');
+    if d - next_line < 16 || pad - d > 2 {
+        return None;
+    }
+    let tail = scan(s, pad, horizontal);
+    let complete = matches!(
+        next_unescaped_byte(s, tail).map(|(b, _)| b),
+        None | Some(b'\n' | b'\r' | b'"' | b'\'')
+    ) || skip_html_break(s, tail).is_some();
+    let non_hex = s[next_line..d].iter().any(|b| !b.is_ascii_hexdigit());
+    (complete && non_hex && (pem_continuation(s, next_line).1 || is_all_alpha_key(&s[next_line..d])))
+        .then_some((next_line, matched))
+}
+
+struct PemScanCtx<'a> {
+    marker: &'a [u8],
+    prefix: Option<&'a [u8]>,
+    open_quote: Option<(u8, usize)>,
+}
+
 fn partial_pem_end(
     s: &[u8],
     mut end: usize,
     mut pos: usize,
-    marker: &[u8],
-    prefix: Option<&[u8]>,
+    ctx: &PemScanCtx<'_>,
     mut had_prefix: bool,
-    open_quote: Option<(u8, usize)>,
+    allow_interrupt: bool,
 ) -> usize {
+    let (marker, prefix, open_quote) = (ctx.marker, ctx.prefix, ctx.open_quote);
+    let start_end = end;
     let mut same_literal = false;
+    let mut prev_len = 0usize;
     loop {
+        let saw_body = end > start_end;
+        let can_interrupt = saw_body || allow_interrupt;
         let data = scan(s, pos, base64_byte);
         if data == pos {
+            if can_interrupt {
+                if let Some((next_line, matched)) =
+                    peek_interrupted_pem_line(s, pos, prefix, had_prefix, open_quote)
+                {
+                    had_prefix |= matched;
+                    pos = next_line;
+                    same_literal = true;
+                    continue;
+                }
+            }
             break;
         }
         let padded = scan(s, data, |b| b == b'=');
-        if s[padded..].starts_with(b"...") || s[padded..].starts_with("…".as_bytes()) {
+        if (s[padded..].starts_with(b"...") || s[padded..].starts_with("…".as_bytes()))
+            && (padded > data
+                || data - pos >= 16
+                || s[pos..].starts_with(b"MII")
+                || s[pos..data].iter().any(|&b| b.is_ascii_digit() || matches!(b, b'+' | b'/')))
+        {
             return padded + 3;
         }
         let len = padded - pos;
@@ -2170,42 +2554,74 @@ fn partial_pem_end(
         let strong_cur = pem_continuation(s, pos).1 || is_all_alpha_key(&s[pos..data]);
         let space_b64 = tail > padded && is_space_b64_chunk(s, tail, len >= 16 && strong_cur, open_quote);
         let key_prefix = s[pos..].starts_with(b"MII");
-        let fragment = len >= 4
-            && (key_prefix
-                || (padded > data
-                    && padded - data <= 2
-                    && is_pad_terminator(s, padded, padded - data, open_quote)));
-        let short_tail = same_literal && (complete || matches!(after, Some(b';' | b',' | b')' | b'}' | b']')));
-        let prose = tail > padded && !space_b64 && !strong_cur && after.is_some_and(|b| b.is_ascii_alphabetic());
         let (next, split, matched_prefix) = if let Some(after_br) = html_br {
             let (p, m) = strip_line_prefix(s, after_br, prefix);
             (p, None, m)
         } else {
             let next_start = if line_cont { tail + 1 } else { tail };
-            let (n, sp) = pem_line_start(s, next_start);
-            if sp.is_none() {
-                let (p, m) = strip_line_prefix(s, n, prefix);
-                (p, sp, m)
-            } else {
-                (n, sp, false)
-            }
+            advance_pem_line(s, next_start, prefix)
         };
+        let short_b64_chain = complete
+            && padded == data
+            && len < 16
+            && is_short_b64_line(s, pos, saw_body, prev_len)
+            && is_short_b64_line(s, next, true, len);
+        let fragment = len >= 4
+            && (key_prefix
+                || short_b64_chain
+                || (padded > data
+                    && padded - data <= 2
+                    && is_pad_terminator(s, padded, padded - data, open_quote)));
+        let short_tail = same_literal && (complete || matches!(after, Some(b';' | b',' | b')' | b'}' | b']')));
+        let prose = tail > padded && !space_b64 && !strong_cur && after.is_some_and(|b| b.is_ascii_alphabetic());
         if complete && len >= 4 {
             if let Some(end) = pem_trailer_end(s, next, marker, prefix) {
                 return end;
             }
         }
         if !fragment && !short_tail && (len < 16 || prose) {
+            if can_interrupt {
+                if let Some((next_line, matched)) =
+                    peek_interrupted_pem_line(s, pos, prefix, had_prefix, open_quote)
+                {
+                    had_prefix |= matched;
+                    pos = next_line;
+                    same_literal = true;
+                    continue;
+                }
+            }
             break;
         }
         end = padded;
-        if (!complete && !space_b64) || padded > data || (len < 16 && !key_prefix && !quoted) {
+        if (!complete && !space_b64)
+            || padded > data
+            || (len < 16 && !key_prefix && !quoted && !short_b64_chain)
+        {
+            if padded == data && !quoted {
+                if let Some((next_line, matched)) =
+                    peek_interrupted_pem_line(s, pos, prefix, had_prefix, open_quote)
+                {
+                    had_prefix |= matched;
+                    pos = next_line;
+                    same_literal = true;
+                    continue;
+                }
+            }
             break;
         }
         if !space_b64 && had_prefix && !matched_prefix {
+            if let Some((next_line, matched)) =
+                peek_interrupted_pem_line(s, next, prefix, true, open_quote)
+            {
+                had_prefix |= matched;
+                pos = next_line;
+                same_literal = true;
+                continue;
+            }
             break;
         }
         had_prefix |= matched_prefix;
+        prev_len = data - pos;
         pos = if space_b64 { tail } else { next };
         same_literal = split.is_none() && html_br.is_none();
     }
@@ -2250,14 +2666,11 @@ pub(crate) fn redact_secrets(input: &str) -> Cow<'_, str> {
                 let raw_prefix = bytes[line_start..i].trim_ascii_start();
                 let prefix = (!raw_prefix.is_empty()
                     && raw_prefix.len() <= 128
-                    && !raw_prefix.iter().any(|&c| matches!(c, b'"' | b'\'' | b'=')))
+                    && !raw_prefix.iter().any(|&c| matches!(c, b'"' | b'\'' | b'='))
+                    && !raw_prefix.ends_with(b"\\u0022")
+                    && !raw_prefix.ends_with(b"\\u0027"))
                 .then(|| if raw_prefix.iter().all(|&c| c == b'-') { &b"-"[..] } else { raw_prefix });
-                let multiline_quote = quote_state
-                    .current()
-                    .is_none()
-                    .then(|| infer_multiline_quote(bytes, i))
-                    .flatten();
-                pem_end(s, &quote_state, &mut first_quote, prefix, multiline_quote).map(|end| (0, end))
+                pem_end(bytes, i, &quote_state, &mut first_quote, prefix).map(|end| (0, end))
             }
             b'?' | b'&' => query_range(s, width),
             b'b' | b'B' if boundary => bearer_range(s),
@@ -3789,5 +4202,90 @@ mod tests {
             "\" + \"".repeat(2000)
         );
         assert!(redact_secrets(&join_flood).ends_with("end\""));
+    }
+
+    #[test]
+    fn pem_truncated_prefixes_interruptions_and_narrow_quotes() {
+        // Gemini B2: narrower outer `"` closes inner `\"` in `is_pad_terminator` and inline-comment scan.
+        assert_eq!(
+            redact_secrets(r#"{"cmd": "KEY=\"-----BEGIN PRIVATE KEY----- MIIE1234567890123456 CANARYab=="}"#),
+            r#"{"cmd": "KEY=\"[PRIVATE KEY REDACTED]"}"#
+        );
+        assert_eq!(
+            redact_secrets(r#"{"a": "{\"begin\": \"-----BEGIN PRIVATE KEY----- # comment", "b": "x\nMIIEpAIBAAKCAQEA7canary123456789+/abc"}"#),
+            r#"{"a": "{\"begin\": \"[PRIVATE KEY REDACTED] # comment", "b": "x\nMIIEpAIBAAKCAQEA7canary123456789+/abc"}"#
+        );
+        // Gemini N2 + N3: shell backtick/redirect edge cases and prose `Loading...` stay intact.
+        assert_eq!(
+            redact_secrets("KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 FOO=`/bin/ls` BAR=`$CMD` VAR=</dev/null"),
+            "KEY=[PRIVATE KEY REDACTED] FOO=`/bin/ls` BAR=`$CMD` VAR=</dev/null"
+        );
+        assert_eq!(
+            redact_secrets("-----BEGIN PRIVATE KEY-----\nMIIEpAIBAAKCAQEA7canary123456789+/abc\nLoading... done"),
+            "[PRIVATE KEY REDACTED]\nLoading... done"
+        );
+
+        // Gemini B3: lowercase single-slash relative paths between BEGIN and END stay intact.
+        for (input, keep) in [
+            (
+                "const pemBegin = \"-----BEGIN PRIVATE KEY-----\"\n// Uses encoding/pem, crypto/x509, and crypto/ecdsa\nconst pemEnd = \"-----END PRIVATE KEY-----\"",
+                "encoding/pem",
+            ),
+            (
+                "const pemBegin = \"-----BEGIN PRIVATE KEY-----\"\n// See documentation/privatekeymanagement\nconst pemEnd = \"-----END PRIVATE KEY-----\"",
+                "documentation/privatekeymanagement",
+            ),
+            (
+                "const pemBegin = \"-----BEGIN PRIVATE KEY-----\"\n// See security/certificates and internal/cryptography\nconst pemEnd = \"-----END PRIVATE KEY-----\"",
+                "internal/cryptography",
+            ),
+        ] {
+            let out = redact_secrets(input);
+            assert!(out.contains(keep), "over-redacted relative path {keep:?} -> {out:?}");
+        }
+
+        // Opus B2 + N3: truncated keys behind digit-leading log prefixes (`12:00:01 INFO `, `12 INFO `, syslog, `cat -n`).
+        let a = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7aBcDeFgHiJkL";
+        let b = "1CcD9IAx2y/P/PwZtCjiN81ojDf2kBGNeOSDaMqF2fxYrd+YwkCxrWdFHeuekMBw";
+        let c = "Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6";
+        for input in [
+            format!("12:00:01 INFO -----BEGIN PRIVATE KEY-----\n12:00:01 INFO {a}\n12:00:02 INFO {c}\nKEEP"),
+            format!("12 INFO -----BEGIN PRIVATE KEY-----\n13 INFO {a}\n14 INFO {c}\nKEEP"),
+            format!("Dec 12 10:00:01 host app[123]: -----BEGIN PRIVATE KEY-----\nDec 12 10:00:02 host app[123]: {a}\nDec 12 10:00:03 host app[123]: {c}\nKEEP"),
+            format!("     1\t-----BEGIN PRIVATE KEY-----\n     2\t{a}\n    12\t{b}\n    13\t{c}\nKEEP"),
+        ] {
+            let out = redact_secrets(&input);
+            assert!(
+                !out.contains("MIIEvQIB") && !out.contains("1CcD9IAx") && !out.contains("Zm9vYmFy"),
+                "leaked prefixed truncated body for {input:?} -> {out:?}"
+            );
+            assert!(out.contains("KEEP"), "lost KEEP for {input:?} -> {out:?}");
+        }
+
+        // Opus B3: mid-body interruptions (short line, elision marker, comment, prefixed elision),
+        // 10-char re-wrapped body, and wrapped truncated `K+=` / `echo >>` without END.
+        for input in [
+            format!("-----BEGIN PRIVATE KEY-----\n{a}\n{b}\nabc\n{c}\n{b}"),
+            format!("-----BEGIN PRIVATE KEY-----\n{a}\n... [1200 characters truncated] ...\n{c}\n{b}"),
+            format!("[12:00:01] -----BEGIN PRIVATE KEY-----\n[12:00:01] {a}\n[12:00:02] ... [1200 characters truncated] ...\n[12:00:03] {c}\nKEEP"),
+            format!("web-1  | -----BEGIN PRIVATE KEY-----\nweb-1  | {a}\n... [1200 characters truncated] ...\nweb-1  | {c}\nKEEP"),
+            format!("-----BEGIN PRIVATE KEY-----\n{a}\n# rotated\n{c}\n{b}\n"),
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC\n1rZXktdjEA\nAAAABG5vbm\nUAAAAEbm9u\nZQAAAAAAAA\nABAAAAMwAA\nAAtzc2gtZW\nKEEP".to_string(),
+            format!("K=\"-----BEGIN PRIVATE KEY-----\"\nK+=\"{a}\"\nK+=\"{c}\"\nKEEP"),
+            format!("echo \"-----BEGIN PRIVATE KEY-----\" > k\necho \"{a}\" >> k\necho \"{c}\" >> k\nKEEP"),
+        ] {
+            let out = redact_secrets(&input);
+            assert!(
+                !out.contains("MIIEvQIB") && !out.contains("Zm9vYmFy") && !out.contains("ZQAAAAAAAA") && !out.contains("AAtzc2gtZW"),
+                "leaked interrupted/rewrapped/wrapped body for {input:?} -> {out:?}"
+            );
+            if input.contains("KEEP") {
+                assert!(out.contains("KEEP"), "lost KEEP for {input:?} -> {out:?}");
+            }
+        }
+
+        // Opus B1 + Gemini B1: same-line quotes before BEGIN stay O(N) and Cow::Borrowed on public certs.
+        let cert_flood = "\"a\" -----BEGIN CERTIFICATE----- ".repeat(500);
+        assert!(matches!(redact_secrets(&cert_flood), Cow::Borrowed(_)));
     }
 }

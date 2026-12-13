@@ -182,12 +182,14 @@ pub fn replica_id(store: &Store) -> Result<String, String> {
 pub fn print_status(store: &Store, ctx: &ProjectContext) -> Result<(), String> {
     let Some(url) = target() else { return Ok(()) };
     let st = load_state(store)?;
-    let project = ctx.remotes().map(|r| r.key);
+    let project = ctx.remotes();
     println!("remote       : {}", display_target(&url));
     println!(
         "project_key  : {}",
         project
-            .as_deref()
+            .as_ref()
+            .map(ProjectRemotes::key)
+            .transpose()?
             .unwrap_or("- (no git remote; not synced)")
     );
     println!(
@@ -334,7 +336,7 @@ impl Remote {
                 }
                 Publish::StaleCursor => {
                     // A new identity has no parent, so this can happen only once.
-                    state = reset_namespace(store, &self.project.key, &target, true)?;
+                    state = reset_namespace(store, self.project.key()?, &target, true)?;
                     stats.peers_synced = 0;
                     continue;
                 }
@@ -352,10 +354,10 @@ impl Remote {
         target: &str,
         pull: bool,
     ) -> Result<Vec<(String, String)>, String> {
-        let key = &self.project.key;
+        let key = self.project.key()?;
         let prefix = format!("refs/rem/{key}/");
-        let same =
-            state.target_hash.as_deref() == Some(target) && state.project_key.as_ref() == Some(key);
+        let same = state.target_hash.as_deref() == Some(target)
+            && state.project_key.as_deref() == Some(key);
         let cached = state
             .published_oid
             .as_ref()
@@ -920,7 +922,7 @@ impl Remote {
             args.extend(["-p", base]);
         }
         let commit = git_line(dir, &args, None)?;
-        let name = format!("refs/rem/{}/{}", self.project.key, st.replica);
+        let name = format!("refs/rem/{}/{}", self.project.key()?, st.replica);
         // Only extend our acknowledged parent. A concurrent writer or a copied DB must
         // never rewind the published ref, even if our local cache still has an older tip.
         let lease = format!(
@@ -1280,7 +1282,8 @@ mod tests {
         }
 
         fn chunk_count(&self) -> usize {
-            let key = self.ctx.remotes().unwrap().key;
+            let project = self.ctx.remotes().unwrap();
+            let key = project.key().unwrap();
             let tip = rev_parse(
                 &self.sync_git,
                 &format!("refs/rem/{key}/{}", replica_id(&self.store).unwrap()),
@@ -1856,7 +1859,8 @@ mod tests {
         let b = Machine::new(&base, "b", "git@github.com:org/app", "cache-b");
         a.add("healthy", 0, "healthy");
         a.sync(&url);
-        let key = a.ctx.remotes().unwrap().key;
+        let project = a.ctx.remotes().unwrap();
+        let key = project.key().unwrap();
         let bad = format!("refs/rem/{key}/0000000000000001");
         let oid = hash_object(&url, b"{").unwrap();
         let listing = format!("100644 blob {oid}\tmeta.json\n");

@@ -165,11 +165,15 @@ impl ProjectContext {
 
 pub(crate) struct ProjectRemotes {
     /// The first fetch URL for origin (or the first fetch URL if there is no origin).
-    pub key: String,
+    key: Option<String>,
     urls: Vec<String>,
 }
 
 impl ProjectRemotes {
+    pub fn key(&self) -> Result<&str, &'static str> {
+        self.key.as_deref().ok_or("Cannot resolve a relative Git remote without the primary checkout. Use an absolute URL or configure core.worktree.")
+    }
+
     pub fn contains(&self, target: &str) -> bool {
         let norm = normalize_git_url(target, Path::new(""));
         self.urls.contains(&norm)
@@ -181,6 +185,7 @@ impl ProjectRemotes {
     pub fn check_destination(&self, cache: &Path, target: &str) -> Result<(), String> {
         const SAME: &str = "Choose a separate private Git repository for memory sync. This target is the project's own remote or checkout.";
         const UNKNOWN: &str = "Could not verify Git sync destination";
+        self.key()?;
         if self.contains(target) {
             return Err(SAME.into());
         }
@@ -670,17 +675,28 @@ fn read_remotes(repo: &GitRepo) -> Option<ProjectRemotes> {
             }
             urls.push(normalize_git_url(url, &root));
         }
+        let missing_primary = root == repo.common_dir && !read_core_config(&dir).1;
         if dir == repo.common_dir {
             // A raw URL can itself be the name of a different remote.
             let fetch = git(&["remote", "get-url", "--", origin.or(first)?])?;
-            key = project_key(&normalize_git_url(&fetch, &root));
+            key = Some(project_key(&normalize_git_url(&fetch, &root))?);
         }
-        if rewrites {
+        if rewrites || missing_primary {
             let listing = list_remotes(git_for_dir(&dir).current_dir(&root), &extra)?;
-            urls.extend(listed_urls(&listing).map(|(_, url, _)| normalize_git_url(url, &root)));
+            for (_, url, _) in listed_urls(&listing) {
+                // --separate-git-dir may leave a linked checkout with no
+                // way to establish the base of the primary's relative URLs.
+                if missing_primary
+                    && Path::new(url).is_relative()
+                    && !url.split('/').next()?.contains(':')
+                {
+                    return Some(ProjectRemotes { key: None, urls });
+                }
+                urls.push(normalize_git_url(url, &root));
+            }
         }
     }
-    Some(ProjectRemotes { key: key?, urls })
+    Some(ProjectRemotes { key, urls })
 }
 
 // A plus is literal in a Git path and represents a space in an Explorer query.
@@ -939,7 +955,7 @@ pub(crate) mod tests {
     #[test]
     fn core_worktree_retains_main_checkout_from_linked_worktree() {
         let base = temp_dir("core-wt");
-        let main_dir = base.join("main");
+        let main_dir = base.join("primary/main");
         let sep_git = base.join("repo.git");
         let wt_dir = base.join("wt1");
         git(
@@ -955,7 +971,7 @@ pub(crate) mod tests {
             .unwrap()
             .owns(&main_dir));
 
-        git(&main_dir, &["config", "core.worktree", "../main"]);
+        git(&main_dir, &["remote", "add", "origin", "../code.git"]);
         git(
             &main_dir,
             &[
@@ -969,6 +985,26 @@ pub(crate) mod tests {
             ],
         );
         let mut ctx = ProjectContext::resolve(Some(&wt_dir)).unwrap();
+        let target = base.join("primary/code.git");
+        git(&target, &["init", "-q", "--bare"]);
+        let primary = ProjectContext::resolve(Some(&main_dir))
+            .unwrap()
+            .remotes()
+            .unwrap();
+        assert!(primary.contains(target.to_str().unwrap()));
+        let cache = base.join("memory.git");
+        git(&cache, &["init", "-q", "--bare"]);
+        let err = ctx
+            .remotes()
+            .unwrap()
+            .check_destination(&cache, target.to_str().unwrap())
+            .unwrap_err();
+        assert!(err.contains("relative"), "{err}");
+        git(&main_dir, &["config", "core.worktree", "../primary/main"]);
+        ctx.refresh_worktrees();
+        let linked = ctx.remotes().unwrap();
+        assert_eq!(linked.key, primary.key);
+        assert!(linked.contains(target.to_str().unwrap()));
         assert!(ctx.owns(&main_dir) && ctx.owns(&wt_dir));
         fs::remove_file(main_dir.join(".git")).unwrap();
         assert!(ProjectContext::resolve(Some(&sep_git))
@@ -1240,7 +1276,7 @@ pub(crate) mod tests {
             .remotes()
             .unwrap();
         // Changing the key would strand existing replicas in a different namespace.
-        assert_eq!(remotes.key, "app-8841da6385913f66");
+        assert_eq!(remotes.key().unwrap(), "app-8841da6385913f66");
         assert!(remotes.contains("https://host/org/app"));
         assert!(remotes.contains("git@host:org/other.git"));
         assert!(remotes.contains(root.join("mirror").to_str().unwrap()));
@@ -1284,8 +1320,8 @@ pub(crate) mod tests {
         );
         let linked = ProjectContext::resolve(Some(&dir.join("linked"))).unwrap();
         let key = project_key("github.com/jeremiahvuong/rem").unwrap();
-        assert_eq!(ctx.remotes().unwrap().key, key);
-        assert_eq!(linked.remotes().unwrap().key, key);
+        assert_eq!(ctx.remotes().unwrap().key().unwrap(), key);
+        assert_eq!(linked.remotes().unwrap().key().unwrap(), key);
         let _ = fs::remove_dir_all(&dir);
     }
 }

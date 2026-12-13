@@ -89,6 +89,8 @@ This setting applies to **all initialized projects** on the machine. Anyone with
 
 Before syncing, rem checks both fetch and push destinations after Git applies `insteadOf` and `pushInsteadOf` rules. It refuses to publish into the project itself or a project remote in any verified worktree.
 
+If you use `--separate-git-dir` and a linked worktree cannot locate the primary checkout, use absolute Git remote URLs or configure `core.worktree`. Rem stops remote sync when it cannot resolve a relative destination.
+
 Rem identifies a project by the primary checkout's resolved, normalized fetch URL for `origin`, falling back to the first repository fetch URL. Clones with the same resolved URL share memory. For local repositories, rem uses the common Git directory shared by all worktrees. If a Git alias or local path has a different project key than in an earlier 1.2.0 prerelease, upgrade and sync each machine to republish its local history. The old refs stay separate.
 
 Each database publishes its own Git ref. Identical notes written offline at different times are kept separately. Copies at the same position and millisecond can look like one note. The MCP server syncs in the background and briefly tries to finish pending work on exit. If a push fails, the next sync retries from SQLite.

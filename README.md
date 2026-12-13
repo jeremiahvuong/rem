@@ -28,6 +28,16 @@ Specifically made in mind for [T3 Code](https://t3.codes/), however works with v
 - `memory_query` — read-only SQLite `SELECT`/`WITH` escape hatch (~2s timeout, 256 KiB result budget)
 - `memory_append` — append an explicit `handoff`, `decision`, or `note`
 
+`memory_append` returns a dedicated manual session ID. Read that ID to see the notes alone, or use `memory_read(thread_id)` for notes alongside the transcript. Notes that inherit their provider's thread follow later T3 corrections. An explicit `thread_id` or a caller's `T3CODE_THREAD_ID` used to assign the owner pins the note session. Older databases did not record how an owner was chosen, so existing assignments stay in place.
+
+On upgrade, rem keeps existing events and cursors. Replaying a transcript can recover a previously skipped turn by appending it at the end of the session. Existing sequence numbers stay valid. The upgrade does not force a full history scan.
+
+When a rewrite changes both a turn's position and its order in the file, rem checks the provider timestamp, session, part and contents against unused events from that file. Without a timestamp, the turn may appear again. A replacement identical to a removed turn in all those fields can look like the original.
+
+Unchanged files can still lack source links after an upgrade. On the first replay of a changed Codex log, rem can recover a shifted turn when its timestamp and contents identify one old event within the saved cursor. It rules out other providers, already linked slots and unchanged Codex headers with different session IDs. If another file could still own the turn, rem keeps both copies. This can happen when two logs share a session or an unlinked log is missing, changed or unreadable.
+
+Keep the original cursors through the upgrade. They identify how far each file had been read. If only some were deleted, rem treats those files as new and may repeat earlier turns. If all were deleted, rem matches old turns by session, position and content. Identical turns in different files can then be ambiguous.
+
 `memory_search` skips the caller's session when it can identify it from request metadata, Claude Code, or T3's active provider. The response names it in `excluded_session`. Earlier sessions in the same thread remain searchable. Default search also skips rem's own tool calls and results. Set `role` to `tool_call` or `tool_result` to inspect them, or use `memory_read` to read any session directly.
 
 ## Explorer
@@ -58,6 +68,10 @@ rem explorer   # optional local web UI for sessions, commands, search & read-onl
 ```
 
 `rem init` creates `<git-common-dir>/rem.db` and syncs existing transcripts without adding any files to your working tree.
+
+To speed up restarts, rem keeps a disposable `rem.db.hints` file beside the database. It contains hashes of cursor metadata, session IDs and sampled log bytes. SQLite keeps the actual progress. You can delete the cache at any time. Without matching hints, rem checks skipped Codex headers again and replays changed JSONL files.
+
+rem treats a log with unchanged size and millisecond modification time as unchanged. Before resuming a growing log, it checks up to 4 KiB at each end of the previously read portion and the inode on Unix. An in-place edit confined to the unsampled middle can go undetected.
 
 ### Optional cross-machine sync
 

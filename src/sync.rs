@@ -1,20 +1,20 @@
-use crate::db::{AppendError, Store};
+mod hints;
+
+use crate::db::{is_manual_session_id, AppendError, Cursor, Store, Transcript};
 use crate::project::ProjectContext;
-use rusqlite::params;
+use rusqlite::{params, Connection, Transaction};
 use serde::Serialize;
 use serde_json::Value;
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::hash::{DefaultHasher, Hasher};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-pub(crate) type CursorMap = HashMap<String, (u64, i64, i64)>;
-
-/// Marker stored in `ingest_cursors.next_seq` for an adopted transcript that parsed 0 events,
-/// distinguishing it from an un-adopted skip cursor (`next_seq == 0`).
-const EMPTY_ADOPTED: i64 = -1;
+pub(crate) type CursorMap = HashMap<String, Cursor>;
 
 pub(crate) struct ProjectMatcher<'a> {
     ctx: &'a ProjectContext,
@@ -49,6 +49,8 @@ pub struct SyncStats {
     pub files_ingested: usize,
     pub events_added: usize,
     pub warning: Option<String>,
+    #[serde(skip)]
+    hints_changed: bool,
 }
 
 impl SyncStats {
@@ -75,39 +77,45 @@ pub fn sync_project_transcripts(
     let home = PathBuf::from(home);
     let state_db = crate::t3::state_db_path(&home);
     ctx.refresh_worktrees();
-    let mut cursors = store.load_all_cursors();
+    sync_at(store, ctx, &home, &state_db)
+}
+
+fn sync_at(
+    store: &mut Store,
+    ctx: &ProjectContext,
+    home: &Path,
+    state_db: &Path,
+) -> Result<SyncStats, String> {
+    let version = store.conn().query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+        .map_err(|e| e.to_string())?;
+    // Only the current verified roots can make a skipped rollout eligible.
+    let scope = hints::hash(&ctx.worktree_roots);
+    let stamp = (version, scope);
+    let mut cursors = match store.cursor_cache.take() {
+        Some((cached, cursors)) if cached == stamp => cursors,
+        _ => {
+            let mut rows = store.load_all_cursors().map_err(|e| format!("load cursors failed: {e}"))?;
+            hints::restore(store.conn(), scope, &mut rows);
+            rows
+        }
+    };
     let mut matcher = ProjectMatcher::new(ctx);
     let mut stats = SyncStats::default();
-
-    for _ in 0..4 {
-        let adopted = crate::t3::adopted_sessions(store, &state_db);
-        sync_claude_code(store, &mut matcher, &adopted, &home, &mut cursors, &mut stats)?;
-        sync_codex(
-            store,
-            &mut matcher,
-            &adopted.ids,
-            &home,
-            &mut cursors,
-            &mut stats,
-        )?;
+    crate::t3::sync(store, state_db, ctx, |store, adopted| {
+        sync_claude_code(store, &mut matcher, adopted, home, &mut cursors, &mut stats)?;
+        sync_codex(store, &mut matcher, &adopted.ids, home, &mut cursors, &mut stats)?;
         crate::antigravity::sync_antigravity_with_cache(
-            store,
-            &mut matcher,
-            &adopted.ids,
-            &home,
-            &mut cursors,
-            &mut stats,
-        )?;
-
-        // A side chat in another project can start without appending to the parent transcript.
-        if !crate::t3::fill_and_adopt(store, &state_db, &mut matcher) {
-            break;
-        }
-    }
-
+            store, &mut matcher, &adopted.ids, home, &mut cursors, &mut stats,
+        )
+    })?;
     if let Some(warning) = &stats.warning {
         eprintln!("rem sync warning: {warning}. The transcript will be retried.");
     }
+    if stats.hints_changed {
+        // Only publish after the SQLite transactions succeed. A failed cache write is harmless.
+        let _ = hints::save(store.conn(), scope, &cursors);
+    }
+    store.cursor_cache = Some((stamp, cursors));
     Ok(stats)
 }
 
@@ -122,27 +130,150 @@ pub(crate) fn file_mtime_and_len(path: &Path) -> Option<(i64, u64)> {
     Some((mtime_ms, meta.len()))
 }
 
-pub(crate) fn save_cursor(
-    store: &Store,
-    file_path: &str,
-    byte_offset: u64,
-    mtime_ms: i64,
-    next_seq: i64,
-) -> Result<(), String> {
-    let mut stmt = store
-        .conn()
-        .prepare_cached(
+impl Cursor {
+    fn unchanged(&self, mtime: i64, len: u64) -> bool {
+        self.mtime == mtime && self.offset == len && mtime != 0
+    }
+
+    /// A stale skipped rollout must never replace progress committed by another writer.
+    fn save(&self, conn: &Connection, key: &str) -> Result<bool, String> {
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO ingest_cursors (file_path, byte_offset, mtime_ms, next_seq)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(file_path) DO UPDATE SET
-               byte_offset = excluded.byte_offset,
-               mtime_ms = excluded.mtime_ms,
-               next_seq = excluded.next_seq",
-        )
-        .map_err(|e| format!("save_cursor prepare failed: {e}"))?;
-    stmt.execute(params![file_path, byte_offset as i64, mtime_ms, next_seq])
-        .map_err(|e| format!("save_cursor failed: {e}"))?;
-    Ok(())
+               byte_offset = excluded.byte_offset, mtime_ms = excluded.mtime_ms,
+               next_seq = excluded.next_seq
+             WHERE NOT ?5 OR ingest_cursors.next_seq = 0"
+        ).map_err(|e| format!("prepare cursor failed: {e}"))?;
+        let skipped = self.seq == 0 && self.fingerprint.is_none();
+        stmt.execute(params![key, self.offset, self.mtime, self.seq, skipped])
+            .map(|n| n > 0)
+            .map_err(|e| format!("save cursor failed: {e}"))
+    }
+
+    pub(crate) fn commit(
+        self,
+        tx: Transaction<'_>,
+        key: String,
+        cursors: &mut CursorMap,
+        stats: &mut SyncStats,
+        added: usize,
+    ) -> Result<(), String> {
+        self.save(&tx, &key)?;
+        tx.commit().map_err(|e| format!("commit failed: {e}"))?;
+        cursors.insert(key, self);
+        stats.files_ingested += usize::from(added > 0);
+        stats.events_added += added;
+        Ok(())
+    }
+}
+
+struct Jsonl {
+    key: String,
+    reader: BufReader<File>,
+    len: u64,
+    cursor: Cursor,
+}
+
+impl Jsonl {
+    fn open(path: &Path, cursors: &CursorMap, recheck: impl FnOnce(&Cursor) -> bool) -> Option<Self> {
+        let (mtime, len) = file_mtime_and_len(path)?;
+        let key = path.to_string_lossy();
+        if let Some(old) = cursors.get(key.as_ref()) {
+            if old.unchanged(mtime, len) && !(old.seq == 0 && recheck(old)) {
+                return None;
+            }
+        }
+        Some(Self {
+            key: key.into_owned(),
+            reader: BufReader::with_capacity(64 * 1024, File::open(path).ok()?),
+            len,
+            cursor: Cursor { mtime, ..Cursor::default() },
+        })
+    }
+
+    // Sample both ends of the consumed prefix. Appends cost a bounded read even for huge logs.
+    fn fingerprint(&mut self, offset: u64) -> std::io::Result<u64> {
+        let mut hash = DefaultHasher::new();
+        let mut buf = [0; 4096];
+        let n = offset.min(buf.len() as u64) as usize;
+        // Rewind discards any buffered header. Read directly to avoid two 64 KiB fills.
+        self.reader.rewind()?;
+        let file = self.reader.get_mut();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            hash.write_u64(file.metadata()?.ino());
+        }
+        file.read_exact(&mut buf[..n])?;
+        hash.write(&buf[..n]);
+        if offset > n as u64 {
+            file.seek(SeekFrom::Start(offset - n as u64))?;
+            file.read_exact(&mut buf[..n])?;
+            hash.write(&buf[..n]);
+        }
+        Ok(hash.finish())
+    }
+
+    fn resume(&mut self, old: &Cursor) -> std::io::Result<()> {
+        let start = self.cursor.offset; // after session_meta for Codex
+        // Without a verified prefix, replay from the start and check source links.
+        let Some(saved) = old.fingerprint else { return Ok(()) };
+        if old.offset < start || old.offset >= self.len || old.codex_id_hash != self.cursor.codex_id_hash {
+            return Ok(());
+        }
+        if self.fingerprint(old.offset)? == saved {
+            self.cursor.offset = old.offset;
+            self.cursor.seq = old.seq.max(0);
+        } else {
+            self.reader.seek(SeekFrom::Start(start))?;
+        }
+        Ok(())
+    }
+
+    fn ingest(
+        mut self,
+        store: &Store,
+        cursors: &mut CursorMap,
+        stats: &mut SyncStats,
+        rollouts: Option<&LegacyRollouts>,
+        read: impl FnOnce(&mut BufReader<File>, &mut Cursor, &mut Transcript) -> Result<usize, AppendError>,
+    ) -> Result<(), AppendError> {
+        if let Some(old) = cursors.get(&self.key) {
+            if self.resume(old).is_err() {
+                return Ok(()); // don't replace a good cursor on a failed probe
+            }
+        }
+        let tx = store.conn().unchecked_transaction()?;
+        let mut source = Transcript::new(store, &self.key, self.cursor.seq);
+        source.rollouts = rollouts;
+        let added = read(&mut self.reader, &mut self.cursor, &mut source)?;
+        self.cursor.seq = source.next_seq;
+        if self.cursor.seq == 0 {
+            self.cursor.seq = EMPTY_INGESTED;
+        }
+        self.cursor.fingerprint = self.fingerprint(self.cursor.offset).ok();
+        if self.cursor.fingerprint.is_none() {
+            self.cursor.mtime = 0;
+        }
+        self.cursor.commit(tx, self.key, cursors, stats, added)?;
+        stats.hints_changed = true;
+        Ok(())
+    }
+}
+
+/// Consume only complete lines. Bad UTF-8 is skippable, a read failure is retryable.
+fn next_line<'a>(reader: &mut impl BufRead, buf: &'a mut Vec<u8>, cursor: &mut Cursor) -> Option<&'a str> {
+    buf.clear();
+    if reader.read_until(b'\n', buf).is_err() {
+        cursor.mtime = 0;
+        return None;
+    }
+    if buf.last() != Some(&b'\n') {
+        return None;
+    }
+    cursor.offset += buf.len() as u64;
+    Some(std::str::from_utf8(buf).unwrap_or_default().trim())
 }
 
 /// Claude Code encodes project paths by replacing any non-alphanumeric char (other than `-`) with `-`.
@@ -163,16 +294,6 @@ struct ClaudeCandidate {
     path: PathBuf,
     is_adopted: bool,
     parent_log: Option<PathBuf>,
-}
-
-// A skipped transcript has sequence zero at EOF. Rewind it if T3 later adopts it,
-// but resume an already parsed, empty adopted transcript at its saved offset.
-fn resume_cursor(cursors: &CursorMap, key: &str, adopted: bool) -> (u64, i64, i64) {
-    match cursors.get(key) {
-        Some(&(off, mtime, EMPTY_ADOPTED)) => (off, mtime, 0),
-        Some(&cursor) if !adopted || cursor.2 > 0 => cursor,
-        _ => (0, 0, 0),
-    }
 }
 
 // Only the first top-level cwd identifies the session. A later cd cannot change ownership.
@@ -203,18 +324,18 @@ fn initial_claude_cwd(mut reader: impl BufRead) -> std::io::Result<Option<String
 fn flush_skipped_cursors(
     store: &Store,
     cursors: &mut CursorMap,
-    skipped: Vec<(String, u64, i64, i64)>,
+    skipped: Vec<(String, Cursor)>,
+    stats: &mut SyncStats,
 ) -> Result<(), String> {
     if skipped.is_empty() {
         return Ok(());
     }
-    let tx = store
-        .conn()
-        .unchecked_transaction()
-        .map_err(|e| e.to_string())?;
-    for (key, offset, mtime, seq) in skipped {
-        save_cursor(store, &key, offset, mtime, seq)?;
-        cursors.insert(key, (offset, mtime, seq));
+    let tx = store.conn().unchecked_transaction().map_err(|e| e.to_string())?;
+    for (key, cursor) in skipped {
+        if cursor.save(&tx, &key)? {
+            stats.hints_changed |= cursor.codex_id_hash.is_some();
+            cursors.insert(key, cursor);
+        }
     }
     tx.commit().map_err(|e| e.to_string())
 }
@@ -304,7 +425,7 @@ fn sync_claude_code(
         );
         stats.finish_file(result)
     });
-    flush_skipped_cursors(store, cursors, skipped)?;
+    flush_skipped_cursors(store, cursors, skipped, stats)?;
     result
 }
 
@@ -323,7 +444,7 @@ fn ingest_claude_file(
     candidate: ClaudeCandidate,
     parents: &mut HashMap<PathBuf, Option<String>>,
     cursors: &mut CursorMap,
-    skipped_cursors: &mut Vec<(String, u64, i64, i64)>,
+    skipped_cursors: &mut Vec<(String, Cursor)>,
     stats: &mut SyncStats,
 ) -> Result<(), AppendError> {
     let ClaudeCandidate {
@@ -331,29 +452,11 @@ fn ingest_claude_file(
         is_adopted,
         parent_log,
     } = candidate;
-    let Some((mtime_ms, len)) = file_mtime_and_len(&path) else {
-        return Ok(());
-    };
-    let key = path.to_string_lossy().into_owned();
-    let (start_offset, prev_mtime, prev_seq) = resume_cursor(cursors, &key, is_adopted);
-    if start_offset == len && prev_mtime == mtime_ms {
-        return Ok(());
-    }
-    let (seek_to, mut next_seq) = if len < start_offset {
-        (0, 0)
-    } else {
-        (start_offset, prev_seq)
-    };
-
-    let Ok(file) = File::open(&path) else {
-        return Ok(());
-    };
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-
+    let Some(mut log) = Jsonl::open(&path, cursors, |_| is_adopted) else { return Ok(()) };
     // Check from byte zero even for old positive cursors. A subagent can inherit its
     // parent's cwd only after a complete read found no cwd of its own.
     if !is_adopted {
-        let Ok(cwd) = initial_claude_cwd(&mut reader) else {
+        let Ok(cwd) = initial_claude_cwd(&mut log.reader) else {
             return Ok(());
         };
         let cwd = cwd.as_ref().or_else(|| {
@@ -369,47 +472,25 @@ fn ingest_claude_file(
         });
         let Some(cwd) = cwd else { return Ok(()) }; // No header yet. Retry without a cursor.
         if !matcher.matches(cwd) {
-            skipped_cursors.push((key, len, mtime_ms, prev_seq));
+            if cursors.get(&log.key).is_none_or(|old| old.seq == 0) {
+                log.cursor.offset = log.len;
+                skipped_cursors.push((log.key, log.cursor));
+            }
+            return Ok(());
+        }
+        if log.reader.rewind().is_err() {
             return Ok(());
         }
     }
-    if (!is_adopted || seek_to > 0) && reader.seek(SeekFrom::Start(seek_to)).is_err() {
-        return Ok(());
-    }
-
-    let fallback_sid = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("claude-session")
-        .to_string();
-
-    let added = {
-        let tx = store
-            .conn()
-            .unchecked_transaction()
-            .map_err(|e| e.to_string())?;
-        let mut line = String::new();
-        let mut offset = seek_to;
+    let fallback_sid = path.file_stem().and_then(|s| s.to_str()).unwrap_or("claude-session");
+    log.ingest(store, cursors, stats, None, |reader, cursor, source| {
+        let mut buf = Vec::new();
         let mut added_here = 0usize;
         let mut sessions: HashMap<String, PendingSession> = HashMap::new();
 
         loop {
-            line.clear();
-            let Ok(n) = reader.read_line(&mut line) else {
-                break;
-            };
-            if n == 0 {
-                break;
-            }
-            // Don't consume a half-written trailing line; wait until the writer flushes '\n'.
-            if !line.ends_with('\n') {
-                break;
-            }
-            offset += n as u64;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
+            let position = cursor.offset;
+            let Some(trimmed) = next_line(reader, &mut buf, cursor) else { break };
             // Fast pre-filter: skip progress/system/snapshot lines without full JSON DOM parsing.
             if !trimmed.contains("\"user\"")
                 && !trimmed.contains("\"assistant\"")
@@ -429,19 +510,20 @@ fn ingest_claude_file(
             let base_sid = val
                 .get("sessionId")
                 .and_then(Value::as_str)
-                .unwrap_or(&fallback_sid);
+                .unwrap_or(fallback_sid);
             // Subagent files share their parent's sessionId; namespace with agentId to avoid seq collisions.
             let sid = match val.get("agentId").and_then(Value::as_str) {
                 Some(aid) if !aid.is_empty() => format!("{base_sid}:subagent:{aid}"),
                 _ => base_sid.to_string(),
             };
 
+            if is_manual_session_id(&sid) { continue; }
             let branch = val.get("gitBranch").and_then(Value::as_str);
-            let ts = val
+            let timestamp = val
                 .get("sentAtMs")
                 .and_then(Value::as_i64)
-                .or_else(|| parse_iso_ms(val.get("timestamp").and_then(Value::as_str)))
-                .unwrap_or(mtime_ms);
+                .or_else(|| parse_iso_ms(val.get("timestamp").and_then(Value::as_str)));
+            let ts = timestamp.unwrap_or(cursor.mtime);
 
             if kind == "custom-title" {
                 if let Some(title) = val.get("customTitle").and_then(Value::as_str) {
@@ -543,19 +625,7 @@ fn ingest_claude_file(
                 );
             }
 
-            for (ev_role, tool_name, text, files) in cleaned {
-                store.append_event(
-                    &sid,
-                    Some(next_seq),
-                    ts,
-                    &ev_role,
-                    tool_name.as_deref(),
-                    &text,
-                    files.as_deref(),
-                )?;
-                next_seq += 1;
-                added_here += 1;
-            }
+            added_here += source.ingest(&sid, position, timestamp, cursor.mtime, cleaned)?;
         }
 
         for (sid, ps) in sessions {
@@ -573,24 +643,11 @@ fn ingest_claude_file(
             }
         }
 
-        let seq = if is_adopted && next_seq == 0 {
-            EMPTY_ADOPTED
-        } else {
-            next_seq
-        };
-        save_cursor(store, &key, offset, mtime_ms, seq)?;
-        tx.commit().map_err(|e| e.to_string())?;
-        cursors.insert(key, (offset, mtime_ms, seq));
-        added_here
-    };
-    if added > 0 {
-        stats.files_ingested += 1;
-        stats.events_added += added;
-    }
-    Ok(())
+        Ok(added_here)
+    })
 }
 
-type ExtractedEvent = (String, Option<String>, String, Option<String>);
+pub(crate) type ExtractedEvent = (String, Option<String>, String, Option<String>);
 
 /// Splits a Claude message into events. User text is cleaned (T3 wrappers, handoff replay) *before*
 /// attachment markers are added, so markers are never stripped and never lead a title. Markers trail
@@ -689,16 +746,15 @@ fn sync_codex(
         return Ok(());
     }
 
-    let mut files = Vec::new();
-    collect_jsonl_recursive(&sessions_root, &mut files);
-
+    let mut scan = CodexScan::new(adopted);
+    collect_jsonl_recursive(&sessions_root, &mut scan.rollouts.files);
     let mut skipped = Vec::new();
-    let result = files.into_iter().try_for_each(|path| {
+    let result = scan.rollouts.files.iter().try_for_each(|path| {
         stats.files_scanned += 1;
-        let result = ingest_codex_file(store, matcher, adopted, &path, cursors, &mut skipped, stats);
+        let result = ingest_codex_file(store, matcher, &scan, path, cursors, &mut skipped, stats);
         stats.finish_file(result)
     });
-    flush_skipped_cursors(store, cursors, skipped)?;
+    flush_skipped_cursors(store, cursors, skipped, stats)?;
     result
 }
 
@@ -718,94 +774,116 @@ fn collect_jsonl_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Legacy files may omit the session ID. Common names are rollout-<id> and rollout-<timestamp>-<UUID>.
+fn rollout_id(stem: &str) -> &str {
+    let Some(name) = stem.strip_prefix("rollout-") else { return stem };
+    match name.split_at_checked(name.len().saturating_sub(36)) {
+        Some((prefix, id)) if prefix.ends_with('-') => id,
+        _ => name,
+    }
+}
+
+// Parsed an eligible file with no events. A skip has seq 0, a real ordinal starts at 0.
+const EMPTY_INGESTED: i64 = -1;
+
+struct CodexScan<'a> {
+    exact: &'a HashSet<String>,
+    hashes: HashSet<u64>,
+    rollouts: LegacyRollouts,
+}
+
+impl<'a> CodexScan<'a> {
+    fn new(exact: &'a HashSet<String>) -> Self {
+        Self { exact, hashes: exact.iter().map(hints::hash).collect(), rollouts: LegacyRollouts::default() }
+    }
+}
+
+// A pre-link cursor did not record the session. Only inspect headers from
+// this scan, and only when an old turn would otherwise be ambiguous.
+#[derive(Default)]
+pub(crate) struct LegacyRollouts {
+    files: Vec<PathBuf>,
+    headers: OnceCell<HashMap<PathBuf, OnceCell<Option<String>>>>,
+}
+
+impl LegacyRollouts {
+    pub(crate) fn could_own(&self, path: &Path, sid: &str, saved: Option<(i64, u64)>) -> bool {
+        if path.extension().is_some_and(|ext| ext == "db")
+            || path.ancestors().any(|dir| dir.ends_with(".claude/projects"))
+        {
+            return false;
+        }
+        let headers = self.headers.get_or_init(|| {
+            self.files.iter().cloned().map(|p| (p, OnceCell::new())).collect()
+        });
+        let Some(header) = headers.get(path) else { return true };
+        let id = header.get_or_init(|| {
+            if file_mtime_and_len(path)? != saved? { return None }
+            let mut line = String::new();
+            BufReader::new(File::open(path).ok()?).read_line(&mut line).ok()?;
+            let meta: Value = serde_json::from_str(&line).ok()?;
+            if !line.ends_with('\n') || meta["type"] != "session_meta" { return None }
+            codex_meta_id(&meta["payload"]).map(str::to_owned)
+        });
+        id.as_deref().is_none_or(|other| other == sid)
+    }
+}
+
+fn codex_meta_id(payload: &Value) -> Option<&str> {
+    ["id", "session_id"].into_iter()
+        .filter_map(|k| payload[k].as_str().map(str::trim))
+        .find(|s| !s.is_empty())
+}
+
 fn ingest_codex_file(
     store: &mut Store,
     matcher: &mut ProjectMatcher<'_>,
-    adopted: &HashSet<String>,
+    scan: &CodexScan<'_>,
     path: &Path,
     cursors: &mut CursorMap,
-    skipped_cursors: &mut Vec<(String, u64, i64, i64)>,
+    skipped_cursors: &mut Vec<(String, Cursor)>,
     stats: &mut SyncStats,
 ) -> Result<(), AppendError> {
-    let Some((mtime_ms, len)) = file_mtime_and_len(path) else {
+    // A hash can trigger a header check. Only the actual ID or cwd grants access.
+    let Some(mut log) = Jsonl::open(path, cursors, |old| {
+        old.codex_id_hash.is_none_or(|id| scan.hashes.contains(&id))
+    }) else { return Ok(()) };
+    let mut buf = Vec::new();
+    let Some(first) = next_line(&mut log.reader, &mut buf, &mut log.cursor) else {
         return Ok(());
     };
-    let key = path.to_string_lossy().to_string();
-    // `rollout-<timestamp>-<session id>.jsonl`; the id is what T3 records for adopted threads.
-    let adopted_id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .and_then(|s| s.get(s.len().saturating_sub(36)..))
-        .filter(|id| adopted.contains(*id));
-    let (start_offset, prev_mtime, prev_seq) = resume_cursor(cursors, &key, adopted_id.is_some());
-    if start_offset == len && prev_mtime == mtime_ms {
+    let meta = serde_json::from_str::<Value>(first).unwrap_or_default();
+    let payload = &meta["payload"];
+    let valid = meta["type"] == "session_meta" && payload.is_object();
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("codex-session");
+    let meta_id = codex_meta_id(payload);
+    // Preserve the historical session key for ID-less logs. Only discovery uses the suffix.
+    let sid = meta_id.unwrap_or(stem);
+    if is_manual_session_id(sid) { return Ok(()) }
+    let provider_id = meta_id.unwrap_or_else(|| rollout_id(stem));
+    log.cursor.codex_id_hash = Some(hints::hash(if valid { provider_id } else { "" }));
+    let eligible = valid && (scan.exact.contains(provider_id) || payload["cwd"].as_str()
+        .is_some_and(|cwd| matcher.matches(cwd)));
+    if !eligible {
+        // An outage or malformed replacement can't advance a previously ingested file.
+        if let Some(old) = cursors.get_mut(&log.key) {
+            if old.seq != 0 {
+                return Ok(());
+            }
+            if old.unchanged(log.cursor.mtime, log.len) {
+                stats.hints_changed |= old.codex_id_hash != log.cursor.codex_id_hash;
+                old.codex_id_hash = log.cursor.codex_id_hash;
+                return Ok(());
+            }
+        }
+        log.cursor.offset = log.len;
+        skipped_cursors.push((log.key, log.cursor));
         return Ok(());
     }
 
-    let Ok(file) = File::open(path) else {
-        return Ok(());
-    };
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-
-    // Always peek line 0 for session_meta to verify this file belongs to our project.
-    let mut first_line = String::new();
-    let Ok(first_n) = reader.read_line(&mut first_line) else {
-        return Ok(());
-    };
-    if first_n == 0 || !first_line.ends_with('\n') {
-        return Ok(());
-    }
-    let Ok(meta) = serde_json::from_str::<Value>(first_line.trim()) else {
-        skipped_cursors.push((key, len, mtime_ms, prev_seq));
-        return Ok(());
-    };
-    let payload = meta.get("payload");
-    let cwd = payload.and_then(|p| p.get("cwd")).and_then(Value::as_str);
-    let matches = adopted_id.is_some() || cwd.is_some_and(|c| matcher.matches(c));
-    if !matches {
-        skipped_cursors.push((key, len, mtime_ms, prev_seq));
-        return Ok(());
-    }
-
-    let git_meta = payload.and_then(|p| p.get("git"));
-    let branch = git_meta
-        .and_then(|g| g.get("branch"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let git_sha = git_meta
-        .and_then(|g| g.get("commit_hash"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-
-    let sid = payload
-        .and_then(|p| p.get("id").or_else(|| p.get("session_id")))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("codex-session")
-                .to_string()
-        });
-
-    let (seek_to, mut next_seq) = if len < start_offset {
-        (first_n as u64, 0)
-    } else if start_offset < first_n as u64 {
-        (first_n as u64, prev_seq)
-    } else {
-        (start_offset, prev_seq)
-    };
-    if seek_to > first_n as u64 && reader.seek(SeekFrom::Start(seek_to)).is_err() {
-        return Ok(());
-    }
-
-    let added = {
-        let tx = store
-            .conn()
-            .unchecked_transaction()
-            .map_err(|e| e.to_string())?;
-        let mut offset = seek_to;
-        let mut line = String::new();
+    let branch = payload["git"]["branch"].as_str();
+    let git_sha = payload["git"]["commit_hash"].as_str();
+    log.ingest(store, cursors, stats, Some(&scan.rollouts), |reader, cursor, source| {
         let mut added_here = 0usize;
         let mut session_ensured = false;
         let mut session_max_ts = 0i64;
@@ -814,22 +892,8 @@ fn ingest_codex_file(
         let mut session_dirty = false;
 
         loop {
-            line.clear();
-            let Ok(n) = reader.read_line(&mut line) else {
-                break;
-            };
-            if n == 0 {
-                break;
-            }
-            // Don't consume a half-written trailing line; wait until '\n' arrives.
-            if !line.ends_with('\n') {
-                break;
-            }
-            offset += n as u64;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
+            let position = cursor.offset;
+            let Some(trimmed) = next_line(reader, &mut buf, cursor) else { break };
             // Fast pre-filter: only response_item lines produce events.
             if !trimmed.contains("\"response_item\"") {
                 continue;
@@ -842,14 +906,15 @@ fn ingest_codex_file(
             if kind != "response_item" {
                 continue;
             }
-            let ts = parse_iso_ms(val.get("timestamp").and_then(Value::as_str)).unwrap_or(mtime_ms);
+            let timestamp = parse_iso_ms(val.get("timestamp").and_then(Value::as_str));
+            let ts = timestamp.unwrap_or(cursor.mtime);
             let Some(p) = val.get("payload") else {
                 continue;
             };
 
             let mut thread_id: Option<String> = None;
             let ptype = p.get("type").and_then(Value::as_str).unwrap_or("");
-            let parsed: Option<(String, Option<String>, String, Option<String>)> = match ptype {
+            let parsed: Option<ExtractedEvent> = match ptype {
                 "message" => {
                     let role = p.get("role").and_then(Value::as_str).unwrap_or("");
                     if role == "user" || role == "assistant" {
@@ -928,11 +993,11 @@ fn ingest_codex_file(
                     .filter(|t| !t.is_empty());
                 if !session_ensured {
                     store.upsert_session(
-                        &sid,
+                        sid,
                         thread_id.as_deref(),
                         "codex",
-                        branch.as_deref(),
-                        git_sha.as_deref(),
+                        branch,
+                        git_sha,
                         ts,
                         auto_title.as_deref(),
                         false,
@@ -958,45 +1023,24 @@ fn ingest_codex_file(
                     }
                 }
             }
-            if let Some((ev_role, tool_name, text, files)) = parsed {
-                store.append_event(
-                    &sid,
-                    Some(next_seq),
-                    ts,
-                    &ev_role,
-                    tool_name.as_deref(),
-                    &text,
-                    files.as_deref(),
-                )?;
-                next_seq += 1;
-                added_here += 1;
-            }
+            added_here += source.ingest(sid, position, timestamp, cursor.mtime, parsed)?;
         }
 
         if session_dirty {
             store.upsert_session(
-                &sid,
+                sid,
                 session_thread_id.as_deref(),
                 "codex",
-                branch.as_deref(),
-                git_sha.as_deref(),
+                branch,
+                git_sha,
                 session_max_ts,
                 session_title.as_deref(),
                 false,
             )?;
         }
 
-        let seq = if adopted_id.is_some() && next_seq == 0 { EMPTY_ADOPTED } else { next_seq };
-        save_cursor(store, &key, offset, mtime_ms, seq)?;
-        tx.commit().map_err(|e| e.to_string())?;
-        cursors.insert(key, (offset, mtime_ms, seq));
-        added_here
-    };
-    if added > 0 {
-        stats.files_ingested += 1;
-        stats.events_added += added;
-    }
-    Ok(())
+        Ok(added_here)
+    })
 }
 
 /// T3 prefixes replayed turns with a metadata line. Ordinary bracketed prose is user content.
@@ -1276,7 +1320,7 @@ mod tests {
     fn ingest_local_claude(store: &mut Store, path: &Path) -> usize {
         let ctx = ProjectContext::resolve(path.parent()).unwrap();
         let mut stats = SyncStats::default();
-        let mut cursors = store.load_all_cursors();
+        let mut cursors = store.load_all_cursors().unwrap();
         let file = ClaudeCandidate {
             path: path.to_owned(),
             is_adopted: false,
@@ -1355,7 +1399,7 @@ mod tests {
         ingest_codex_file(
             &mut store,
             &mut matcher,
-            &HashSet::new(),
+            &CodexScan::new(&HashSet::new()),
             &log_path,
             &mut cursors,
             &mut skipped,
@@ -1409,10 +1453,8 @@ mod tests {
         let (mut cursors, mut stats) = (CursorMap::new(), SyncStats::default());
         let mut ingest = |store: &mut Store, adopted: &HashSet<String>, cursors: &mut CursorMap| {
             let mut skipped = Vec::new();
-            ingest_codex_file(store, &mut matcher, adopted, &log, cursors, &mut skipped, &mut stats).unwrap();
-            for (k, off, mtime, seq) in skipped {
-                cursors.insert(k, (off, mtime, seq));
-            }
+            ingest_codex_file(store, &mut matcher, &CodexScan::new(adopted), &log, cursors, &mut skipped, &mut stats).unwrap();
+            cursors.extend(skipped);
         };
 
         // Outside the project: skipped, leaving a cursor at the end of the file.
@@ -1438,13 +1480,13 @@ mod tests {
         let mut store = Store::open(&base.join("rem.db")).unwrap();
         let ctx = ProjectContext::resolve(Some(&base)).unwrap();
         let ingest = |store: &mut Store| {
-            let mut cursors = store.load_all_cursors();
+            let mut cursors = store.load_all_cursors().unwrap();
             let mut matcher = ProjectMatcher::new(&ctx);
-            ingest_codex_file(store, &mut matcher, &HashSet::from([id.to_string()]), &log,
+            ingest_codex_file(store, &mut matcher, &CodexScan::new(&HashSet::from([id.to_string()])), &log,
                 &mut cursors, &mut Vec::new(), &mut SyncStats::default()).unwrap();
         };
         ingest(&mut store);
-        store.upsert_session(id, Some("side"), "codex", None, None, 1, None, false).unwrap();
+        store.conn().execute("UPDATE sessions SET thread_id = 'side' WHERE session_id = ?1", [id]).unwrap();
         let writes = store.conn().total_changes();
         ingest(&mut store);
         assert_eq!(store.conn().total_changes(), writes);
@@ -1594,18 +1636,11 @@ mod tests {
 
         let bad_file = codex_dir.join("01-unreadable.jsonl");
         let good_file = codex_dir.join("02-good.jsonl");
-        let proj_str = fs::canonicalize(&proj).unwrap().to_string_lossy().to_string();
         fs::write(&bad_file, "secret\n").unwrap();
         fs::set_permissions(&bad_file, fs::Permissions::from_mode(0o000)).unwrap();
-        fs::write(
-            &good_file,
-            format!(
-                "{}\n{}\n",
-                format!(r#"{{"type":"session_meta","payload":{{"id":"c-good","cwd":"{proj_str}"}}}}"#),
-                r#"{"type":"response_item","timestamp":"2026-12-05T10:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Still synced"}]}}"#
-            ),
-        )
-        .unwrap();
+        let meta = codex_meta("c-good", &proj);
+        let item = codex_msg("user", "Still synced");
+        fs::write(&good_file, format!("{meta}\n{item}\n")).unwrap();
 
         let mut store = Store::open(&db_path).unwrap();
         let mut cursors = CursorMap::new();
@@ -1714,7 +1749,7 @@ mod tests {
         let mut stats = SyncStats::default();
         let ctx = ProjectContext::resolve(Some(&base)).unwrap();
         let mut matcher = ProjectMatcher::new(&ctx);
-        ingest_codex_file(&mut store, &mut matcher, &HashSet::new(), &log_path, &mut cursors, &mut skipped, &mut stats).unwrap();
+        ingest_codex_file(&mut store, &mut matcher, &CodexScan::new(&HashSet::new()), &log_path, &mut cursors, &mut skipped, &mut stats).unwrap();
 
         // Previously the image-only message and image-only tool output were dropped (1 event).
         assert_eq!(stats.events_added, 3);
@@ -1788,7 +1823,7 @@ mod tests {
         assert_eq!(first_line_title(&joined), "ship it");
     }
 
-    fn contents(store: &Store) -> Vec<String> {
+    fn all_contents(store: &Store) -> Vec<String> {
         let mut stmt = store
             .conn()
             .prepare("SELECT content FROM events ORDER BY content")
@@ -1843,9 +1878,9 @@ mod tests {
         let ctx = ProjectContext::resolve(Some(&ours)).unwrap();
         let mut store = Store::open(&home.join("rem.db")).unwrap();
         let (mtime, len) = file_mtime_and_len(&legacy).unwrap();
-        save_cursor(&store, &legacy.to_string_lossy(), len, mtime, 5).unwrap();
+        Cursor { offset: len, mtime, seq: 5, ..Cursor::default() }.save(store.conn(), &legacy.to_string_lossy()).unwrap();
         let sync = |store: &mut Store, ids| {
-            let mut cursors = store.load_all_cursors();
+            let mut cursors = store.load_all_cursors().unwrap();
             let adopted = crate::t3::Adopted {
                 ids,
                 ..Default::default()
@@ -1862,7 +1897,7 @@ mod tests {
             cursors
         };
         let cursors = sync(&mut store, HashSet::new());
-        assert_eq!(contents(&store), ["after cd", "first"]);
+        assert_eq!(all_contents(&store), ["after cd", "first"]);
         for file in [delayed, waiting] {
             assert!(!cursors.contains_key(file.to_str().unwrap()));
         }
@@ -1878,7 +1913,7 @@ mod tests {
         append("later", turn(Some(&ours), "parent"));
         sync(&mut store, HashSet::from(["side".into()]));
         assert_eq!(
-            contents(&store),
+            all_contents(&store),
             [
                 "after cd",
                 "child",
@@ -1916,7 +1951,7 @@ mod tests {
         let mut store = Store::open(&home.join("rem.db")).unwrap();
         let adopted = HashSet::from([side.to_string()]);
         let sync = |store: &mut Store| {
-            let mut cursors = store.load_all_cursors();
+            let mut cursors = store.load_all_cursors().unwrap();
             sync_codex(
                 store,
                 &mut ProjectMatcher::new(&ctx),
@@ -1928,10 +1963,334 @@ mod tests {
             .unwrap();
         };
         sync(&mut store);
-        assert_eq!(contents(&store), [side, "local"]);
+        assert_eq!(all_contents(&store), [side, "local"]);
         let writes = store.conn().total_changes();
         sync(&mut store);
         assert_eq!(store.conn().total_changes(), writes);
         fs::remove_dir_all(home).unwrap();
+    }
+    fn codex_meta(id: &str, cwd: &Path) -> String {
+        serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":cwd}}).to_string()
+    }
+
+    fn codex_msg(role: &str, text: &str) -> String {
+        let kind = if role == "user" { "input_text" } else { "output_text" };
+        serde_json::json!({
+            "type": "response_item",
+            "payload": {"type": "message", "role": role, "content": [{"type": kind, "text": text}]}
+        })
+        .to_string()
+    }
+
+    fn test_home(tag: &str) -> PathBuf {
+        let path = env::temp_dir().join(format!("rem-{tag}-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir_all(path.join(".codex/sessions")).unwrap();
+        path.canonicalize().unwrap()
+    }
+
+    fn contents(store: &Store, sid: &str) -> Vec<String> {
+        store.read_session(sid, 0, None, crate::db::ReadOptions::capped(4096), &[]).unwrap().events
+            .into_iter().map(|e| e.content).collect()
+    }
+
+    fn sync_rollouts(store: &mut Store, home: &Path, ids: &[&str]) -> usize {
+        let mut cursors = store.load_all_cursors().unwrap();
+        let mut stats = SyncStats::default();
+        let adopted = ids.iter().map(|id| id.to_string()).collect();
+        let ctx = ProjectContext::resolve(Some(home)).unwrap();
+        sync_codex(store, &mut ProjectMatcher::new(&ctx), &adopted, home, &mut cursors, &mut stats).unwrap();
+        stats.events_added
+    }
+
+    #[test]
+    fn unmatched_changed_rollout_preserves_ingested_cursor() {
+        let home = test_home("unmatched");
+        let log = home.join(".codex/sessions/rollout.jsonl");
+        let mut store = Store::in_memory();
+        let msg = codex_msg("user", "Local turn");
+        fs::write(&log, format!("{}\n{msg}\n", codex_meta("local", &home))).unwrap();
+        assert_eq!(sync_rollouts(&mut store, &home, &[]), 1);
+        let saved = store.load_all_cursors().unwrap();
+        for header in [codex_meta("foreign", Path::new("/elsewhere")), "not-json".into()] {
+            fs::write(&log, format!("{header}\n{msg}\n{msg}\n")).unwrap();
+            assert_eq!(sync_rollouts(&mut store, &home, &[]), 0);
+            assert_eq!(store.load_all_cursors().unwrap(), saved);
+        }
+        assert!(contents(&store, "foreign").is_empty());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn stale_skip_cannot_overwrite_ingested_cursor() {
+        let base = env::temp_dir().join(format!("rem-stale-skip-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir_all(&base).unwrap();
+        let db = base.join("rem.db");
+        let s1 = Store::open(&db).unwrap();
+        let s2 = Store::open(&db).unwrap();
+
+        let cursor = |offset, seq| Cursor {
+            offset, seq, codex_id_hash: Some(hints::hash("codex")), ..Cursor::default()
+        };
+        for (key, seq) in [("pos", 3), ("empty", EMPTY_INGESTED), ("skip", 0)] {
+            cursor(100, seq).save(s1.conn(), key).unwrap();
+            assert_eq!(cursor(200, 0).save(s2.conn(), key).unwrap(), seq == 0);
+            let saved = &s1.load_all_cursors().unwrap()[key];
+            assert_eq!((saved.offset, saved.seq), (if seq == 0 { 200 } else { 100 }, seq));
+        }
+        assert!(cursor(80, 0).save(s2.conn(), "fresh").unwrap());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn codex_metadata_controls_adoption() {
+        let home = test_home("metadata");
+        let mut store = Store::in_memory();
+        let other = Path::new("/elsewhere");
+        for (name, meta) in [
+            ("arbitrary", codex_meta("adopted", other)),
+            ("spoof", codex_meta("rem~t~spoof", &home)),
+            ("rollout-adopted", codex_meta("different-id", other)),
+            ("legacy-name", r#"{"type":"session_meta","payload":{"session_id":"legacy"}}"#.into()),
+            ("rollout-idless", r#"{"type":"session_meta","payload":{}}"#.into()),
+        ] {
+            let path = home.join(format!(".codex/sessions/{name}.jsonl"));
+            fs::write(path, format!("{meta}\n{}\n", codex_msg("user", name))).unwrap();
+        }
+        assert_eq!(sync_rollouts(&mut store, &home, &[]), 0);
+        assert_eq!(sync_rollouts(&mut store, &home, &["adopted", "legacy", "idless"]), 3);
+        assert_eq!(contents(&store, "rollout-idless"), ["rollout-idless"]);
+        assert_eq!(contents(&store, "adopted"), ["arbitrary"]);
+        assert_eq!(contents(&store, "legacy"), ["legacy-name"]);
+        assert!(contents(&store, "different-id").is_empty());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn restart_hints_require_matching_cursors_and_intact_bytes() {
+        let home = test_home("hints");
+        let db = home.join("rem.db");
+        let mut store = Store::open(&db).unwrap();
+        let log = home.join(".codex/sessions/log.jsonl");
+        let key = log.to_str().unwrap();
+        let meta = codex_meta("private-session", &home);
+        fs::write(&log, format!("{meta}\n{}\n", codex_msg("user", "first"))).unwrap();
+        sync_at(&mut store, &ProjectContext::resolve(Some(&home)).unwrap(), &home, &home.join("absent")).unwrap();
+        drop(store);
+
+        let store = Store::open(&db).unwrap();
+        let restored = || {
+            let mut saved = store.load_all_cursors().unwrap();
+            // A new worktree changes skip eligibility, not an ingested log's fingerprint.
+            hints::restore(store.conn(), 1, &mut saved);
+            saved
+        };
+        let rows = restored();
+        let next = codex_msg("user", "next");
+        writeln!(fs::OpenOptions::new().append(true).open(&log).unwrap(), "{next}").unwrap();
+        let mut input = Jsonl::open(&log, &rows, |_| false).unwrap();
+        input.cursor.codex_id_hash = Some(hints::hash("private-session"));
+        input.resume(&rows[key]).unwrap();
+        assert_eq!(input.cursor.seq, 1);
+        assert_eq!(input.reader.lines().next().unwrap().unwrap(), next);
+        let path = home.join("rem.db.hints");
+        let mut bytes = fs::read(&path).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("private-session"));
+        // Corrupt a digit while leaving the JSON valid.
+        let digit = bytes.iter_mut().rfind(|b| b.is_ascii_digit()).unwrap();
+        *digit = if *digit == b'1' { b'2' } else { b'1' };
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(restored(), store.load_all_cursors().unwrap());
+        hints::save(store.conn(), 0, &rows).unwrap();
+        store.conn().execute("UPDATE ingest_cursors SET next_seq = 2", []).unwrap();
+        assert_eq!(restored(), store.load_all_cursors().unwrap());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn new_live_root_rechecks_skipped_rollout() {
+        let home = test_home("new-root");
+        let repo = home.join("project");
+        fs::create_dir(&repo).unwrap();
+        let log = home.join(".codex/sessions/rollout.jsonl");
+        let meta = codex_meta("session", &home);
+        fs::write(log, format!("{meta}\n{}\n", codex_msg("user", "Worktree"))).unwrap();
+        for cold in [false, true] {
+            let db = home.join(format!("{cold}.db"));
+            let mut store = Store::open(&db).unwrap();
+            let sync = |s: &mut Store, root: &Path| {
+                let ctx = ProjectContext::resolve(Some(root)).unwrap();
+                sync_at(s, &ctx, &home, &home.join("absent")).unwrap().events_added
+            };
+            assert_eq!(sync(&mut store, &repo), 0);
+            if cold { store = Store::open(&db).unwrap(); }
+            assert_eq!(sync(&mut store, &home), 1);
+            assert_eq!(contents(&store, "session"), ["Worktree"]);
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    fn claude_msg(home: &Path, id: &str, text: &str) -> String {
+        serde_json::json!({"type":"user","cwd":home,"sessionId":id,"message":{"content":text}}).to_string()
+    }
+
+    #[test]
+    fn replay_preserves_repeated_parts_and_distinct_timestamps() {
+        let home = test_home("parts");
+        let mut store = Store::in_memory();
+        let log = home.join("claude.jsonl");
+        let turn = |id, ts| json!({"type":"assistant","cwd":home,"sessionId":id,"sentAtMs":ts,
+            "message":{"content":[{"type":"text","text":"same"},{"type":"text","text":"same"}]}});
+        for (ts, added) in [(10, 2), (10, 0), (20, 2), (20, 0)] {
+            fs::write(&log, format!("{}\n{}\n", turn("one", ts), turn("rem~s~one", ts))).unwrap();
+            store.conn().execute("DELETE FROM ingest_cursors", []).unwrap();
+            assert_eq!(ingest_local_claude(&mut store, &log), added);
+        }
+        let mut stmt = store.conn().prepare(
+            "SELECT ts,position,part,ordinal FROM transcript_events JOIN events ON event_id=id ORDER BY seq"
+        ).unwrap();
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap()
+            .collect::<rusqlite::Result<Vec<(i64,i64,i64,i64)>>>().unwrap();
+        assert_eq!(rows, [(10,0,0,0),(10,0,1,1),(20,0,0,0),(20,0,1,1)]);
+        assert_eq!(store.stats().unwrap().sessions, 1);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn jsonl_resume_boundary() {
+        let home = test_home("boundary");
+        let mut store = Store::in_memory();
+        let ctx = ProjectContext::resolve(Some(&home)).unwrap();
+        let sync = |s: &mut Store| sync_at(s, &ctx, &home, &home.join("absent")).unwrap();
+        let dir = home.join(".claude/projects").join(encode_claude_project_dir(&home));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("claude.jsonl");
+        let mut mtime = UNIX_EPOCH;
+        let mut write = |store: &mut Store, id: &str, turns: &[&str]| {
+            let lines: String = turns.iter().map(|text| claude_msg(&home, id, text) + "\n").collect();
+            fs::write(&path, lines).unwrap();
+            mtime += std::time::Duration::from_secs(1);
+            File::open(&path).unwrap().set_modified(mtime).unwrap();
+            sync(store);
+            store.load_all_cursors().unwrap()[path.to_str().unwrap()].seq
+        };
+        assert_eq!(write(&mut store, "c1", &["alpha", "bravo"]), 2);
+        // Longer replacement with a newline at the old offset and no Codex ID to compare.
+        assert_eq!(write(&mut store, "c2", &["ALPHA", "BRAVO", "third"]), 3);
+        assert_eq!(contents(&store, "c2"), ["ALPHA", "BRAVO", "third"]);
+        assert_eq!(write(&mut store, "c2", &["short"]), 1);
+        assert_eq!(contents(&store, "c2"), ["ALPHA", "BRAVO", "third", "short"]);
+        assert_eq!(write(&mut store, "c3", &["equal"]), 1);
+        assert_eq!(contents(&store, "c3"), ["equal"]);
+
+        // First grow the Codex header past the old offset, then shift the saved boundary.
+        let path = home.join(".codex/sessions/codex.jsonl");
+        let short = codex_meta("x1", &home);
+        let long = format!("{short}{}", " ".repeat(8192));
+        for (header, turns, expected) in [
+            (&short, &["t0"][..], 1),
+            (&long, &["t0", "t1"], 1),
+            (&long, &["t0-shifted", "t1-shifted", "t2"], 3),
+            (&short, &["t0-shifted", "t1-shifted", "t2"], 0),
+        ] {
+            let mut data = format!("{header}\n");
+            for text in turns {
+                data.push_str(&codex_msg("user", text));
+                data.push('\n');
+            }
+            fs::write(&path, data).unwrap();
+            assert_eq!(sync(&mut store).events_added, expected);
+        }
+        assert_eq!(contents(&store, "x1"), ["t0", "t1", "t0-shifted", "t1-shifted", "t2"]);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn jsonl_invalid_utf8_and_partial_tail() {
+        let home = test_home("utf8");
+        let mut store = Store::in_memory();
+        let dir = home.join(".claude/projects").join(encode_claude_project_dir(&home));
+        fs::create_dir_all(&dir).unwrap();
+        let claude = dir.join("claude.jsonl");
+        let codex = home.join(".codex/sessions/codex.jsonl");
+        for (id, path) in [("claude", &claude), ("codex", &codex)] {
+            let msg = |text| if id == "codex" { codex_msg("user", text) } else { claude_msg(&home, id, text) };
+            let mut f = File::create(path).unwrap();
+            if id == "codex" {
+                writeln!(f, "{}", codex_meta(id, &home)).unwrap();
+            }
+            writeln!(f, "{}", msg("one")).unwrap();
+            f.write_all(b"\xff\xfe\n{not-json}\n").unwrap();
+            write!(f, "{}\n{}", msg("two"), msg("three")).unwrap();
+        }
+        let sync = |s: &mut Store| sync_at(s, &ProjectContext::resolve(Some(&home)).unwrap(), &home, &home.join("absent")).unwrap();
+        assert_eq!(sync(&mut store).events_added, 4);
+        for path in [&claude, &codex] {
+            fs::OpenOptions::new().append(true).open(path).unwrap().write_all(b"\n").unwrap();
+        }
+        assert_eq!(sync(&mut store).events_added, 2);
+        for id in ["claude", "codex"] {
+            assert_eq!(contents(&store, id), ["one", "two", "three"]);
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn jsonl_io_error_retries() {
+        struct Failure;
+        impl Read for Failure {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("injected read failure"))
+            }
+        }
+        let mut reader = BufReader::new(b"first\npart".as_slice().chain(Failure));
+        let mut cursor = Cursor { mtime: 123, ..Cursor::default() };
+        let mut buf = Vec::new();
+        assert_eq!(next_line(&mut reader, &mut buf, &mut cursor), Some("first"));
+        assert_eq!(next_line(&mut reader, &mut buf, &mut cursor), None);
+        assert_eq!((cursor.offset, cursor.mtime), (6, 0));
+        let mut retry = &b"first\npartial\n"[cursor.offset as usize..];
+        assert_eq!(next_line(&mut retry, &mut buf, &mut cursor), Some("partial"));
+    }
+
+    #[test]
+    fn warm_sync_recovers_known_id_after_outage() {
+        let base = test_home("warm");
+        let codex_dir = base.join(".codex/sessions");
+        let mut store = Store::in_memory();
+        let state = base.join("statev2.sqlite");
+        store.conn().execute("INSERT INTO adopted_threads(thread_id,origin_root) VALUES ('side', '/elsewhere')", []).unwrap();
+        rusqlite::Connection::open(&state).unwrap().execute_batch(r#"
+            CREATE TABLE projection_projects (project_id, workspace_root);
+            CREATE TABLE orchestration_v2_projection_threads (thread_id, project_id, payload_json);
+            CREATE TABLE orchestration_v2_projection_messages (thread_id, role, created_at, payload_json);
+            CREATE TABLE orchestration_v2_projection_provider_threads (thread_id, payload_json);
+            INSERT INTO orchestration_v2_projection_provider_threads VALUES
+                ('side', '{"nativeThreadRef":{"nativeId":"two"}}'),
+                ('side', '{"nativeThreadRef":{"nativeId":"late"}}');
+        "#).unwrap();
+        fs::File::open(&state).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        for (id, root) in [("one", &*base), ("two", Path::new("/elsewhere")), ("other", Path::new("/other"))] {
+            let text = format!("{}\n{}\n", codex_meta(id, root), codex_msg("user", id));
+            fs::write(codex_dir.join(format!("rollout-{id}.jsonl")), text).unwrap();
+        }
+        let run = |s: &mut Store| sync_at(s, &ProjectContext::resolve(Some(&base)).unwrap(), &base, &state).unwrap();
+        assert_eq!(run(&mut store).events_added, 2);
+        let writes = store.conn().total_changes();
+        assert_eq!(run(&mut store).events_added, 0);
+        assert_eq!(store.conn().total_changes(), writes);
+        assert!(store.last_t3_sync.is_some());
+
+        // T3 already knew this ID before the file appeared. Keep the same store across the outage.
+        let backup = state.with_extension("bak");
+        fs::rename(&state, &backup).unwrap();
+        let meta = codex_meta("late", Path::new("/elsewhere"));
+        let msg = codex_msg("user", "Written during outage");
+        fs::write(codex_dir.join("custom.jsonl"), format!("{meta}\n{msg}\n")).unwrap();
+        assert_eq!(run(&mut store).events_added, 0);
+        fs::rename(backup, &state).unwrap();
+        assert_eq!(run(&mut store).events_added, 1);
+        assert_eq!(contents(&store, "late"), ["Written during outage"]);
+        assert_eq!(run(&mut store).events_added, 0);
+        fs::remove_dir_all(base).unwrap();
     }
 }

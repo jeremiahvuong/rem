@@ -1,4 +1,5 @@
 use crate::db::{
+    escape_manual_component, unescape_manual_component,
     exec_read_only_query, now_ms, open_existing_verified, open_read_only_verified, serialized_json_len,
     truncate_utf8, EventRecord, QueryResult, ReadOptions, Store, RESPONSE_BUDGET, RESPONSE_RESERVE,
 };
@@ -116,7 +117,7 @@ impl McpServer {
                 .unwrap_or(true),
         };
         if should_sync {
-            let _ = sync_project_transcripts(store, ctx);
+            sync_project_transcripts(store, ctx)?;
             self.last_sync = Some(Instant::now());
         }
         Ok((store, ctx))
@@ -192,8 +193,7 @@ impl TrackedRemote {
             self.store = open_existing_verified(ctx).ok().map(|s| (identity, s));
         }
         let Some((_, store)) = &mut self.store else { return };
-        let _ = sync_project_transcripts(store, ctx);
-        match remote.sync(store, pull) {
+        match sync_project_transcripts(store, ctx).and_then(|_| remote.sync(store, pull)) {
             Ok(stats) if stats.busy => {
                 self.retry_at = Some(Instant::now() + Duration::from_millis(500));
             }
@@ -347,14 +347,14 @@ pub fn run_mcp_server() -> Result<(), String> {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let caller = (name == "memory_search")
-                    .then(|| caller_session(&params))
-                    .flatten();
+                let caller = matches!(name, "memory_search" | "memory_append")
+                    .then(|| resolve_caller(&params))
+                    .unwrap_or_default();
                 let result = server
                     .as_mut()
                     .map_err(|e| e.clone())
                     .and_then(|s| {
-                        let payload = dispatch_tool(s, name, &args, caller.as_deref())?;
+                        let payload = dispatch_tool(s, name, &args, &caller)?;
                         // A read-only SQL request must never open a writer or run a migration.
                         match name {
                             "memory_query" => {}
@@ -495,7 +495,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "memory_append",
-            "description": "Append an explicit handoff, decision, or note to project memory (never overwrites).",
+            "description": "Append a handoff, decision, or note in a dedicated manual session. Read the returned session_id for notes alone or thread_id to include the transcript.",
             "annotations": { "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
@@ -503,7 +503,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "content": { "type": "string" },
                     "role": { "type": "string", "enum": ["handoff", "decision", "note"], "default": "handoff" },
-                    "session_id": { "type": "string" },
+                    "session_id": { "type": "string", "description": "Provider or custom session to associate with the note, or a returned manual session ID to reuse." },
                     "thread_id": { "type": "string" },
                     "agent": { "type": "string", "default": "agent" },
                     "title": { "type": "string" },
@@ -515,22 +515,126 @@ fn tool_definitions() -> Value {
     ])
 }
 
+#[derive(Default)]
+struct CallerIdentity {
+    session_id: Option<String>,
+    thread_id: Option<String>,
+}
+
 /// Resolve per call: a long-lived server can span a /clear or provider handoff.
-fn caller_session(params: &Value) -> Option<String> {
-    // Codex's native thread ID is the session ID in its rollout.
+fn resolve_caller(params: &Value) -> CallerIdentity {
+    // Codex's native thread ID is the session ID in its rollout (shared server: per-call only).
     if let Some(id) = params["_meta"]["threadId"]
         .as_str()
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
-        return Some(id.to_owned());
+        return CallerIdentity {
+            session_id: Some(id.to_owned()),
+            thread_id: None,
+        };
     }
-    let env_id = |key| env::var(key).ok().filter(|s| !s.trim().is_empty());
+    let env_id = |key| {
+        env::var(key)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let thread_id = env_id("T3CODE_THREAD_ID");
     if let Some(id) = env_id("CLAUDE_CODE_SESSION_ID") {
-        return claude_live_session().or(Some(id));
+        return CallerIdentity {
+            session_id: claude_live_session().or(Some(id)),
+            thread_id,
+        };
     }
-    let thread = env_id("T3CODE_THREAD_ID")?;
-    let home = PathBuf::from(env::var_os("HOME")?);
-    crate::t3::active_session(&crate::t3::state_db_path(&home), &thread)
+    let session_id = thread_id.as_deref().and_then(|thread| {
+        let home = PathBuf::from(env::var_os("HOME")?);
+        crate::t3::active_session(&crate::t3::state_db_path(&home), thread)
+    });
+    CallerIdentity {
+        session_id,
+        thread_id,
+    }
+}
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+enum CanonicalManualId {
+    Session(String),
+    Thread(String),
+    Daily,
+}
+
+fn parse_canonical_manual_id(s: &str) -> Option<CanonicalManualId> {
+    // A writable copy of a peer's manual session uses the same canonical base.
+    let s = crate::db::native_session_id(s);
+    if let Some(rest) = s.strip_prefix("rem~s~") {
+        return unescape_manual_component(rest).map(CanonicalManualId::Session);
+    }
+    if let Some(rest) = s.strip_prefix("rem~t~") {
+        return unescape_manual_component(rest).map(CanonicalManualId::Thread);
+    }
+    if let Some(rest) = s.strip_prefix("rem~d~") {
+        let (day, branch) = rest.split_once('~')?;
+        let parsed: i64 = day.parse().ok()?;
+        if parsed.to_string() != day {
+            return None;
+        }
+        unescape_manual_component(branch)?;
+        return Some(CanonicalManualId::Daily);
+    }
+    None
+}
+
+struct ManualTarget {
+    session_id: String,
+    parent: Option<String>,
+    fallback: Option<String>,
+}
+
+fn resolve_manual_target(
+    arg_sid: Option<&str>, thread: Option<&str>, caller: &CallerIdentity,
+    branch: Option<&str>, day: i64,
+) -> Result<ManualTarget, String> {
+    // An explicit thread without a session targets the thread's notes directly.
+    let caller_sid = caller.session_id.as_deref().filter(|_| thread.is_none());
+    if let Some(id) = arg_sid.or(caller_sid) {
+        let (session_id, parent) = match arg_sid.and_then(parse_canonical_manual_id) {
+            Some(CanonicalManualId::Thread(owner)) => {
+                if let Some(other) = thread.filter(|t| *t != owner) {
+                    return Err(format!(
+                        "manual session '{id}' belongs to thread '{owner}', refusing to reassign to '{other}'"
+                    ));
+                }
+                return Ok(ManualTarget { session_id: id.into(), parent: None, fallback: Some(owner) });
+            }
+            Some(CanonicalManualId::Daily) => {
+                return Ok(ManualTarget { session_id: id.into(), parent: None, fallback: None });
+            }
+            Some(CanonicalManualId::Session(parent)) => (id.to_owned(), parent),
+            None => (format!("rem~s~{}", escape_manual_component(id)), id.to_owned()),
+        };
+        let fallback = caller.thread_id.clone().filter(|_| caller_sid == Some(parent.as_str()));
+        return Ok(ManualTarget { session_id, parent: Some(parent), fallback });
+    }
+    if let Some(owner) = thread.or(caller.thread_id.as_deref()) {
+        return Ok(ManualTarget {
+            session_id: format!("rem~t~{}", escape_manual_component(owner)),
+            parent: None,
+            fallback: Some(owner.to_owned()),
+        });
+    }
+    let branch = branch.filter(|s| !s.trim().is_empty()).unwrap_or("local");
+    Ok(ManualTarget {
+        session_id: format!("rem~d~{day}~{}", escape_manual_component(branch)),
+        parent: None,
+        fallback: None,
+    })
 }
 
 #[cfg(unix)]
@@ -554,7 +658,7 @@ fn dispatch_tool(
     server: &mut McpServer,
     name: &str,
     args: &Value,
-    caller: Option<&str>,
+    caller: &CallerIdentity,
 ) -> Result<String, String> {
     server.validate_project_dir(args)?;
     let sync_mode = match args.get("sync").and_then(Value::as_bool) {
@@ -583,6 +687,7 @@ fn dispatch_tool(
             serde_json::to_string(&out).map_err(|e| e.to_string())
         }
         "memory_search" => {
+            let caller = caller.session_id.as_deref();
             let query = args
                 .get("query")
                 .and_then(Value::as_str)
@@ -690,23 +795,20 @@ fn dispatch_tool(
                 .ok_or("missing required argument: content")?;
             let (store, ctx) = server.open_store(SyncMode::Skip)?;
             ctx.refresh_git_head();
-            let role = args
-                .get("role")
-                .and_then(Value::as_str)
-                .unwrap_or("handoff");
-            let agent = args.get("agent").and_then(Value::as_str).unwrap_or("agent");
-            let title = args.get("title").and_then(Value::as_str);
+            let role = opt_str(args, "role").unwrap_or("handoff");
+            let agent = opt_str(args, "agent").unwrap_or("agent");
+            let title = opt_str(args, "title");
+            let arg_sid = opt_str(args, "session_id");
+            let arg_thread = opt_str(args, "thread_id");
             let ts = now_ms();
-            // Serialize ownership and append with incoming peer imports.
-            let tx = rusqlite::Transaction::new_unchecked(
-                store.conn(), rusqlite::TransactionBehavior::Immediate,
-            ).map_err(|e| format!("failed to begin append: {e}"))?;
-            let (session_id, inherited) = store.append_target(
-                args.get("session_id").and_then(Value::as_str),
-                ctx.branch.as_deref().unwrap_or("local"),
-                ts / 86_400_000,
+            let day_bucket = ts / 86_400_000;
+            let target = resolve_manual_target(
+                arg_sid,
+                arg_thread,
+                caller,
+                ctx.branch.as_deref(),
+                day_bucket,
             )?;
-            let thread_id = args.get("thread_id").and_then(Value::as_str).or(inherited.as_deref());
 
             let files_joined = args
                 .get("files_touched")
@@ -719,34 +821,31 @@ fn dispatch_tool(
                 })
                 .filter(|s| !s.is_empty());
 
-            store.upsert_session(
-                &session_id,
-                thread_id,
+            let (session_id, seq, resolved_thread_id) = store.append_manual_event(
+                &target.session_id,
+                target.parent.as_deref(),
+                arg_thread,
+                target.fallback.as_deref(),
                 agent,
                 ctx.branch.as_deref(),
                 ctx.git_sha.as_deref(),
                 ts,
                 title,
-                title.is_some(),
-            )?;
-            let seq = store.append_event(
-                &session_id,
-                None,
-                ts,
                 role,
-                None,
                 content,
                 files_joined.as_deref(),
             )?;
-            tx.commit().map_err(|e| format!("failed to commit append: {e}"))?;
 
-            let out = json!({
+            let mut out = json!({
                 "ok": true,
                 "db_path": ctx.db_path,
                 "session_id": session_id,
                 "seq": seq,
                 "role": role
             });
+            if let Some(tid) = resolved_thread_id {
+                out["thread_id"] = json!(tid);
+            }
             serde_json::to_string(&out).map_err(|e| e.to_string())
         }
         other => Err(format!("unknown tool: {other}")),
@@ -761,7 +860,7 @@ mod tests {
     fn codex_metadata_identifies_each_caller_on_a_shared_server() {
         for id in ["first", "second"] {
             let params = json!({"_meta": {"threadId": id}, "arguments": {"thread_id": "other"}});
-            assert_eq!(caller_session(&params).as_deref(), Some(id));
+            assert_eq!(resolve_caller(&params).session_id.as_deref(), Some(id));
         }
     }
 
@@ -789,7 +888,8 @@ mod tests {
         fn raw(&mut self, name: &str, mut args: Value, caller: Option<&str>) -> Result<String, String> {
             args["project_dir"] = json!(self.dir);
             args["sync"] = json!(false);
-            let text = dispatch_tool(&mut self.server, name, &args, caller)?;
+            let caller = CallerIdentity { session_id: caller.map(String::from), thread_id: None };
+            let text = dispatch_tool(&mut self.server, name, &args, &caller)?;
             // Check the actual serialized payload and the prefixes used to suppress self-echoes.
             let prefix = match name {
                 "memory_read" => "{\"db_path\":",
@@ -1115,7 +1215,7 @@ mod tests {
         for tool in tool_definitions().as_array().unwrap() {
             let name = tool["name"].as_str().unwrap();
             let err =
-                dispatch_tool(&mut server, name, &json!({"project_dir":base}), None).unwrap_err();
+                dispatch_tool(&mut server, name, &json!({"project_dir":base}), &CallerIdentity::default()).unwrap_err();
             assert!(err.contains("outside the server project"), "{name}: {err}");
         }
         for bad in [
@@ -1166,7 +1266,7 @@ mod tests {
         db.execute_batch("PRAGMA user_version = 3").unwrap();
         let mut server = McpServer::new(ctx);
         let args = json!({"sql":"SELECT 1 AS n","sync":true});
-        let out = dispatch_tool(&mut server, "memory_query", &args, None).unwrap();
+        let out = dispatch_tool(&mut server, "memory_query", &args, &CallerIdentity::default()).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&out).unwrap()["rows"][0]["n"],
             1
@@ -1189,55 +1289,47 @@ mod tests {
     }
 
     #[test]
-    fn memory_append_avoids_remote_session_seq_collision() {
-        let dir = env::temp_dir().join(format!("rem-mcp-append-{}", now_ms()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open(&dir.join("rem.db")).unwrap();
-        store.conn().execute_batch(
+    fn memory_append_uses_writable_manual_ids_and_pins_confirmed_owners() {
+        let mut p = TestProject::new("append");
+        p.store().conn().execute_batch(
             "INSERT INTO sessions (session_id, thread_id, agent, started_at, updated_at, machine_id)
-             VALUES ('remote-sess', 'shared-thread', 'claude-code', 1000, 1000, 'other-machine-xyz');
+             VALUES ('remote-sess', 'shared-thread', 'claude-code', 1000, 1000, 'peer'),
+                    ('rem~s~remote-sess', 'peer-thread', 'agent', 1000, 1000, 'peer');
              INSERT INTO events (session_id, seq, ts, role, content, is_remote)
              VALUES ('remote-sess', 0, 1001, 'assistant', 'from peer', 1);"
         ).unwrap();
-
-        let mut ctx = ProjectContext::resolve(Some(&dir)).unwrap();
-        ctx.db_path = dir.join("rem.db");
-        let mut server = McpServer::new(ctx);
-        server.store = Some(store);
-        let dir_s = dir.to_string_lossy().to_string();
-
-        // Targeting a remote-owned session redirects to `<sid>:append:<short_id>` and inherits thread_id.
-        let res: Value = serde_json::from_str(
-            &dispatch_tool(
-                &mut server,
-                "memory_append",
-                &json!({
-                    "project_dir": dir_s,
-                    "session_id": "remote-sess",
-                    "role": "decision",
-                    "content": "local follow-up decision"
-                }),
-                None,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        let written_sid = res["session_id"].as_str().unwrap();
-        assert!(written_sid.starts_with("remote-sess:append:"), "got {written_sid}");
-
-        // Thread read chronologically stitches both the peer's turn and our appended decision.
-        let page: Value = serde_json::from_str(
-            &dispatch_tool(
-                &mut server,
-                "memory_read",
-                &json!({"project_dir": dir_s, "sync": false, "thread_id": "shared-thread"}),
-                None,
-            )
-            .unwrap(),
-        )
-        .unwrap();
+        let note = p.call("memory_append", json!({"session_id":"remote-sess", "content":"follow-up"}));
+        let sid = note["session_id"].as_str().unwrap();
+        assert!(sid.starts_with("rem~s~remote-sess:local:"));
+        assert_eq!(note["thread_id"], "shared-thread");
+        let page = p.call("memory_read", json!({"thread_id":"shared-thread"}));
         assert_eq!(page["events"].as_array().unwrap().len(), 2);
+        let confirm = p.call("memory_append", json!({"session_id":sid, "thread_id":"shared-thread","content":"pin"}));
+        assert_eq!(confirm["session_id"], sid);
+        assert_eq!(confirm["seq"], 1);
+        p.store().upsert_session("remote-sess", Some("corrected"), "codex", None, None, 2, None, false).unwrap();
+        let err = p.raw("memory_append", json!({"session_id":sid,"thread_id":"corrected","content":"conflict"}), None).unwrap_err();
+        assert!(err.contains("refusing to reassign"));
+        let page = p.call("memory_read", json!({"session_id":sid}));
+        assert_eq!(page["events"].as_array().unwrap().len(), 2);
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn manual_ids_round_trip_and_reject_conflicting_threads() {
+        let mut p = TestProject::new("note-ids");
+        for (args, prefix) in [
+            (json!({"content":"a","session_id":"id:%~"}), "rem~s~id%3A%25%7E"),
+            (json!({"content":"b","thread_id":"mcp:launch:abc%1~2"}), "rem~t~mcp%3Alaunch%3Aabc%251%7E2"),
+            (json!({"content":"c"}), "rem~d~"),
+        ] {
+            let note = p.call("memory_append", args);
+            let sid = note["session_id"].as_str().unwrap();
+            assert!(sid.starts_with(prefix));
+            let next = p.call("memory_append", json!({"content":"again","session_id":sid}));
+            assert_eq!(next["session_id"], sid);
+            assert_eq!(next["seq"], 1);
+        }
+        let bad = json!({"session_id":"rem~t~fresh", "thread_id":"other", "content":"bad"});
+        assert!(p.raw("memory_append", bad, None).unwrap_err().contains("refusing to reassign"));
     }
 }

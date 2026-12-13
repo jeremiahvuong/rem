@@ -3,3 +3,5 @@
 *.db
 *.db-wal
 *.db-shm
+*.db.hints
+*.db.hints.*.tmp

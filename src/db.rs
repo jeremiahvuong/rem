@@ -1030,21 +1030,21 @@ impl QuoteState {
             i += nl + 1;
         }
         while i < slice.len() {
-            if self.stack[..self.top].iter().any(|&(sq, _, _)| sq == b'\'') {
-                if slice[i..].starts_with(b"'\\''") {
-                    i += 4;
+            let in_single_outer = self.stack[..self.top].iter().any(|&(sq, _, _)| sq == b'\'');
+            let slashes = slice[i..].iter().take_while(|&&b| b == b'\\').count();
+            let qpos = i + slashes;
+            if in_single_outer && slashes % 2 == 0 {
+                if slice[qpos..].starts_with(b"'\\''") {
+                    i = qpos + 4;
                     continue;
                 }
-                if slice[i..].starts_with(br#"'"'"'"#) {
-                    i += 5;
+                if slice[qpos..].starts_with(br#"'"'"'"#) {
+                    i = qpos + 5;
                     continue;
                 }
             }
-            let slashes = slice[i..].iter().take_while(|&&b| b == b'\\').count();
-            let qpos = i + slashes;
             if let Some(&q @ (b'"' | b'\'')) = slice.get(qpos) {
-                let in_single = self.stack[..self.top].iter().any(|&(sq, _, _)| sq == b'\'');
-                let w = if in_single
+                let w = if in_single_outer
                     && q == b'"'
                     && slashes % 4 == 2
                     && !(qpos + 1 < slice.len() && closes_literal(slice, qpos + 1))
@@ -1122,7 +1122,7 @@ fn armor_metadata_end(
                 if depth.is_some_and(|d| d > 0) {
                     return clipped.or(soft_clipped).unwrap_or(pos);
                 }
-                if let Some(c) = clipped {
+                if let Some(c) = clipped.or(soft_clipped) {
                     let line = skip_line_numbers(s, next);
                     let continues = s[line..].starts_with(b"MII")
                         || scan(s, line, base64_byte) - line >= 16
@@ -1140,8 +1140,9 @@ fn armor_metadata_end(
                     let start = pos + slashes - d;
                     let line = skip_line_numbers(s, next);
                     let body = s[line..].starts_with(b"MII") || scan(s, line, base64_byte) - line >= 16;
-                    if let Some(c) = clipped {
-                        if open.is_some_and(|(oq, _, _, wrapped)| oq == b'"' && !wrapped && line == next)
+                    if let Some(c) = clipped.or(soft_clipped) {
+                        if (clipped.is_some()
+                            && open.is_some_and(|(oq, _, _, wrapped)| oq == b'"' && !wrapped && line == next))
                             || (!body && !armor_header(&s[line..]))
                         {
                             return c;
@@ -1163,7 +1164,7 @@ fn armor_metadata_end(
                     let continues = s[line..].starts_with(b"MII")
                         || scan(s, line, base64_byte) - line >= 16
                         || armor_header(&s[line..]);
-                    if clipped.is_none() || continues {
+                    if (clipped.is_none() && soft_clipped.is_none()) || continues {
                         newline = Some((w, pos + slashes - w));
                     }
                 }
@@ -1178,8 +1179,8 @@ fn armor_metadata_end(
                     continue;
                 }
                 // Inside opposite-quote repr (`'{"key": "..."}'` or `"'...'"`), doubled `\\"` / `\\'`
-                // (slashes % 4 == 2) is an escaped inner quote unless depth=1 already rules out repr.
-                let ambiguous_py = wrapped && b == oq && slashes % 4 == 2 && depth != Some(1);
+                // (slashes % 4 == 2) may be an escaped inner quote; defer until a newline or close resolves it.
+                let ambiguous_py = wrapped && b == oq && slashes % 4 == 2;
                 let outer_w = (!ambiguous_py)
                     .then(|| next_unescaped_byte(s, next))
                     .flatten()
@@ -1214,6 +1215,9 @@ fn armor_metadata_end(
                                     next_unescaped_byte(s, sib),
                                     None | Some((b'"' | b'\'' | b'{' | b'[' | b'-', _))
                                 ) || s.get(sib).is_some_and(u8::is_ascii_digit)
+                                    || s[sib..].starts_with(b"true")
+                                    || s[sib..].starts_with(b"false")
+                                    || s[sib..].starts_with(b"null")
                             }
                             _ => false,
                         };
@@ -1447,10 +1451,16 @@ pub(crate) fn redact_secrets(input: &str) -> Cow<'_, str> {
         let start_i = i;
         i += end;
         if start == 0 {
-            if bytes[start_i..i].iter().any(|&c| matches!(c, b'\n' | b'\r')) {
-                quote_state.top = 0;
-            } else if end > raw_end {
+            if end > raw_end {
                 quote_state.top = quote_state.top.saturating_sub(1);
+            } else if bytes[start_i..i].iter().any(|&c| matches!(c, b'\n' | b'\r')) {
+                // Keep an enclosing quote if it closes right after the PEM (e.g. `KEY="...\n..."`).
+                let closes_here = quote_state
+                    .current()
+                    .is_some_and(|(oq, ow, _, _)| ow == 1 && bytes.get(i) == Some(&oq));
+                if !closes_here {
+                    quote_state.top = 0;
+                }
             }
             quote_state.pos = i;
         }
@@ -2218,17 +2228,48 @@ mod tests {
                     format!("curl -d '{{\"k\": \"{pgp}{sep}Comment: end\\\\\", \"next\": \"keep\"}}'"),
                     format!("curl -d '{{\"k\": \"{PEM_MARKER}\", \"next\": \"keep\"}}'"),
                 ),
+                (
+                    format!("curl -d '{{\"k\": \"{pgp}{sep}Comment: end\\\\\", \"next\": 1}}'\necho done"),
+                    format!("curl -d '{{\"k\": \"{PEM_MARKER}\", \"next\": 1}}'\necho done"),
+                ),
+                (
+                    format!("curl -d '{{\"k\": \"{pgp}{sep}Comment: end\\\\\"}}' https://example.com\necho done"),
+                    format!("curl -d '{{\"k\": \"{PEM_MARKER}\"}}' https://example.com\necho done"),
+                ),
+                (
+                    format!("curl -d '{{\"k\": \"{pgp}{sep}Comment: end\\\\\", \"next\": \"line1\\nline2\"}}'"),
+                    format!("curl -d '{{\"k\": \"{PEM_MARKER}\", \"next\": \"line1\\nline2\"}}'"),
+                ),
             ];
             for (input, expected) in cases {
                 assert_eq!(redact_secrets(&input), expected, "sep={sep:?} input={input}");
             }
         }
-        // Quote state stays synced after multiline PEMs and split-literal joins on the same line.
+        // Python repr dict with 1-slash `\n` and 2-slash `\\"` inside Comment must never leak body.
+        for comment in [r#"a\\", b"#, r#"Use \\"gpg\\", ok"#, r#"a\\", 2025, prod"#, r#"a\\", "b""#, r#"a\\"}"#] {
+            let repr_dict = format!(
+                "'{{ \"k\": \"{pgp}\\nComment: {comment}\\n\\nlQOYBFkeyfixture1234567890ABCDEFGH\\n-----END PGP PRIVATE KEY BLOCK-----\"}}'"
+            );
+            assert_eq!(redact_secrets(&repr_dict), "'{ \"k\": \"[PRIVATE KEY REDACTED]\"}'", "repr {comment}");
+        }
+        // Quote state stays synced after multiline PEMs (both unclosed prose and properly closed) and split joins.
         assert_eq!(
             redact_secrets(&format!(
                 "Say \"hi: -----BEGIN PRIVATE KEY-----\nMIIE123456789012\n-----END PRIVATE KEY----- {{\"k\": \"{pgp} Comment: test\", \"next\": \"keep\"}}"
             )),
             "Say \"hi: [PRIVATE KEY REDACTED] {\"k\": \"[PRIVATE KEY REDACTED]\", \"next\": \"keep\"}"
+        );
+        assert_eq!(
+            redact_secrets(&format!(
+                "KEY=\"-----BEGIN PRIVATE KEY-----\nMIIE123456789012\n-----END PRIVATE KEY-----\"; {{\"k\": \"{pgp} Comment: test\", \"next\": \"keep\"}}"
+            )),
+            "KEY=\"[PRIVATE KEY REDACTED]\"; {\"k\": \"[PRIVATE KEY REDACTED]\", \"next\": \"keep\"}"
+        );
+        assert_eq!(
+            redact_secrets(&format!(
+                "(\"-----BEGIN RSA PRIVATE KEY-----\\n\"\n \"MIIEpAIBAAKCAQEA1234\\n\"\n \"QkJC==\"); {{\"k\": \"{pgp} Comment: test\", \"next\": \"keep\"}}"
+            )),
+            "(\"[PRIVATE KEY REDACTED]\"); {\"k\": \"[PRIVATE KEY REDACTED]\", \"next\": \"keep\"}"
         );
         assert_eq!(
             redact_secrets(&format!(

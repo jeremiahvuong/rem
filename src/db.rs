@@ -1103,6 +1103,7 @@ fn armor_metadata_end(
     let mut newline = None::<(usize, usize)>;
     let mut clipped = None;
     let mut soft_clipped = None;
+    let mut no_cont_until = 0;
     while pos < s.len() && !s[pos..].starts_with(PEM_BEGIN) {
         if s[pos..].starts_with(b"'\\''") {
             pos += 4;
@@ -1143,7 +1144,10 @@ fn armor_metadata_end(
                     if let Some(c) = clipped.or(soft_clipped) {
                         if (clipped.is_some()
                             && open.is_some_and(|(oq, _, _, wrapped)| oq == b'"' && !wrapped && line == next))
-                            || (!body && !armor_header(&s[line..]))
+                            || (!body
+                                && !armor_header(&s[line..])
+                                && (clipped.is_some()
+                                    || !matches!(next_unescaped_byte(s, line), Some((b'"' | b'\'', _)))))
                         {
                             return c;
                         }
@@ -1160,12 +1164,18 @@ fn armor_metadata_end(
                 Some(d) if w < d => return clipped.or(soft_clipped).unwrap_or(pos + slashes - w),
                 Some(_) => {}
                 None if newline.is_none_or(|(nw, _)| w < nw) => {
+                    if (clipped.is_some() || soft_clipped.is_some()) && next < no_cont_until {
+                        pos = next;
+                        continue;
+                    }
                     let line = pem_line_start(s, next).0;
                     let continues = s[line..].starts_with(b"MII")
                         || scan(s, line, base64_byte) - line >= 16
                         || armor_header(&s[line..]);
                     if (clipped.is_none() && soft_clipped.is_none()) || continues {
                         newline = Some((w, pos + slashes - w));
+                    } else {
+                        no_cont_until = line;
                     }
                 }
                 None => {}
@@ -1454,10 +1464,27 @@ pub(crate) fn redact_secrets(input: &str) -> Cow<'_, str> {
             if end > raw_end {
                 quote_state.top = quote_state.top.saturating_sub(1);
             } else if bytes[start_i..i].iter().any(|&c| matches!(c, b'\n' | b'\r')) {
-                // Keep an enclosing quote if it closes right after the PEM (e.g. `KEY="...\n..."`).
-                let closes_here = quote_state
-                    .current()
-                    .is_some_and(|(oq, ow, _, _)| ow == 1 && bytes.get(i) == Some(&oq));
+                // Keep an enclosing quote if it closes right after the PEM (allowing trailing
+                // horizontal spaces or escaped newlines before the closing quote).
+                let closes_here = quote_state.current().is_some_and(|(oq, ow, _, _)| {
+                    if ow != 1 {
+                        return false;
+                    }
+                    let mut p = i;
+                    while p < bytes.len() {
+                        if horizontal(bytes[p]) {
+                            p += 1;
+                        } else if bytes[p] == b'\\' {
+                            match next_unescaped_byte(bytes, p) {
+                                Some((b, next)) if b.is_ascii_whitespace() => p = next,
+                                _ => break,
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    bytes.get(p) == Some(&oq) && bytes.get(p + 1).is_none_or(|&c| !is_word_byte(c))
+                });
                 if !closes_here {
                     quote_state.top = 0;
                 }
@@ -2267,9 +2294,44 @@ mod tests {
         );
         assert_eq!(
             redact_secrets(&format!(
+                "KEY=\"-----BEGIN PRIVATE KEY-----\nMIIE123456789012\n-----END PRIVATE KEY----- \"; {{\"k\": \"{pgp} Comment: test\", \"next\": \"keep\"}}"
+            )),
+            "KEY=\"[PRIVATE KEY REDACTED] \"; {\"k\": \"[PRIVATE KEY REDACTED]\", \"next\": \"keep\"}"
+        );
+        assert_eq!(
+            redact_secrets(&format!(
                 "(\"-----BEGIN RSA PRIVATE KEY-----\\n\"\n \"MIIEpAIBAAKCAQEA1234\\n\"\n \"QkJC==\"); {{\"k\": \"{pgp} Comment: test\", \"next\": \"keep\"}}"
             )),
             "(\"[PRIVATE KEY REDACTED]\"); {\"k\": \"[PRIVATE KEY REDACTED]\", \"next\": \"keep\"}"
+        );
+        assert_eq!(
+            redact_secrets(&format!(
+                "(\"-----BEGIN RSA PRIVATE KEY-----\\n\"\n \"MIIEpAIBAAKCAQEA1234\\n\"\n \"QkJC==\\n\"); {{\"k\": \"{pgp} Comment: test\", \"next\": \"keep\"}}"
+            )),
+            "(\"[PRIVATE KEY REDACTED]\\n\"); {\"k\": \"[PRIVATE KEY REDACTED]\", \"next\": \"keep\"}"
+        );
+        assert_eq!(
+            redact_secrets(&format!(
+                "(\"-----BEGIN PRIVATE KEY-----\\n\"\n \"MIIE123456789012\\n\"\n \"-----END PRIVATE KEY-----\\n\"); {{\"k\": \"{pgp} Comment: test\", \"next\": \"keep\"}}"
+            )),
+            "(\"[PRIVATE KEY REDACTED]\\n\"); {\"k\": \"[PRIVATE KEY REDACTED]\", \"next\": \"keep\"}"
+        );
+        // Unescaped inner quote in a split literal must not leak the subsequent key body.
+        assert_eq!(
+            redact_secrets(&format!(
+                "k = (\n    \"{pgp}\\n\"\n    \"Comment: say \"hi\": ok\\n\"\n    \"\\n\"\n    \"lQOYBFkeyfixture1234567890ABCDEFGH\\n\"\n    \"-----END PGP PRIVATE KEY BLOCK-----\"\n); KEEP1"
+            )),
+            "k = (\n    \"[PRIVATE KEY REDACTED]\"\n); KEEP1"
+        );
+        // Escaped-newline floods after clipped/soft-clipped headers stay linear and preserve tail.
+        let nl_flood = "\\n".repeat(4000);
+        assert_eq!(
+            redact_secrets(&format!("echo \"{pgp} Comment: test\", \"{nl_flood}!\"")),
+            format!("echo \"{PEM_MARKER}\", \"{nl_flood}!\"")
+        );
+        assert_eq!(
+            redact_secrets(&format!("curl -d '{{\"k\": \"{pgp} Comment: end\\\\\", \"x\": \"{nl_flood}!\"}}'")),
+            format!("curl -d '{{\"k\": \"{PEM_MARKER}\", \"x\": \"{nl_flood}!\"}}'")
         );
         assert_eq!(
             redact_secrets(&format!(

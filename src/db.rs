@@ -1062,15 +1062,42 @@ impl QuoteState {
                 let apostrophe = q == b'\''
                     && slashes == 0
                     && qpos > 0
-                    && is_word_byte(slice[qpos - 1])
-                    && slice.get(qpos + 1).is_some_and(|&c| is_word_byte(c));
+                    && slice[qpos - 1].is_ascii_alphabetic()
+                    && {
+                        let prev2 = qpos.checked_sub(2).map(|k| slice[k]);
+                        let prev3 = qpos.checked_sub(3).map(|k| slice[k]);
+                        let a = slice[qpos - 1].to_ascii_lowercase();
+                        let is_lit_prefix = if prev2.is_none_or(|c| !is_word_byte(c)) {
+                            matches!(a, b'b' | b'r' | b'f' | b'u' | b'e' | b'n' | b'x')
+                        } else if prev3.is_none_or(|c| !is_word_byte(c)) {
+                            matches!(
+                                [prev2.unwrap().to_ascii_lowercase(), a],
+                                [b'r', b'b'] | [b'b', b'r'] | [b'r', b'f'] | [b'f', b'r']
+                            )
+                        } else {
+                            false
+                        };
+                        let after = &slice[qpos + 1..];
+                        let sfx_ok = matches!(
+                            after.first().map(u8::to_ascii_lowercase),
+                            Some(b's' | b't' | b'm' | b'd') if after.get(1).is_none_or(|&c| !is_word_byte(c))
+                        ) || matches!(
+                            after.get(..2).map(|p| [p[0].to_ascii_lowercase(), p[1].to_ascii_lowercase()]),
+                            Some([b'v', b'e'] | [b'r', b'e'] | [b'l', b'l'])
+                                if after.get(2).is_none_or(|&c| !is_word_byte(c))
+                        );
+                        !is_lit_prefix && sfx_ok
+                    };
+                if apostrophe && (self.top == 0 || self.stack[self.top - 1].0 != b'\'') {
+                    i = qpos + 1;
+                    continue;
+                }
                 if let Some(pos) = self.stack[..self.top]
                     .iter()
                     .rposition(|&(sq, sw, _)| sq == q && sw == w)
                 {
                     self.top = pos;
-                } else if !apostrophe
-                    && self.top < self.stack.len()
+                } else if self.top < self.stack.len()
                     && (self.top == 0
                         || q == b'\''
                         || self.stack[self.top - 1].0 == b'\''
@@ -1123,6 +1150,9 @@ impl QuoteState {
         multiline: Option<(u8, usize)>,
         allow_space: bool,
     ) -> bool {
+        if !matches!(b, b'"' | b'\'') {
+            return false;
+        }
         if self.top == 0 {
             return multiline.is_some_and(|(oq, ow)| b == oq && width == ow);
         }
@@ -1131,6 +1161,9 @@ impl QuoteState {
             && (width == inner.1 || (inner.0 == b'"' && width < inner.1 && closes_literal(s, next)))
         {
             return true;
+        }
+        if !self.stack[..self.top - 1].iter().any(|&(sq, _, _)| sq == b) {
+            return false;
         }
         let after_ws = scan(s, next, horizontal);
         let outer_close = closes_literal(s, next)
@@ -1176,6 +1209,29 @@ fn pem_continuation(s: &[u8], line: usize) -> (bool, bool) {
     (n >= 16, n >= 16 && has_sym_or_digit)
 }
 
+fn is_closing_delim(s: &[u8], pos: usize) -> bool {
+    match next_unescaped_byte(s, pos) {
+        Some((b';' | b',' | b')' | b'}' | b']', _)) => true,
+        Some((b'`', np)) => s
+            .get(np)
+            .is_none_or(|&c| !is_word_byte(c) && !matches!(c, b'/' | b'$' | b'(')),
+        Some((b'<', np)) => next_unescaped_byte(s, np).is_some_and(|(sl, after_sl)| {
+            sl == b'/' && {
+                let tag = scan(s, after_sl, |c| {
+                    c.is_ascii_alphanumeric() || matches!(c, b':' | b'_' | b'.' | b'-')
+                });
+                let ws = scan(s, tag, |c| c.is_ascii_whitespace());
+                let close = match next_unescaped_byte(s, ws) {
+                    Some((b'/', after_s)) => after_s,
+                    _ => ws,
+                };
+                next_unescaped_byte(s, close).is_some_and(|(gt, _)| gt == b'>')
+            }
+        }),
+        _ => false,
+    }
+}
+
 fn is_pad_terminator(
     s: &[u8],
     p: usize,
@@ -1186,6 +1242,7 @@ fn is_pad_terminator(
     if s[p..].starts_with(b"...")
         || s[p..].starts_with("…".as_bytes())
         || skip_html_break(s, p).is_some()
+        || is_closing_delim(s, p)
     {
         return true;
     }
@@ -1193,24 +1250,7 @@ fn is_pad_terminator(
         None => true,
         Some((b, np)) => {
             horizontal(b)
-                || matches!(b, b'\n' | b'\r' | b';' | b',' | b')' | b'}' | b']')
-                || (b == b'`'
-                    && s.get(np)
-                        .is_none_or(|&c| !is_word_byte(c) && !matches!(c, b'/' | b'$' | b'(')))
-                || (b == b'<'
-                    && next_unescaped_byte(s, np).is_some_and(|(sl, after_sl)| {
-                        sl == b'/' && {
-                            let tag = scan(s, after_sl, |c| {
-                                c.is_ascii_alphanumeric() || matches!(c, b':' | b'_' | b'.' | b'-')
-                            });
-                            let ws = scan(s, tag, |c| c.is_ascii_whitespace());
-                            let close = match next_unescaped_byte(s, ws) {
-                                Some((b'/', after_s)) => after_s,
-                                _ => ws,
-                            };
-                            next_unescaped_byte(s, close).is_some_and(|(gt, _)| gt == b'>')
-                        }
-                    }))
+                || matches!(b, b'\n' | b'\r')
                 || (b == b'.'
                     && (next_unescaped_byte(s, np)
                         .is_none_or(|(c, _)| !is_word_byte(c) && c != b'/' && c != b'.')
@@ -1721,6 +1761,12 @@ fn armor_metadata_end(
                         } else {
                             soft_clipped.get_or_insert(end);
                         }
+                    } else if !ambiguous_py && clipped.is_none() {
+                        let after = scan(s, next, horizontal);
+                        if s[after..].starts_with(b"&&") || s[after..].starts_with(b"||") {
+                            clipped = Some(end);
+                            no_cont_until = [0; 2];
+                        }
                     }
                 }
             }
@@ -2203,7 +2249,9 @@ fn classify_wrapped_line(
             let starts_slash = tok.prefix[0] == b'/';
             let looks_path = !(saw_body
                 && (pad_len > 0
-                    || (tok.has_plus && (tok.has_upper || tok.has_digit))
+                    || (tok.has_plus
+                        && (tok.has_upper || tok.has_digit)
+                        && (tok.len >= 16 || !starts_slash))
                     || (prev_len >= 16 && tok.len == prev_len)))
                 && ((starts_slash && (tok.slash_count >= 2 || !tok.has_upper2 || !tok.has_digit))
                     || (tok.slash_count > 0 && !tok.has_upper && !tok.has_plus)
@@ -2258,30 +2306,43 @@ fn classify_wrapped_line(
         prev_byte = if c == b'=' { Some(b'=') } else { Some(c) };
         j = next_j;
     }
-    let unmatched_closer = has_unmatched_closer(trimmed);
     if best_kind > 0 {
-        return (best_kind, best_end, best_len, unmatched_closer);
+        return (
+            best_kind,
+            best_end,
+            best_len,
+            has_unmatched_closer(s[best_end..line_end].trim_ascii()),
+        );
     }
+    let unmatched_closer = has_unmatched_closer(trimmed);
     if saw_header_or_empty {
         return (1, line_end, 0, unmatched_closer);
+    }
+    let mut et = trimmed.len();
+    while et > 0 && matches!(trimmed[et - 1], b';' | b',' | b')') {
+        et -= 1;
     }
     let edge_closer = unmatched_closer
         && (trimmed.starts_with(b"}")
             || trimmed.starts_with(b"]")
-            || trimmed.ends_with(b"}")
-            || trimmed.ends_with(b"]")
-            || trimmed.ends_with(b"};")
-            || trimmed.ends_with(b"];"));
-    let yaml_list_key = !armor_header(trimmed)
-        && trimmed.ends_with(b":")
-        && trimmed.len() > 1
-        && trimmed[..trimmed.len() - 1]
+            || trimmed[..et].ends_with(b"}")
+            || trimmed[..et].ends_with(b"]"));
+    let yaml_list_key = !armor_header(trimmed) && {
+        let k = trimmed
             .iter()
-            .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
-        && {
-            let nxt = scan(s, line_end, |b| b.is_ascii_whitespace());
-            s[nxt..].starts_with(b"- ")
-        };
+            .take_while(|&&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+            .count();
+        k > 0
+            && trimmed.get(k) == Some(&b':')
+            && {
+                let rest = trimmed[k + 1..].trim_ascii_start();
+                rest.is_empty() || rest.starts_with(b"#")
+            }
+            && {
+                let nxt = scan(s, line_end, |b| b.is_ascii_whitespace());
+                s[nxt..].starts_with(b"- ")
+            }
+    };
     if edge_closer || yaml_list_key {
         (4, line_start, 0, true)
     } else {
@@ -2575,11 +2636,16 @@ fn is_short_b64_line(
     let d = scan(s, pos, base64_byte);
     let p = scan(s, d, |b| b == b'=');
     let len = d - pos;
-    if p - d > 2 || (len < 8 && !(saw_body && p > d && len >= 2)) {
+    let tail = scan(s, p, horizontal);
+    let short_delim = saw_body
+        && len >= 4
+        && (is_closing_delim(s, tail)
+            || matches!(next_unescaped_byte(s, tail).map(|(b, _)| b), None | Some(b'"' | b'\'')));
+    if p - d > 2 || (len < 8 && !(saw_body && p > d && len >= 2) && !short_delim) {
         return false;
     }
-    let tail = scan(s, p, horizontal);
     let term_ok = (p > d && is_pad_terminator(s, p, p - d, &ctx.quotes, ctx.multiline))
+        || (saw_body && is_closing_delim(s, tail))
         || matches!(
             next_unescaped_byte(s, tail).map(|(b, _)| b),
             None | Some(b'\n' | b'\r' | b'"' | b'\'')
@@ -2724,7 +2790,7 @@ fn partial_pem_end(
                 || (padded > data
                     && padded - data <= 2
                     && is_pad_terminator(s, padded, padded - data, &ctx.quotes, ctx.multiline)));
-        let short_tail = same_literal && (complete || matches!(after, Some(b';' | b',' | b')' | b'}' | b']')));
+        let short_tail = same_literal && (complete || is_closing_delim(s, tail));
         let prose = tail > padded && !space_b64 && !strong_cur && after.is_some_and(|b| b.is_ascii_alphabetic());
         if complete && len >= 4 {
             if let Some(end) = pem_trailer_end(s, next, marker, prefix) {
@@ -3796,6 +3862,30 @@ mod tests {
                 "([PRIVATE KEY REDACTED])".to_string(),
             ),
             (
+                "<key>-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC\n1rZXktdjEA\nZQAAAAAAAA\nMTIzNA</key>".to_string(),
+                "<key>[PRIVATE KEY REDACTED]</key>".to_string(),
+            ),
+            (
+                format!("`-----BEGIN OPENSSH PRIVATE KEY-----\n{a}\nc2gtZWQ1MT`"),
+                "`[PRIVATE KEY REDACTED]`".to_string(),
+            ),
+            (
+                format!("k = b's: -----BEGIN PRIVATE KEY----- {a} CANARYab==' && keep"),
+                "k = b's: [PRIVATE KEY REDACTED]' && keep".to_string(),
+            ),
+            (
+                "k = (b'key: -----BEGIN PGP PRIVATE KEY BLOCK-----\\nComment: Bob', 'KEEP_ME')".to_string(),
+                "k = (b'key: [PRIVATE KEY REDACTED]', 'KEEP_ME')".to_string(),
+            ),
+            (
+                r#"{"msg": "Users' guide: \"don't: -----BEGIN PGP PRIVATE KEY BLOCK-----\\nComment: foo\" && echo KEEP_ME", "next": "KEEP2"}"#.to_string(),
+                r#"{"msg": "Users' guide: \"don't: [PRIVATE KEY REDACTED]\" && echo KEEP_ME", "next": "KEEP2"}"#.to_string(),
+            ),
+            (
+                "Users' guide: \"don't: -----BEGIN PGP PRIVATE KEY BLOCK-----\\nComment: foo\" && echo KEEP_ME".to_string(),
+                "Users' guide: \"don't: [PRIVATE KEY REDACTED]\" && echo KEEP_ME".to_string(),
+            ),
+            (
                 format!("-----BEGIN PRIVATE KEY-----\n{a}\nLoading... done"),
                 "[PRIVATE KEY REDACTED]\nLoading... done".to_string(),
             ),
@@ -3877,6 +3967,7 @@ mod tests {
             format!("10: k = \"-----BEGIN PRIVATE KEY-----\"\n11: k += \"{a}\"\n12: k += \"{c}\"\n13: KEEP"),
             format!("worker: echo \"-----BEGIN PRIVATE KEY-----\" > k\nworker: echo \"{a}\" >> k\nWarning: disk almost full\nworker: echo \"{c}\" >> k\nKEEP"),
             format!("echo \"-----BEGIN PRIVATE KEY-----\" > k\necho \"{a}\" >> k\n100%] done\necho \"{c}\" >> k; }}\nKEEP"),
+            format!("1] k = \"-----BEGIN PRIVATE KEY-----\"\n2] k += \"{a}\"\n3] k += \"{c}\"\n4] KEEP"),
             format!("let k = \"-----BEGIN PRIVATE KEY-----\\n\";\nk += \"{a}\\n\";\nk += \"{c}\\n\";\nKEEP"),
         ] {
             let out = redact_secrets(&input);
@@ -3940,16 +4031,16 @@ mod tests {
                 "next: \"hello\"",
             ),
             (
-                format!("key:\n  - \"-----BEGIN PRIVATE KEY-----\"\n  - \"{a}\"\nnext:\n  - \"MIIEunrelated1234567890abcdefghij\""),
-                "next:\n  - \"MIIEunrelated",
+                format!("key:\n  - \"-----BEGIN PRIVATE KEY-----\"\n  - \"{a}\"\ncert: # public certificate\n  - \"MIIEunrelated1234567890abcdefghij\""),
+                "cert: # public certificate\n  - \"MIIEunrelated",
             ),
             (
-                format!("function f() {{\n  k = \"-----BEGIN PRIVATE KEY-----\"\n  k += \"{a}\"\n  return k; }};\nconst cert = \"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\""),
+                format!("app.use(() => {{\n  k = \"-----BEGIN PRIVATE KEY-----\"\n  k += \"{a}\"\n  return k; }});\nconst cert = \"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\""),
                 "const cert = \"MIIDXTCC",
             ),
             (
-                format!("K=\"-----BEGIN PRIVATE KEY-----\"\nK+=\"{a}\"\nOUT=\"/tmp/g++/output\"\nKEEP"),
-                "/tmp/g++/output",
+                format!("K=\"-----BEGIN PRIVATE KEY-----\"\nK+=\"{a}\"\nOUT=\"/opt/C++/bin\"\nKEEP"),
+                "/opt/C++/bin",
             ),
         ] {
             let out = redact_secrets(&input);

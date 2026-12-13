@@ -1099,7 +1099,6 @@ pub(crate) mod tests {
         fs::create_dir_all(&sibling).unwrap();
         git(&bare, &["init", "-q", "--bare"]);
 
-        // Bare repo inside an outer repo resolves to itself, never the outer repo or parent dir.
         let mut bare_ctx = ProjectContext::resolve(Some(&bare)).unwrap();
         let canon_bare = fs::canonicalize(&bare).unwrap();
         let canon_srv = fs::canonicalize(&srv).unwrap();
@@ -1114,12 +1113,10 @@ pub(crate) mod tests {
         assert!(bare_ctx.accepts_mcp_dir(&canon_bare));
         assert!(!bare_ctx.accepts_mcp_dir(&canon_srv));
 
-        // Outer repo does not own the nested bare repo.
         let outer_ctx = ProjectContext::resolve(Some(&outer)).unwrap();
         assert!(!outer_ctx.owns(&canon_bare));
         assert!(!outer_ctx.owns(&canon_bare.join("objects")));
 
-        // The bare repo discovers only linked checkouts.
         git(
             &bare,
             &[
@@ -1169,19 +1166,17 @@ pub(crate) mod tests {
         assert!(ctx.worktree_roots.contains(&canon_wt));
         assert!(ctx.owns(&canon_wt));
 
-        // 1. Delete via rm -rf leaving a stale unpruned `.git/worktrees/wt-slot/gitdir`.
+        // Delete via rm -rf leaving a stale unpruned `.git/worktrees/wt-slot/gitdir`.
         fs::remove_dir_all(&wt).unwrap();
         ctx.refresh_worktrees();
         assert!(!ctx.worktree_roots.contains(&canon_wt));
         assert!(!ctx.owns(&canon_wt));
 
-        // 2. Reuse path as an unrelated plain directory.
         fs::create_dir_all(&wt).unwrap();
         ctx.refresh_worktrees();
         assert!(!ctx.worktree_roots.contains(&canon_wt));
         assert!(!ctx.owns(&canon_wt));
 
-        // 3. Reuse path as an unrelated git repo.
         git(&wt, &["init", "-q"]);
         ctx.refresh_worktrees();
         assert!(!ctx.worktree_roots.contains(&canon_wt));
@@ -1201,11 +1196,9 @@ pub(crate) mod tests {
         let subdir = repo.join("src/deep");
         fs::create_dir_all(&subdir).unwrap();
 
-        // Nested standalone git repo.
         let nested = repo.join("nested");
         git(&nested, &["init", "-q"]);
 
-        // Nested bare repo.
         let nested_bare = repo.join("nested.git");
         git(&nested_bare, &["init", "-q", "--bare"]);
 
@@ -1217,7 +1210,6 @@ pub(crate) mod tests {
         fs::create_dir_all(sub_dir.join("lib")).unwrap();
         fs::write(sub_dir.join(".git"), "gitdir: ../../.git/modules/sub\n").unwrap();
 
-        // Nested linked worktree of the SAME repo.
         let nested_wt = repo.join(".worktrees/wt1");
         fs::create_dir_all(repo.join(".worktrees")).unwrap();
         git(
@@ -1235,7 +1227,6 @@ pub(crate) mod tests {
         let nested_wt_sub = nested_wt.join("pkg");
         fs::create_dir_all(&nested_wt_sub).unwrap();
 
-        // Broken `.git` file inside repo.
         let broken = repo.join("broken");
         fs::create_dir_all(broken.join("child")).unwrap();
         fs::write(broken.join(".git"), "gitdir: /nonexistent/broken\n").unwrap();
@@ -1268,7 +1259,6 @@ pub(crate) mod tests {
             assert!(!ctx.owns(&repo.join("escape")));
             assert!(ctx.owns(&base.join("alias-repo/src/deep")));
             assert!(!ctx.owns(&base.join("alias-repo/missing")));
-            // canonicalize_best_effort normalizes alias + missing leaf, rejects `..` in missing tail.
             let norm = canonicalize_best_effort(&base.join("alias-repo/missing")).unwrap();
             assert_eq!(norm, fs::canonicalize(&repo).unwrap().join("missing"));
             assert!(
@@ -1276,7 +1266,6 @@ pub(crate) mod tests {
             );
         }
 
-        // Non-git parent rejects nested git repo, nested bare repo, and broken `.git`.
         let nongit = base.join("nongit");
         fs::create_dir_all(nongit.join("ok")).unwrap();
         git(&nongit.join("inner-git"), &["init", "-q"]);
@@ -1319,12 +1308,7 @@ pub(crate) mod tests {
     fn project_remotes_prefer_origin_and_check_push_urls() {
         let root = env::temp_dir().join(format!("rem-urls-{}", std::process::id()));
         fs::create_dir_all(root.join("mirror")).unwrap();
-        assert!(Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success());
+        git(&root, &["init", "-q"]);
         let mut config = fs::OpenOptions::new()
             .append(true)
             .open(root.join(".git/config"))
@@ -1518,7 +1502,6 @@ pub(crate) mod tests {
                 "url={u}"
             );
         }
-        // Without a git remote there is nothing to match across machines, so it never syncs.
         let dir = env::temp_dir().join(format!("rem-nokey-{}", std::process::id()));
         git(&dir, &["init", "-q"]);
         let ctx = ProjectContext::resolve(Some(&dir)).unwrap();

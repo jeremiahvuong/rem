@@ -1924,7 +1924,6 @@ mod tests {
     #[test]
     fn session_titles_and_event_roundtrip() {
         let store = Store::in_memory();
-        // Later automatic titles can't replace the first. An explicit title can.
         let redacted = "Debug sk-proj-[REDACTED] failure";
         for (ts, thread, title, custom, expected) in [
             (
@@ -2063,19 +2062,16 @@ mod tests {
         }
         assert!(open_existing_verified(&ctx_a).is_err());
         assert!(open_read_only_verified(&ctx_a).is_err());
-        // Verify schema was not mutated on rejection.
         let ver: i64 = Connection::open(&override_db)
             .unwrap()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ver, 3);
 
-        // Explicit init binds the legacy override DB to project A.
         let _store_a = open_or_init_verified(&ctx_a).unwrap();
         assert!(open_existing_verified(&ctx_a).is_ok());
         assert!(open_read_only_verified(&ctx_a).is_ok());
 
-        // Project B is rejected across init, open, and read-only open.
         assert!(open_or_init_verified(&ctx_b).is_err());
         assert!(open_existing_verified(&ctx_b).is_err());
         assert!(open_read_only_verified(&ctx_b).is_err());
@@ -2084,7 +2080,7 @@ mod tests {
     }
 
     #[test]
-    fn query_timeout_aborts_runaway_sql() {
+    fn read_only_query_enforces_limits_and_recovers_after_timeout() {
         let dir = env::temp_dir().join(format!("rem-timeout-{}", now_ms()));
         let mut store = Store::open(&dir.join("rem.db")).unwrap();
         let sql =
@@ -2093,11 +2089,25 @@ mod tests {
             .query_read_only(sql, 10)
             .unwrap_err()
             .contains("interrupted"));
-        // The cached connection remains usable after the interrupt.
         assert_eq!(
             store.query_read_only("SELECT 1 AS n", 1).unwrap().rows[0]["n"],
             1
         );
+        for (sql, reason) in [
+            ("SELECT zeroblob(5000000)", "too big"),
+            (&format!("SELECT '{}'", "x".repeat(70_000)), "too long"),
+            (
+                &format!("SELECT {}", ["1"; 65].join(",")),
+                "too many columns",
+            ),
+            (
+                &format!("SELECT 'a' LIKE '{}'", "a".repeat(5_000)),
+                "pattern too complex",
+            ),
+        ] {
+            let err = store.query_read_only(sql, 10).unwrap_err();
+            assert!(err.contains(reason), "expected {reason}, got {err}");
+        }
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2191,29 +2201,6 @@ mod tests {
     }
 
     #[test]
-    fn read_only_query_enforces_runtime_limits() {
-        let dir = env::temp_dir().join(format!("rem-limits-{}", now_ms()));
-        let mut store = Store::open(&dir.join("rem.db")).unwrap();
-        for (sql, reason) in [
-            ("SELECT zeroblob(5000000)", "too big"),
-            (&format!("SELECT '{}'", "x".repeat(70_000)), "too long"),
-            (
-                &format!("SELECT {}", ["1"; 65].join(",")),
-                "too many columns",
-            ),
-            (
-                &format!("SELECT 'a' LIKE '{}'", "a".repeat(5_000)),
-                "pattern too complex",
-            ),
-        ] {
-            let err = store.query_read_only(sql, 10).unwrap_err();
-            assert!(err.contains(reason), "expected {reason}, got {err}");
-        }
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn adopted_sessions_and_subagents_label_origin_and_skip_branch_filter() {
         let store = Store::in_memory();
 
@@ -2238,7 +2225,6 @@ mod tests {
             )
             .unwrap();
 
-        // Adopted sessions and their subagents carry the origin folder.
         let all = store.list_sessions(None, None, None, None, 10).unwrap();
         let origins: HashMap<_, _> = all
             .iter()
@@ -2309,7 +2295,6 @@ mod tests {
             hits[1].tool_name.as_deref(),
             Some("mcp__memory__create_entities")
         );
-        // Explicit roles still expose the original calls.
         assert_eq!(search("cross-project adoption", Some("tool_call")).len(), 3);
         assert!(search("cross-project AND nonexistentword", None).is_empty());
     }

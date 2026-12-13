@@ -1028,30 +1028,15 @@ mod tests {
         let mut project = TestProject::new("mcp");
         let store = project.store();
         store.seed_session("ag-1", Some("t-1"), "antigravity", 1000);
-        store
-            .append_event(
-                "ag-1",
-                Some(0),
-                1001,
-                "tool_result",
-                None,
-                "raw tool output",
-                None,
-            )
-            .unwrap();
-        store
-            .append_event(
-                "ag-1",
-                Some(1),
-                1002,
-                "decision",
-                None,
-                "OOM fix uses streaming.",
-                None,
-            )
-            .unwrap();
+        for (seq, role, text) in [
+            (0, "tool_result", "raw tool output"),
+            (1, "decision", "OOM fix uses streaming."),
+        ] {
+            store
+                .append_event("ag-1", Some(seq), 1001 + seq, role, None, text, None)
+                .unwrap();
+        }
 
-        // A branch filter hides Antigravity (branch=NULL) sessions; the hint says so.
         let args = json!({"query": "OOM", "branch": "main"});
         let search = project.call("memory_search", args.clone());
         assert!(search["hits"].as_array().unwrap().is_empty());
@@ -1061,7 +1046,6 @@ mod tests {
             .unwrap()
             .contains("omitting `branch`"));
 
-        // If the only match is the caller, the branch hint stays quiet.
         let raw = project.raw("memory_search", args, Some("ag-1")).unwrap();
         let self_only: Value = serde_json::from_str(&raw).unwrap();
         assert!(self_only["hits"].as_array().unwrap().is_empty());
@@ -1097,7 +1081,6 @@ mod tests {
             )
             .unwrap();
         store.seed_session("s1:subagent:a", None, "claude-code", 1000);
-        // 33 tool results, then a long roadmap answer at seq 33.
         for seq in 0..33 {
             store
                 .append_event(
@@ -1127,7 +1110,6 @@ mod tests {
             )
             .unwrap();
 
-        // Roles filter before the page limit, so prose past raw seq 20 is reached, uncapped.
         let prose = project.call(
             "memory_read",
             json!({"session_id": "s1", "roles": ["user", "assistant"]}),
@@ -1137,7 +1119,6 @@ mod tests {
         assert_eq!(prose["events"][0]["content"], roadmap);
         assert!(prose.get("next_start").is_none() && prose.get("end_seq").is_none());
 
-        // Unfiltered reads page at 21 with next_start, keep the 4000 cap, and lead with db_path.
         let raw_text = project
             .raw("memory_read", json!({"session_id": "s1"}), None)
             .unwrap();
@@ -1149,11 +1130,9 @@ mod tests {
         assert_eq!(last["events"].as_array().unwrap().len(), 13);
         assert!(last.get("next_start").is_none());
 
-        // Reading from a hit without roles still returns prose in full.
         let from_hit = project.call("memory_read", json!({"session_id": "s1", "start_seq": 33}));
         assert_eq!(from_hit["events"][0]["content"], roadmap);
 
-        // A single-event read returns full text; an explicit cap still wins.
         let one = project.call(
             "memory_read",
             json!({"session_id": "s1", "start_seq": 33, "end_seq": 33}),
@@ -1165,7 +1144,6 @@ mod tests {
         );
         assert!(capped["events"][0]["content"].as_str().unwrap().len() < 200);
 
-        // Thread pages report the next offset, including at an exact page boundary.
         let page = project.call(
             "memory_read",
             json!({"thread_id": "t-1", "start_seq": 0, "end_seq": 32}),
@@ -1181,7 +1159,6 @@ mod tests {
         assert_eq!(tail["events"], one["events"]);
         assert!(tail.get("next_start").is_none());
 
-        // Hits carry the session title; subagents inherit their parent's.
         let hits = project.call("memory_search", json!({"query": "roadmap"}));
         let titles: Vec<_> = hits["hits"]
             .as_array()
@@ -1193,7 +1170,6 @@ mod tests {
         assert!(titles.contains(&("s1:subagent:a", Some("Bio roadmap"))));
         assert!(hits.get("excluded_session").is_none());
 
-        // Caller exclusion reports excluded_session and keeps subagents searchable.
         let raw = project
             .raw("memory_search", json!({"query": "roadmap"}), Some("s1"))
             .unwrap();
@@ -1207,7 +1183,6 @@ mod tests {
             .collect();
         assert_eq!(excluded_sids, vec!["s1:subagent:a"]);
 
-        // A memory_read result ingested as a tool_result is hidden from default search.
         let store = project.store();
         store.seed_session("echo", None, "claude-code", 3000);
         store
@@ -1311,7 +1286,6 @@ mod tests {
         );
         assert!(full["next_start"].as_i64().unwrap() < 24);
 
-        // A single event can exceed the budget through metadata alone.
         let files = "f".repeat(300_000);
         project
             .store()
@@ -1503,17 +1477,7 @@ mod tests {
         assert_eq!(confirm["session_id"], sid);
         assert_eq!(confirm["seq"], 1);
         p.store()
-            .upsert_session(
-                "remote-sess",
-                Some("corrected"),
-                "codex",
-                None,
-                None,
-                2,
-                None,
-                false,
-            )
-            .unwrap();
+            .seed_session("remote-sess", Some("corrected"), "codex", 2);
         let err = p
             .raw(
                 "memory_append",

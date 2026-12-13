@@ -1328,7 +1328,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::now_ms;
+    use crate::db::{now_ms, ReadOptions};
     use crate::project::tests::{git, temp_dir};
     use serde_json::json;
     use std::io::Write;
@@ -1431,13 +1431,7 @@ mod tests {
         writeln!(file, "{}", codex_msg("user", "First turn")).unwrap();
         assert_eq!(sync_rollouts(&mut store, &home, &[id]), 1);
         let page = store
-            .read_thread(
-                "side",
-                0,
-                Some(5),
-                crate::db::ReadOptions::capped(4096),
-                &[],
-            )
+            .read_thread("side", 0, Some(5), ReadOptions::capped(4096), &[])
             .unwrap();
         assert_eq!(page.events[0].seq, 0);
         assert_eq!(page.events[0].content, "First turn");
@@ -1521,7 +1515,6 @@ mod tests {
             Some("46471924-ea15-444b-9ffe-9a8be44dc53b")
         );
 
-        // Same-provider side chat: no handoff, only the side-chat preamble.
         let side = "You are in a side chat beside the main thread.\nMain thread activity: ...\n\nUser message:\ncan we train on a mac";
         assert_eq!(
             clean_user_prompt(side),
@@ -1590,58 +1583,38 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    fn assert_marker(value: &Value, expected: &str) {
+        assert_eq!(attachment_marker(value).as_deref(), Some(expected));
+    }
+
     #[test]
     fn attachment_marker_formats_claude_and_codex_shapes() {
         let claude_img = serde_json::json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw=="}});
-        assert_eq!(
-            attachment_marker(&claude_img).as_deref(),
-            Some("[image: image/png, 4 B]")
-        );
+        assert_marker(&claude_img, "[image: image/png, 4 B]");
 
         let big = "A".repeat(4 * 16_384); // 49_152 decoded bytes
         let claude_jpeg = serde_json::json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":big}});
-        assert_eq!(
-            attachment_marker(&claude_jpeg).as_deref(),
-            Some("[image: image/jpeg, 48 KB]")
-        );
+        assert_marker(&claude_jpeg, "[image: image/jpeg, 48 KB]");
 
         let claude_url = serde_json::json!({"type":"image","source":{"type":"url","url":"https://x.test/a.png"}});
-        assert_eq!(
-            attachment_marker(&claude_url).as_deref(),
-            Some("[image: https://x.test/a.png]")
-        );
+        assert_marker(&claude_url, "[image: https://x.test/a.png]");
 
         let pdf = serde_json::json!({"type":"document","title":"spec.pdf","source":{"type":"base64","media_type":"application/pdf","data":"AAAA"}});
-        assert_eq!(
-            attachment_marker(&pdf).as_deref(),
-            Some("[document: application/pdf, 3 B, \"spec.pdf\"]")
-        );
+        assert_marker(&pdf, "[document: application/pdf, 3 B, \"spec.pdf\"]");
 
         let codex_data =
             serde_json::json!({"type":"input_image","image_url":"data:image/png;base64,AAAAAAAA"});
-        assert_eq!(
-            attachment_marker(&codex_data).as_deref(),
-            Some("[image: image/png, 6 B]")
-        );
+        assert_marker(&codex_data, "[image: image/png, 6 B]");
 
         let codex_remote =
             serde_json::json!({"type":"input_image","image_url":"https://x.test/b.jpg"});
-        assert_eq!(
-            attachment_marker(&codex_remote).as_deref(),
-            Some("[image: https://x.test/b.jpg]")
-        );
+        assert_marker(&codex_remote, "[image: https://x.test/b.jpg]");
 
         let codex_file = serde_json::json!({"type":"input_file","filename":"notes.pdf","file_data":"data:application/pdf;base64,AAAA"});
-        assert_eq!(
-            attachment_marker(&codex_file).as_deref(),
-            Some("[file: application/pdf, 3 B, \"notes.pdf\"]")
-        );
+        assert_marker(&codex_file, "[file: application/pdf, 3 B, \"notes.pdf\"]");
 
         let mcp_img = serde_json::json!({"type":"image","data":"AAAA","mimeType":"image/webp"});
-        assert_eq!(
-            attachment_marker(&mcp_img).as_deref(),
-            Some("[image: image/webp, 3 B]")
-        );
+        assert_marker(&mcp_img, "[image: image/webp, 3 B]");
 
         assert_eq!(
             attachment_marker(&serde_json::json!({"type":"text","text":"hi"})),
@@ -1683,13 +1656,7 @@ mod tests {
         assert_eq!(ingest_local_claude(&mut store, &log), 3);
 
         let evs = store
-            .read_session(
-                "img",
-                0,
-                Some(10),
-                crate::db::ReadOptions::capped(4096),
-                &[],
-            )
+            .read_session("img", 0, Some(10), ReadOptions::capped(4096), &[])
             .unwrap()
             .events;
         let contents: Vec<&str> = evs.iter().map(|e| e.content.as_str()).collect();
@@ -1755,28 +1722,16 @@ mod tests {
     fn attachment_marker_edge_cases() {
         // Raw base64 file_data (no data: prefix) is sized, never stored as a location.
         let raw = serde_json::json!({"type":"input_file","filename":"a.pdf","file_data":"QUJD".repeat(1000)});
-        assert_eq!(
-            attachment_marker(&raw).as_deref(),
-            Some("[file: 3 KB, \"a.pdf\"]")
-        );
-        // Malformed data: URI never leaks.
+        assert_marker(&raw, "[file: 3 KB, \"a.pdf\"]");
         let bad = serde_json::json!({"type":"input_image","image_url":"data:image/png;base64AAAA"});
         assert_eq!(attachment_marker(&bad).as_deref(), Some("[image]"));
-        // Non-base64 data URI uses raw length.
         let svg = serde_json::json!({"type":"input_image","image_url":"data:image/svg+xml,<svg/>"});
-        assert_eq!(
-            attachment_marker(&svg).as_deref(),
-            Some("[image: image/svg+xml, 6 B]")
-        );
+        assert_marker(&svg, "[image: image/svg+xml, 6 B]");
         // Empty fields are ignored instead of producing "[image: , ...]".
         let empty = serde_json::json!({"type":"image","source":{"type":"base64","media_type":"","data":"AAAA"}});
         assert_eq!(attachment_marker(&empty).as_deref(), Some("[image: 3 B]"));
-        // Plain-text document source is sized by raw length.
         let txt = serde_json::json!({"type":"document","source":{"type":"text","media_type":"text/plain","data":"hello"}});
-        assert_eq!(
-            attachment_marker(&txt).as_deref(),
-            Some("[document: text/plain, 5 B]")
-        );
+        assert_marker(&txt, "[document: text/plain, 5 B]");
         assert_eq!(human_bytes(1024 * 1024 - 100), "1.0 MB");
     }
 
@@ -1787,17 +1742,14 @@ mod tests {
         let text = |t: &str| serde_json::json!({"type":"text","text":t});
         let run = |blocks: Vec<Value>| extract_claude_content("user", Some(&Value::Array(blocks)));
 
-        // T3-wrapped prompt: wrapper stripped, marker kept.
         let (evs, _) = run(vec![img.clone(), text("<t3_code_instructions>x</t3_code_instructions>\n<user_request>fix it</user_request>")]);
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].2, format!("fix it\n{m}"));
 
-        // Text before image: still one event.
         let (evs, _) = run(vec![text("fix this"), img.clone()]);
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].2, format!("fix this\n{m}"));
 
-        // Empty/system-only text doesn't swallow the marker.
         let (evs, _) = run(vec![
             img.clone(),
             text("  "),
@@ -1955,7 +1907,6 @@ mod tests {
         assert_eq!(cursor.seq, 0);
         assert_eq!(cursor.offset, fs::metadata(path(side)).unwrap().len());
 
-        // Adoption reopens the skipped file once even though it hasn't changed.
         assert_eq!(sync_rollouts(&mut store, &home, &[side]), 1);
         assert_eq!(all_contents(&store), [side, "local"]);
         let writes = store.conn().total_changes();

@@ -272,15 +272,16 @@ fn rewritten_fork_does_not_block_other_files_providers_or_publication() {
             .unwrap();
         assert_eq!(hits, 0);
     }
-    let texts: String = db
-        .query_row(
+    let event_texts = |db: &Connection| -> String {
+        db.query_row(
             "SELECT group_concat(content, '|') FROM (SELECT content FROM events ORDER BY content)",
             [],
             |r| r.get(0),
         )
-        .unwrap();
+        .unwrap()
+    };
     assert_eq!(
-        texts,
+        event_texts(&db),
         "Codex turn|local history before a rewrite|other Claude turn|peer|previous"
     );
     let peer = Project::new("rewrite-peer");
@@ -294,15 +295,8 @@ fn rewritten_fork_does_not_block_other_files_providers_or_publication() {
             .success());
     }
     let reader = Connection::open(peer.0.join("rem.db")).unwrap();
-    let received: String = reader
-        .query_row(
-            "SELECT group_concat(content, '|') FROM (SELECT content FROM events ORDER BY content)",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
     assert_eq!(
-        received,
+        event_texts(&reader),
         "Codex turn|local history before a rewrite|other Claude turn|previous"
     );
     fs::write(&log, original + &turn("resumed")).unwrap();

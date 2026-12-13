@@ -5,6 +5,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+fn test_home(tag: &str) -> PathBuf {
+    let home = std::env::temp_dir().join(format!("rem-{tag}-{}", std::process::id()));
+    fs::create_dir_all(home.join("project")).unwrap();
+    home
+}
+
 fn rem(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rem"));
     cmd.env("HOME", home)
@@ -84,8 +90,7 @@ fn contents(db: &Connection) -> Vec<String> {
 
 #[test]
 fn first_and_second_replay_match_raw_legacy_tool_fields_without_hints() {
-    let home = std::env::temp_dir().join(format!("rem-raw-tools-{}", std::process::id()));
-    fs::create_dir_all(home.join("project")).unwrap();
+    let home = test_home("raw-tools");
     let db = sync(&home, "init");
     rollout(&home, "one", "project", &[]);
     let log = home.join(".codex/sessions/rollout-one.jsonl");
@@ -170,8 +175,7 @@ fn first_and_second_replay_match_raw_legacy_tool_fields_without_hints() {
 
 #[test]
 fn replay_recovers_a_previously_skipped_turn_without_duplicating_the_next_one() {
-    let home = std::env::temp_dir().join(format!("rem-gap-{}", std::process::id()));
-    fs::create_dir_all(home.join("project")).unwrap();
+    let home = test_home("gap");
     let db = sync(&home, "init");
     // Version 3 skipped B at seq 1 and wrote C at its original position.
     db.execute_batch(
@@ -200,8 +204,7 @@ fn replay_recovers_a_previously_skipped_turn_without_duplicating_the_next_one() 
 
 #[test]
 fn v6_cursors_are_snapshotted_once() {
-    let home = std::env::temp_dir().join(format!("rem-schema-{}", std::process::id()));
-    fs::create_dir_all(home.join("project")).unwrap();
+    let home = test_home("schema");
     let db = sync(&home, "init");
     db.execute_batch(
         "PRAGMA user_version = 6;
@@ -263,8 +266,7 @@ fn v6_cursors_are_snapshotted_once() {
 
 #[test]
 fn upgrade_does_not_claim_another_files_turn_for_a_new_message() {
-    let home = std::env::temp_dir().join(format!("rem-overlap-{}", std::process::id()));
-    fs::create_dir_all(home.join("project")).unwrap();
+    let home = test_home("overlap");
     rollout_file(
         &home,
         "a",
@@ -306,8 +308,7 @@ fn upgrade_does_not_claim_another_files_turn_for_a_new_message() {
 
 #[test]
 fn interleaved_files_share_a_session_without_sharing_event_positions() {
-    let home = std::env::temp_dir().join(format!("rem-shared-{}", std::process::id()));
-    fs::create_dir_all(home.join("project")).unwrap();
+    let home = test_home("shared");
     let db = sync(&home, "init");
     for (file, text) in [("a", "first"), ("b", "resumed"), ("a", "yes"), ("b", "yes")] {
         rollout_file(&home, file, "one", "project", &[("user", text)]);
@@ -323,8 +324,7 @@ fn interleaved_files_share_a_session_without_sharing_event_positions() {
 
 #[test]
 fn late_t3_correction_moves_inherited_notes_and_preserves_explicit_owners() {
-    let home = std::env::temp_dir().join(format!("rem-late-{}", std::process::id()));
-    fs::create_dir_all(home.join("project")).unwrap();
+    let home = test_home("late");
     drop(sync(&home, "init"));
     call(&home, "one", "memory_append", json!({"content":"early"}));
     for id in ["one", "two", "pinned"] {
@@ -379,8 +379,7 @@ fn late_t3_correction_moves_inherited_notes_and_preserves_explicit_owners() {
 
 #[test]
 fn first_thread_read_includes_notes_written_before_sync() {
-    let home = std::env::temp_dir().join(format!("rem-early-{}", std::process::id()));
-    fs::create_dir_all(home.join("project")).unwrap();
+    let home = test_home("early");
     drop(sync(&home, "init"));
     let sid = "early:%3A~";
     let note = call(
@@ -409,8 +408,7 @@ fn first_thread_read_includes_notes_written_before_sync() {
 
 #[test]
 fn upgrade_keeps_legacy_notes_and_the_next_provider_turns_on_replay() {
-    let home = std::env::temp_dir().join(format!("rem-upgrade-{}", std::process::id()));
-    fs::create_dir_all(home.join("project")).unwrap();
+    let home = test_home("upgrade");
     rollout(&home, "one", "project", &[("user", "first")]);
     let db = sync(&home, "init");
     // Old memory_append used the provider's next slots without moving its file cursor.
@@ -455,8 +453,7 @@ fn upgrade_keeps_legacy_notes_and_the_next_provider_turns_on_replay() {
 
 #[test]
 fn codex_keeps_handoff_id_across_syncs_and_skips_only_replay_items() {
-    let home = std::env::temp_dir().join(format!("rem-handoff-{}", std::process::id()));
-    fs::create_dir_all(home.join("project")).unwrap();
+    let home = test_home("handoff");
     rollout(&home, "one", "project", &[("user", HEADER)]);
     drop(sync(&home, "init"));
 
@@ -490,8 +487,7 @@ fn codex_keeps_handoff_id_across_syncs_and_skips_only_replay_items() {
 
 #[test]
 fn adopts_a_new_side_chat_while_the_parent_is_idle() {
-    let home = std::env::temp_dir().join(format!("rem-idle-{}", std::process::id()));
-    fs::create_dir_all(home.join("project")).unwrap();
+    let home = test_home("idle");
     rollout(&home, "one", "project", &[("user", "Main question")]);
     drop(sync(&home, "init"));
 
@@ -525,7 +521,6 @@ fn adopts_a_new_side_chat_while_the_parent_is_idle() {
         .unwrap();
     assert_eq!(thread, "side");
     assert_eq!(title, "Side question");
-    // Use T3's final thread, even when the handoff named the parent.
     let owner: String = db
         .query_row(
             "SELECT thread_id FROM sessions WHERE session_id = ?1",
@@ -575,8 +570,7 @@ fn read_session_contents(db: &Connection, sid: &str) -> Vec<String> {
 #[test]
 fn adopted_codex_catches_up_after_missing_or_empty_t3() {
     for outage in ["missing", "empty"] {
-        let home = std::env::temp_dir().join(format!("rem-{outage}-{}", std::process::id()));
-        fs::create_dir_all(home.join("project")).unwrap();
+        let home = test_home(outage);
         let state = setup_side_chat(&home, "two");
         rollout(&home, "one", "project", &[("user", "Parent")]);
         rollout(&home, "two", "elsewhere", &[("user", "Before")]);
@@ -634,8 +628,7 @@ fn adopted_codex_catches_up_after_missing_or_empty_t3() {
 
 #[test]
 fn antigravity_honors_t3code_home() {
-    let home = std::env::temp_dir().join(format!("rem-ag-t3home-{}", std::process::id()));
-    fs::create_dir_all(home.join("project")).unwrap();
+    let home = test_home("ag-t3home");
     let project = fs::canonicalize(home.join("project")).unwrap();
     let custom = home.join("custom-t3");
     let provider = "userdata/providers/antigravity/hash/antigravity-acp";
@@ -707,9 +700,7 @@ fn replay_survives_shifted_ordinals_and_byte_offsets() {
     ];
     for (id, before, after, expected) in cases {
         for version in [6, 7] {
-            let home = std::env::temp_dir()
-                .join(format!("rem-shift-{id}-{version}-{}", std::process::id()));
-            fs::create_dir_all(home.join("project")).unwrap();
+            let home = test_home(&format!("shift-{id}-{version}"));
             let logs = home.join(".codex/sessions");
             fs::create_dir_all(&logs).unwrap();
             let path = logs.join("rollout.jsonl");
@@ -798,8 +789,7 @@ fn replay_survives_shifted_ordinals_and_byte_offsets() {
 
 #[test]
 fn shifted_legacy_turn_cannot_borrow_from_another_file_in_the_same_session() {
-    let home = std::env::temp_dir().join(format!("rem-shared-shift-{}", std::process::id()));
-    fs::create_dir_all(home.join("project")).unwrap();
+    let home = test_home("shared-shift");
     let logs = home.join(".codex/sessions");
     let item = json!({"type":"response_item","timestamp":"2026-12-05T10:00:02Z",
         "payload":{"type":"message","role":"user","content":"B"}});
@@ -839,8 +829,7 @@ fn shifted_legacy_turn_cannot_borrow_from_another_file_in_the_same_session() {
 
 #[test]
 fn replacement_aligned_at_the_old_newline_starts_at_zero() {
-    let home = std::env::temp_dir().join(format!("rem-replace-{}", std::process::id()));
-    fs::create_dir_all(home.join("project")).unwrap();
+    let home = test_home("replace");
     rollout(&home, "old", "project", &[("user", "alpha")]);
     drop(sync(&home, "init"));
     let logs = home.join(".codex/sessions");
@@ -863,8 +852,7 @@ fn replacement_aligned_at_the_old_newline_starts_at_zero() {
 
 #[test]
 fn cold_append_preserves_cursor_layout_and_events() {
-    let home = std::env::temp_dir().join(format!("rem-v3-{}", std::process::id()));
-    fs::create_dir_all(home.join("project")).unwrap();
+    let home = test_home("v3");
     rollout(&home, "old", "project", &[("user", "Before")]);
     let db = sync(&home, "init");
     let snapshot = |db: &Connection| {

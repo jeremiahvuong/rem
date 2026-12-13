@@ -1473,7 +1473,6 @@ mod tests {
         let s = a.sync(&url);
         assert_eq!((s.imported_events, s.exported_events), (3, 0));
 
-        // Secrets are redacted, and the legacy collision keeps both decisions.
         let hits = b
             .store
             .search("hello", None, None, None, None, None, 10)
@@ -1494,7 +1493,6 @@ mod tests {
             0
         );
 
-        // Late metadata (thread fill, custom title, adoption) propagates without new events.
         a.store
             .conn()
             .execute(
@@ -1648,21 +1646,25 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    #[test]
-    fn imported_tool_fields_match_local_redaction_on_replay() {
-        let store = Store::in_memory();
-        store.seed_session("s", None, "agent", 1);
-        let raw = "sk-proj-1234567890abcdef1234567890";
-        let ev = WireEvent {
+    fn tool_event(tool: &str, content: &str) -> WireEvent {
+        WireEvent {
             wire_seq: 1,
             session_id: "s".into(),
             seq: 0,
             ts: 1,
             role: "tool_call".into(),
-            tool_name: Some(raw.into()),
-            content: raw.into(),
-            files_touched: Some(raw.into()),
-        };
+            tool_name: Some(tool.into()),
+            content: content.into(),
+            files_touched: Some(tool.into()),
+        }
+    }
+
+    #[test]
+    fn imported_tool_fields_match_local_redaction_on_replay() {
+        let store = Store::in_memory();
+        store.seed_session("s", None, "agent", 1);
+        let raw = "sk-proj-1234567890abcdef1234567890";
+        let ev = tool_event(raw, raw);
         WireSession {
             agent: "remote".into(),
             ..Default::default()
@@ -1701,16 +1703,7 @@ mod tests {
                 [raw],
             )
             .unwrap();
-        let mut ev = WireEvent {
-            wire_seq: 1,
-            session_id: "s".into(),
-            seq: 0,
-            ts: 1,
-            role: "tool_call".into(),
-            tool_name: Some("sk-proj-[REDACTED]".into()),
-            content: "read".into(),
-            files_touched: Some("sk-proj-[REDACTED]".into()),
-        };
+        let mut ev = tool_event("sk-proj-[REDACTED]", "read");
         assert!(matches!(
             ev.insert(&store, "s", "peer").unwrap(),
             Import::Duplicate

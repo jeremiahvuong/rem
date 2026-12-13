@@ -1,3 +1,6 @@
+mod transcript;
+pub(crate) use transcript::Transcript;
+
 use crate::project::ProjectContext;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
@@ -5,7 +8,7 @@ use rusqlite::{params, types::ValueRef, Connection, OpenFlags, OptionalExtension
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -288,334 +291,16 @@ pub struct DbStats {
     pub cursors: i64,
 }
 
-/// A file ordinal counts emitted parts, independent of a session's append order.
-/// Links, events and the cursor share the caller's per-file transaction.
-pub(crate) struct Transcript<'a> {
-    store: &'a Store,
-    path: &'a str,
-    file_id: Option<i64>,
-    legacy_end: i64,
-    pub rollouts: Option<&'a crate::sync::LegacyRollouts>,
-    has_links: bool,
-    // Only a replay from the beginning may search by provider timestamp.
-    // Each old event can account for at most one occurrence in this pass.
-    remaining: Option<HashSet<i64>>,
-    // Under the file write lock, later ordinals cannot collide with existing slots.
-    local_tail: Option<(String, i64)>,
-    pub next_seq: i64,
-}
-
-impl<'a> Transcript<'a> {
-    pub fn new(store: &'a Store, path: &'a str, next_seq: i64) -> Self {
-        Self {
-            store,
-            path,
-            file_id: None,
-            legacy_end: 0,
-            rollouts: None,
-            has_links: false,
-            remaining: None,
-            local_tail: None,
-            next_seq,
-        }
-    }
-
-    fn file_id(&mut self) -> rusqlite::Result<i64> {
-        if let Some(id) = self.file_id {
-            return Ok(id);
-        }
-        let conn = self.store.conn();
-        self.has_links = conn
-            .prepare_cached(
-                "INSERT INTO transcript_files(path) VALUES (?1) ON CONFLICT(path) DO NOTHING",
-            )?
-            .execute([self.path])?
-            == 0;
-        // With no surviving cursors, only unlinked rows at the original ordinal
-        // are candidates. Otherwise a missing file is new.
-        let (id, end) = conn
-            .prepare_cached(
-                "SELECT id, COALESCE(
-                (SELECT next_seq FROM legacy_cursors WHERE file_path = ?1),
-                CASE WHEN EXISTS (SELECT 1 FROM legacy_cursors) THEN 0 END
-             ) FROM transcript_files WHERE path = ?1",
-            )?
-            .query_row([self.path], |r| {
-                Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?))
-            })?;
-        self.legacy_end = end.unwrap_or(i64::MAX);
-        // Only the first full replay of a known Codex file can claim a
-        // shifted legacy ordinal. Never search the already consumed prefix.
-        if self.has_links || self.next_seq != 0 || end.is_none_or(|n| n == 0) {
-            self.rollouts = None;
-        }
-        if self.has_links && self.next_seq == 0 {
-            let mut stmt =
-                conn.prepare_cached("SELECT event_id FROM transcript_events WHERE file_id = ?1")?;
-            let ids = stmt
-                .query_map([id], |r| r.get(0))?
-                .collect::<rusqlite::Result<HashSet<_>>>()?;
-            self.has_links = !ids.is_empty();
-            self.remaining = Some(ids);
-        }
-        self.file_id = Some(id);
-        Ok(id)
-    }
-
-    pub fn ingest(
-        &mut self,
-        sid: &str,
-        position: u64,
-        timestamp: Option<i64>,
-        mtime: i64,
-        events: impl IntoIterator<Item = crate::sync::ExtractedEvent>,
-    ) -> Result<usize, AppendError> {
-        let mut added = 0;
-        for (part, event) in events.into_iter().enumerate() {
-            added += self.ingest_part(sid, position, part, timestamp, mtime, event)?;
-            self.next_seq += 1;
-        }
-        Ok(added)
-    }
-
-    fn ingest_part(
-        &mut self,
-        sid: &str,
-        position: u64,
-        part: usize,
-        timestamp: Option<i64>,
-        mtime: i64,
-        (role, tool, content, files): crate::sync::ExtractedEvent,
-    ) -> Result<usize, AppendError> {
-        let file = self.file_id()?;
-        let db = self.store.conn();
-        let seq = self.next_seq;
-        let ts = timestamp.unwrap_or(mtime);
-        let text = EventText::new(tool.as_deref(), &content, files.as_deref());
-        if self.local_tail.as_ref().is_none_or(|(id, _)| id != sid) {
-            self.local_tail = self
-                .store
-                .next_event_seq(sid)?
-                .map(|next| (sid.to_owned(), next));
-        }
-        // A pre-v6 mixed session may have a peer turn even though we own its ID.
-        let occupied = self.local_tail.as_ref().is_none_or(|(_, next)| seq < *next);
-        let fork = self.local_tail.is_none()
-            || (occupied
-                && db
-                    .prepare_cached(
-                        "SELECT 1 FROM events WHERE session_id = ?1 AND seq = ?2 AND is_remote",
-                    )?
-                    .exists(params![sid, seq])?);
-        let local = if fork {
-            Some(self.store.local_fork(sid)?)
-        } else {
-            None
-        };
-        let target = local.as_deref().unwrap_or(sid);
-        let mut conflict = false;
-        if self.has_links {
-            // A header edit moves offsets. An ignored line can change ordinals.
-            // Prefer the earlier of two identical candidates so the next
-            // occurrence can still match the later one. Pin the ordinal index
-            // to prevent SQLite scanning a range of positions for each turn.
-            // If both move, require an explicit timestamp as well as the payload.
-            let mut stmt = db.prepare_cached(
-                "SELECT id, is_remote, ts, tool_name, files_touched, role = ?6 AND content = ?7,
-                        x.anchored, x.aligned
-                 FROM (
-                    SELECT event_id, 1 AS anchored, position = ?4 AS aligned
-                    FROM transcript_events INDEXED BY idx_transcript_ordinal
-                    WHERE file_id = ?1 AND ordinal = ?3 AND part = ?2 AND position <= ?4
-                    UNION ALL
-                    SELECT event_id, 1, 0 FROM transcript_events
-                    WHERE file_id = ?1 AND position = ?4 AND part = ?2 AND ordinal IS NOT ?3
-                    UNION ALL
-                    SELECT event_id, 1, 0 FROM transcript_events INDEXED BY idx_transcript_ordinal
-                    WHERE file_id = ?1 AND ordinal = ?3 AND part = ?2 AND position > ?4
-                    UNION ALL
-                    SELECT t.event_id, 0, 0 FROM events e CROSS JOIN transcript_events t ON t.event_id = e.id
-                    WHERE e.ts = ?9 AND t.file_id = ?1 AND t.part = ?2 AND t.ordinal IS NOT ?3 AND t.position != ?4
-                 ) x CROSS JOIN events ON id = x.event_id
-                 WHERE session_id IN (?5, ?8)",
-            )?;
-            let replay_ts = self.remaining.as_ref().and(timestamp);
-            let mut rows = stmt.query(params![
-                file,
-                part,
-                seq,
-                position,
-                sid,
-                role,
-                text.content,
-                target,
-                replay_ts
-            ])?;
-            while let Some(row) = rows.next()? {
-                let id = row.get(0)?;
-                if self
-                    .remaining
-                    .as_ref()
-                    .is_some_and(|ids| !ids.contains(&id))
-                {
-                    continue;
-                }
-                let remote = row.get::<_, bool>(1)?;
-                if row.get::<_, bool>(5)? && text.matches(row, timestamp, remote)? {
-                    if let Some(ids) = &mut self.remaining {
-                        ids.remove(&id);
-                        self.has_links = !ids.is_empty();
-                    }
-                    if !row.get::<_, bool>(7)? {
-                        // Keep the link in sync with the cursor so a later append
-                        // cannot reuse this turn at its former ordinal.
-                        drop(rows);
-                        db.prepare_cached(
-                            "UPDATE transcript_events SET position = ?2, ordinal = ?3 WHERE event_id = ?1",
-                        )?.execute(params![id, position, seq])?;
-                    }
-                    return Ok(0);
-                }
-                conflict |= fork && !remote && row.get::<_, bool>(6)?;
-            }
-        }
-        // Prefer the original ordinal for unlinked historical turns.
-        let mut existing = None;
-        if !conflict && (fork || (occupied && seq < self.legacy_end)) {
-            let mut stmt = db.prepare_cached(
-                "SELECT e.id, e.is_remote, e.ts, e.tool_name, e.files_touched, e.role = ?5 AND e.content = ?6
-                 FROM events e LEFT JOIN transcript_events x ON x.event_id = e.id
-                 WHERE e.session_id IN (?1, ?2) AND e.seq = ?3 AND x.event_id IS NULL
-                   AND (e.is_remote OR ?4)",
-            )?;
-            let mut rows = stmt.query(params![
-                sid,
-                target,
-                seq,
-                seq < self.legacy_end,
-                role,
-                text.content
-            ])?;
-            while let Some(row) = rows.next()? {
-                let remote = row.get::<_, bool>(1)?;
-                if row.get::<_, bool>(5)?
-                    && text.matches(row, if remote { Some(ts) } else { timestamp }, remote)?
-                {
-                    existing = Some(row.get(0)?);
-                } else if fork && !remote {
-                    conflict = true;
-                }
-            }
-        }
-        if conflict && existing.is_none() {
-            return Err(AppendError::Conflict(format!(
-                "unresolved local turn conflict in {} at {seq}",
-                redact_secrets_cow(target)
-            )));
-        }
-        if existing.is_none() && !fork && part == 0 {
-            if let (Some(rollouts), Some(at)) = (self.rollouts, timestamp) {
-                existing = self.shifted_legacy_codex(rollouts, sid, at, &role, &text)?;
-            }
-        }
-        let id = if let Some(id) = existing {
-            id
-        } else {
-            if fork {
-                // Peer-owned sessions already have a writable fork from upsert_session.
-                db.prepare_cached(
-                    "INSERT INTO sessions (session_id, thread_id, agent, branch, git_sha,
-                         started_at, updated_at, title, title_custom)
-                     SELECT ?2, thread_id, agent, branch, git_sha, started_at, updated_at, title, title_custom
-                     FROM sessions WHERE session_id = ?1 AND machine_id IS NULL
-                     ON CONFLICT(session_id) DO NOTHING",
-                )?.execute([sid, target])?;
-            }
-            // The file transaction holds the writer lock. Reuse the next free
-            // slot for consecutive parts of the same local session.
-            let slot = match &mut self.local_tail {
-                Some((_, next)) if !fork => {
-                    let slot = *next;
-                    *next += 1;
-                    slot
-                }
-                _ => self
-                    .store
-                    .next_event_seq(target)?
-                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?,
-            };
-            self.store.append_content(target, slot, ts, &role, &text)?
-        };
-        db.prepare_cached(
-            "INSERT INTO transcript_events(event_id, file_id, position, part, ordinal)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )?
-        .execute(params![id, file, position, part, seq])?;
-        Ok(usize::from(existing.is_none()))
-    }
-
-    // Unchanged logs can still lack links after upgrading. Only Codex emitted
-    // a single part per record. Require one matching timestamp and payload,
-    // and reject any ordinal another saved file could own. A note occupying
-    // the expected slot can mean a repeated turn was previously skipped.
-    fn shifted_legacy_codex(
-        &self,
-        rollouts: &crate::sync::LegacyRollouts,
-        sid: &str,
-        ts: i64,
-        role: &str,
-        text: &EventText<'_>,
-    ) -> rusqlite::Result<Option<i64>> {
-        let mut stmt = self.store.conn().prepare_cached(
-            "SELECT e.id, e.is_remote, e.ts, e.tool_name, e.files_touched, e.seq
-             FROM events e INDEXED BY idx_events_ts
-             JOIN sessions s ON s.session_id = e.session_id AND s.agent = 'codex'
-             LEFT JOIN transcript_events x ON x.event_id = e.id
-             WHERE e.session_id = ?1 AND e.ts = ?2 AND e.role = ?3 AND e.content = ?4
-               AND e.seq < ?5 AND e.seq != ?6 AND NOT e.is_remote AND x.event_id IS NULL
-               AND NOT EXISTS (SELECT 1 FROM events WHERE session_id = ?1 AND seq = ?6
-                               AND role IN ('handoff','decision','note'))",
-        )?;
-        let mut rows = stmt.query(params![
-            sid,
-            ts,
-            role,
-            text.content,
-            self.legacy_end,
-            self.next_seq
-        ])?;
-        let Some(row) = rows.next()? else {
-            return Ok(None);
-        };
-        let id = row.get(0)?;
-        let seq = row.get::<_, i64>(5)?;
-        if !text.matches(row, Some(ts), false)? || rows.next()?.is_some() {
-            return Ok(None);
-        }
-        let mut others = self.store.conn().prepare_cached(
-            "SELECT l.file_path, c.mtime_ms, c.byte_offset FROM legacy_cursors l
-             LEFT JOIN ingest_cursors c ON c.file_path = l.file_path AND c.next_seq = l.next_seq AND c.mtime_ms != 0
-             LEFT JOIN transcript_files f ON f.path = l.file_path
-             WHERE l.file_path != ?1 AND l.next_seq > ?2 AND NOT EXISTS (
-                SELECT 1 FROM transcript_events WHERE file_id = f.id AND ordinal = ?2 AND part = 0
-             )",
-        )?;
-        let mut cursors = others.query(params![self.path, seq])?;
-        while let Some(row) = cursors.next()? {
-            let path: String = row.get(0)?;
-            let saved = row.get::<_, Option<i64>>(1)?.zip(row.get(2)?);
-            if rollouts.could_own(Path::new(&path), sid, saved) {
-                return Ok(None);
-            }
-        }
-        Ok(Some(id))
-    }
-}
-
 impl Store {
     #[cfg(test)]
     pub(crate) fn in_memory() -> Self {
         Self::open(Path::new(":memory:")).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_session(&self, sid: &str, thread: Option<&str>, agent: &str, ts: i64) {
+        self.upsert_session(sid, thread, agent, None, None, ts, None, false)
+            .unwrap();
     }
 
     pub fn open(db_path: &Path) -> Result<Self, String> {
@@ -2089,10 +1774,8 @@ mod tests {
 
     #[test]
     fn legacy_peer_turn_in_a_local_session_does_not_swallow_the_next_local_turn() {
-        let store = Store::open(Path::new(":memory:")).unwrap();
-        store
-            .upsert_session("s", Some("t"), "codex", None, None, 1, None, false)
-            .unwrap();
+        let store = Store::in_memory();
+        store.seed_session("s", Some("t"), "codex", 1);
         store
             .conn()
             .execute_batch(
@@ -2116,7 +1799,7 @@ mod tests {
 
     #[test]
     fn copied_database_keeps_a_writable_fork_when_the_original_claims_its_suffix() {
-        let store = Store::open(Path::new(":memory:")).unwrap();
+        let store = Store::in_memory();
         store.conn().execute_batch(
             "UPDATE remote_state SET legacy_suffix = 'ffffffff';
              INSERT INTO sessions(session_id, machine_id, agent, started_at, updated_at)
@@ -2124,9 +1807,7 @@ mod tests {
              INSERT INTO events(session_id, seq, ts, role, content, is_remote)
              VALUES ('s', 0, 1, 'user', 'opening', 1), ('s:local:ffffffff', 1, 2, 'user', 'original', 1);"
         ).unwrap();
-        store
-            .upsert_session("s", Some("local"), "codex", None, None, 2, None, false)
-            .unwrap();
+        store.seed_session("s", Some("local"), "codex", 2);
         store
             .append_event("s", Some(0), 1, "user", None, "opening", None)
             .unwrap();
@@ -2216,55 +1897,39 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_append_search_read_and_readonly_sql() {
-        let path = env::temp_dir().join(format!("rem-test-{}.db", now_ms()));
-        let mut store = Store::open(&path).unwrap();
-        store
-            .upsert_session(
-                "sess-1",
-                Some("thread-1"),
-                "claude-code",
-                Some("main"),
-                Some("abc1234"),
+    fn session_titles_and_event_roundtrip() {
+        let store = Store::in_memory();
+        // Later automatic titles can't replace the first. An explicit title can.
+        let redacted = "Debug sk-proj-[REDACTED] failure";
+        for (ts, thread, title, custom, expected) in [
+            (
                 1000,
-                Some("Fix auth"),
+                Some("thread-1"),
+                "Debug sk-proj-1234567890abcdef1234567890 failure",
                 false,
-            )
-            .unwrap();
-        // Auto-title must not overwrite existing title.
-        store
-            .upsert_session(
-                "sess-1",
-                None,
-                "claude-code",
-                Some("main"),
-                Some("abc1234"),
-                1005,
-                Some("Tool output"),
-                false,
-            )
-            .unwrap();
-        let sessions = store
-            .list_sessions(None, None, Some("thread-1"), None, 10)
-            .unwrap();
-        assert_eq!(sessions[0].title.as_deref(), Some("Fix auth"));
-        assert_eq!(sessions[0].thread_id.as_deref(), Some("thread-1"));
-
-        // Explicit overwrite (e.g. custom-title) must overwrite.
-        store
-            .upsert_session(
-                "sess-1",
-                None,
-                "claude-code",
-                Some("main"),
-                Some("abc1234"),
-                1006,
-                Some("Custom Title"),
-                true,
-            )
-            .unwrap();
-        let sessions = store.list_sessions(None, None, None, None, 10).unwrap();
-        assert_eq!(sessions[0].title.as_deref(), Some("Custom Title"));
+                redacted,
+            ),
+            (1005, None, "Tool output", false, redacted),
+            (1006, None, "Custom title", true, "Custom title"),
+        ] {
+            store
+                .upsert_session(
+                    "sess-1",
+                    thread,
+                    "claude-code",
+                    Some("main"),
+                    Some("abc1234"),
+                    ts,
+                    Some(title),
+                    custom,
+                )
+                .unwrap();
+            let sessions = store
+                .list_sessions(None, None, Some("thread-1"), None, 10)
+                .unwrap();
+            assert_eq!(sessions[0].title.as_deref(), Some(expected));
+            assert_eq!(sessions[0].thread_id.as_deref(), Some("thread-1"));
+        }
 
         let s0 = store
             .append_event(
@@ -2302,17 +1967,6 @@ mod tests {
             .unwrap()
             .events;
         assert_eq!(events.len(), 2);
-
-        let res = store
-            .query_read_only("SELECT COUNT(*) AS n FROM events", 10)
-            .unwrap();
-        assert_eq!(res.rows[0]["n"], 2);
-        assert!(!res.truncated);
-        assert!(store.query_read_only("DELETE FROM events", 10).is_err());
-
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 
     #[test]
@@ -2405,32 +2059,6 @@ mod tests {
     }
 
     #[test]
-    fn session_title_is_redacted() {
-        let path = env::temp_dir().join(format!("rem-title-redact-{}.db", now_ms()));
-        let store = Store::open(&path).unwrap();
-        store
-            .upsert_session(
-                "s-secret",
-                None,
-                "claude-code",
-                Some("main"),
-                None,
-                1000,
-                Some("Debug sk-proj-1234567890abcdef1234567890 failure"),
-                false,
-            )
-            .unwrap();
-        let sessions = store.list_sessions(None, None, None, None, 10).unwrap();
-        assert_eq!(
-            sessions[0].title.as_deref(),
-            Some("Debug sk-proj-[REDACTED] failure")
-        );
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
-    }
-
-    #[test]
     fn query_timeout_aborts_runaway_sql() {
         let dir = env::temp_dir().join(format!("rem-timeout-{}", now_ms()));
         let mut store = Store::open(&dir.join("rem.db")).unwrap();
@@ -2453,9 +2081,7 @@ mod tests {
     fn read_only_authorizer_blocks_side_effects_and_allows_fts_and_introspection() {
         let dir = env::temp_dir().join(format!("rem-auth-{}", now_ms()));
         let mut store = Store::open(&dir.join("rem.db")).unwrap();
-        store
-            .upsert_session("s", None, "codex", None, None, 0, None, false)
-            .unwrap();
+        store.seed_session("s", None, "codex", 0);
         store
             .append_event("s", None, 1, "user", None, "test authorizer", None)
             .unwrap();
@@ -2467,6 +2093,7 @@ mod tests {
         let fts = store.query_read_only(sql, 10).unwrap();
         assert_eq!(fts.rows[0]["snip"], "test [authorizer]");
         assert_eq!(fts.rows[0]["hl"], "test <authorizer>");
+        assert!(!fts.truncated);
 
         let heap_limit = |s: &Store| {
             s.conn()
@@ -2487,6 +2114,7 @@ mod tests {
             "EXPLAIN DETACH DATABASE main",
             "EXPLAIN INSERT INTO events DEFAULT VALUES",
             "UPDATE events SET role = 'x'",
+            "DELETE FROM events",
             "EXPLAIN CREATE TEMP TABLE scratch(x)",
             "EXPLAIN BEGIN",
             "SAVEPOINT sp1",
@@ -2501,6 +2129,10 @@ mod tests {
             assert!(store.query_read_only(sql, 10).is_err(), "allowed {sql}");
         }
         assert!(!target.exists());
+        let count = store
+            .query_read_only("SELECT COUNT(*) AS n FROM events", 10)
+            .unwrap();
+        assert_eq!(count.rows[0]["n"], 1);
 
         // Trailing statements are ignored. Neither global nor connection settings changed.
         let sql =
@@ -2558,8 +2190,7 @@ mod tests {
 
     #[test]
     fn adopted_sessions_and_subagents_label_origin_and_skip_branch_filter() {
-        let path = env::temp_dir().join(format!("rem-origin-{}.db", now_ms()));
-        let store = Store::open(&path).unwrap();
+        let store = Store::in_memory();
 
         for (sid, tid, ts) in [
             ("local-1", Some("t-local"), 1000),
@@ -2607,16 +2238,11 @@ mod tests {
             .unwrap();
         assert_eq!(main_hits.len(), 2);
         assert!(main_hits.iter().all(|h| h.origin.is_none()));
-
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 
     #[test]
     fn role_weighted_search_boosts_decisions_and_suppresses_rem_self_echoes() {
-        let path = env::temp_dir().join(format!("rem-rank-{}.db", now_ms()));
-        let store = Store::open(&path).unwrap();
+        let store = Store::in_memory();
         store
             .upsert_session(
                 "s1",
@@ -2629,137 +2255,44 @@ mod tests {
                 false,
             )
             .unwrap();
-        store
-            .append_event(
-                "s1",
-                Some(0),
-                1001,
-                "tool_call",
-                Some("mcp__rem__memory_append"),
-                "mcp__rem__memory_append: {\"content\":\"cross-project adoption decision\"}",
-                None,
-            )
-            .unwrap();
-        store
-            .append_event(
-                "s1",
-                Some(1),
-                1002,
-                "tool_result",
-                None,
-                "{\"db_path\":\"/tmp/rem.db\",\"hits\":[{\"snippet\":\"cross-project adoption decision\"}]}",
-                None,
-            )
-            .unwrap();
-        store
-            .append_event(
-                "s1",
-                Some(2),
-                1003,
-                "decision",
-                None,
-                "User decision: cross-project adoption is automatic only.",
-                None,
-            )
-            .unwrap();
-
-        // Antigravity pretty-prints rem results; another server's memory tool is not rem.
-        store
-            .append_event(
-                "s1",
-                Some(3),
-                1004,
-                "tool_result",
-                None,
-                "{\n  \"canonical_root\": \"/tmp\",\n  \"note\": \"cross-project adoption\"\n}",
-                None,
-            )
-            .unwrap();
-        store
-            .append_event(
-                "s1",
-                Some(4),
-                1005,
-                "tool_call",
-                Some("mcp__memory__create_entities"),
-                "cross-project adoption entity",
-                None,
-            )
-            .unwrap();
-        // Codex wraps the call in an `exec` script and the result in its script output.
-        store
-            .append_event(
-                "s1",
-                Some(5),
-                1006,
-                "tool_call",
-                Some("exec"),
-                "exec: await tools.mcp__rem__memory_search({query:\"cross-project adoption\"})",
-                None,
-            )
-            .unwrap();
-        store
-            .append_event(
-                "s1",
-                Some(6),
-                1007,
-                "tool_result",
-                None,
-                "Script completed\nOutput:\n[{\"type\":\"text\",\"text\":\"{\\\"db_path\\\":\\\"/tmp\\\",\\\"query\\\":\\\"cross-project adoption\\\"}\"}]",
-                None,
-            )
-            .unwrap();
-
-        // Default search (role = None) suppresses rem self-echoes and puts decision first.
-        let hits = store
-            .search("cross-project adoption", None, None, None, None, None, 10)
-            .unwrap();
+        let events = [
+            ("tool_call", Some("mcp__rem__memory_append"), "mcp__rem__memory_append: {\"content\":\"cross-project adoption decision\"}"),
+            ("tool_result", None, "{\"db_path\":\"/tmp/rem.db\",\"hits\":[{\"snippet\":\"cross-project adoption decision\"}]}"),
+            ("decision", None, "User decision: cross-project adoption is automatic only."),
+            // Pretty-printed rem output and a different server's memory tool.
+            ("tool_result", None, "{\n  \"canonical_root\": \"/tmp\",\n  \"note\": \"cross-project adoption\"\n}"),
+            ("tool_call", Some("mcp__memory__create_entities"), "cross-project adoption entity"),
+            // Codex wraps the call and result in an exec script.
+            ("tool_call", Some("exec"), "exec: await tools.mcp__rem__memory_search({query:\"cross-project adoption\"})"),
+            ("tool_result", None, "Script completed\nOutput:\n[{\"type\":\"text\",\"text\":\"{\\\"db_path\\\":\\\"/tmp\\\",\\\"query\\\":\\\"cross-project adoption\\\"}\"}]"),
+        ];
+        for (i, (role, tool, text)) in events.into_iter().enumerate() {
+            let seq = i as i64;
+            store
+                .append_event("s1", Some(seq), 1001 + seq, role, tool, text, None)
+                .unwrap();
+        }
+        let search = |query, role| {
+            store
+                .search(query, None, role, None, None, None, 10)
+                .unwrap()
+        };
+        let hits = search("cross-project adoption", None);
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].role, "decision");
         assert_eq!(
             hits[1].tool_name.as_deref(),
             Some("mcp__memory__create_entities")
         );
-
-        // Escaping a hyphenated token keeps explicit boolean operators intact.
-        let none = store
-            .search(
-                "cross-project AND nonexistentword",
-                None,
-                None,
-                None,
-                None,
-                None,
-                10,
-            )
-            .unwrap();
-        assert!(none.is_empty());
-
-        // Explicit role="tool_call" still finds raw append-only tool_call events.
-        let raw_calls = store
-            .search(
-                "cross-project adoption",
-                None,
-                Some("tool_call"),
-                None,
-                None,
-                None,
-                10,
-            )
-            .unwrap();
-        assert_eq!(raw_calls.len(), 3);
-
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+        // Explicit roles still expose the original calls.
+        assert_eq!(search("cross-project adoption", Some("tool_call")).len(), 3);
+        assert!(search("cross-project AND nonexistentword", None).is_empty());
     }
 
     #[test]
     fn antigravity_wrappers_hide_only_rem_calls_before_limiting() {
-        let store = Store::open(Path::new(":memory:")).unwrap();
-        store
-            .upsert_session("s", None, "antigravity", None, None, 1, None, false)
-            .unwrap();
+        let store = Store::in_memory();
+        store.seed_session("s", None, "antigravity", 1);
         let wrapper = |server, tool| {
             let args = serde_json::json!({
                 "Arguments": {"query": "needle", "padding": "x".repeat(300)},
@@ -2800,12 +2333,9 @@ mod tests {
 
     #[test]
     fn search_excludes_only_the_exact_caller_session() {
-        let path = env::temp_dir().join(format!("rem-exclude-{}.db", now_ms()));
-        let store = Store::open(&path).unwrap();
+        let store = Store::in_memory();
         for sid in ["live", "live:local:ordinary", "live:subagent:a", "older"] {
-            store
-                .upsert_session(sid, None, "claude-code", None, None, 1000, None, false)
-                .unwrap();
+            store.seed_session(sid, None, "claude-code", 1000);
             store
                 .append_event(sid, Some(0), 1000, "user", None, "roadmap", None)
                 .unwrap();
@@ -2828,16 +2358,11 @@ mod tests {
             ids(Some("live")),
             ["live:local:ordinary", "live:subagent:a", "older"]
         );
-
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 
     #[test]
     fn relaxed_or_fallback() {
-        let path = env::temp_dir().join(format!("rem-relaxed-{}.db", now_ms()));
-        let store = Store::open(&path).unwrap();
+        let store = Store::in_memory();
         store
             .upsert_session("s1", None, "claude", Some("main"), None, 1000, None, false)
             .unwrap();
@@ -2853,36 +2378,14 @@ mod tests {
             )
             .unwrap();
 
-        // Bare/misplaced boolean operators fall back to literal matching instead of throwing an FTS5 error.
-        assert!(store
-            .search("NOT NULL", None, None, None, None, None, 10)
-            .is_ok());
-        assert!(store
-            .search("foo AND", None, None, None, None, None, 10)
-            .is_ok());
-        assert!(store
-            .search("   ", None, None, None, None, None, 10)
-            .unwrap()
-            .is_empty());
-
-        // Non-verbatim word ("disable") fails strict AND and falls back to OR.
-        let hits = store
-            .search(
-                "disable idle cutoff adopted threads",
-                None,
-                None,
-                None,
-                None,
-                None,
-                5,
-            )
-            .unwrap();
+        let search = |q| store.search(q, None, None, None, None, None, 5).unwrap();
+        // Treat misplaced operators literally. Only the relaxed OR query finds "idle".
+        for q in ["NOT NULL", "foo AND", "   "] {
+            assert!(search(q).is_empty(), "{q}");
+        }
+        let hits = search("disable idle cutoff adopted threads");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].role, "decision");
-
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 
     #[test]
@@ -2917,9 +2420,7 @@ mod tests {
     #[test]
     fn replay_keeps_repeated_turns_when_ordinals_or_headers_move() {
         let store = Store::in_memory();
-        store
-            .upsert_session("s", None, "codex", None, None, 1, None, false)
-            .unwrap();
+        store.seed_session("s", None, "codex", 1);
         let replay = |lines: &[(u64, &str)]| {
             let mut source = Transcript::new(&store, "log", 0);
             lines
@@ -2951,9 +2452,7 @@ mod tests {
     #[test]
     fn replay_never_reuses_a_timestamp_match_or_crosses_parts() {
         let store = Store::in_memory();
-        store
-            .upsert_session("s", None, "claude-code", None, None, 1, None, false)
-            .unwrap();
+        store.seed_session("s", None, "claude-code", 1);
         let line = |source: &mut Transcript, pos, texts: &[&str]| {
             let parts = texts
                 .iter()
@@ -2982,9 +2481,7 @@ mod tests {
     fn shifted_legacy_replay_does_not_claim_ambiguous_turns() {
         for case in ["other file", "note", "past cursor", "repeated timestamp"] {
             let store = Store::in_memory();
-            store
-                .upsert_session("s", None, "codex", None, None, 1, None, false)
-                .unwrap();
+            store.seed_session("s", None, "codex", 1);
             let end = if case == "past cursor" { 1 } else { 3 };
             store
                 .conn()
@@ -3022,10 +2519,8 @@ mod tests {
 
     #[test]
     fn replay_matches_identical_legacy_turns_by_their_original_ordinal() {
-        let store = Store::open(Path::new(":memory:")).unwrap();
-        store
-            .upsert_session("one", None, "codex", None, None, 1, None, false)
-            .unwrap();
+        let store = Store::in_memory();
+        store.seed_session("one", None, "codex", 1);
         for (ts, role, text) in [
             (10, "user", "A"),
             (15, "note", "manual"),
@@ -3059,7 +2554,7 @@ mod tests {
 
     #[test]
     fn caller_thread_claims_unowned_notes_before_the_first_handoff() {
-        let store = Store::open(Path::new(":memory:")).unwrap();
+        let store = Store::in_memory();
         let append = |sid: &str, thread: Option<&str>| {
             store
                 .append_manual_event(
@@ -3079,9 +2574,7 @@ mod tests {
                 .unwrap();
         };
         let assign = |sid, thread| {
-            store
-                .upsert_session(sid, Some(thread), "codex", None, None, 2, None, false)
-                .unwrap();
+            store.seed_session(sid, Some(thread), "codex", 2);
         };
         append("one", None);
         append("one", Some("side"));

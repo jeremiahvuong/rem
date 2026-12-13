@@ -710,12 +710,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn fnv1a_is_deterministic() {
-        assert_eq!(fnv1a_64(b"/tmp/demo"), fnv1a_64(b"/tmp/demo"));
-        assert_ne!(fnv1a_64(b"/tmp/a"), fnv1a_64(b"/tmp/b"));
-    }
-
-    #[test]
     fn broken_dot_git_file_does_not_resolve_as_repo() {
         let base = temp_dir("broken-git");
         fs::write(base.join(".git"), "gitdir: /nonexistent/deleted/worktree\n").unwrap();
@@ -1114,7 +1108,8 @@ pub(crate) mod tests {
             .unwrap()
             .remotes()
             .unwrap();
-        assert_eq!(remotes.key, project_key("host/org/app").unwrap());
+        // Changing the key would strand existing replicas in a different namespace.
+        assert_eq!(remotes.key, "app-8841da6385913f66");
         assert!(remotes.contains("https://host/org/app"));
         assert!(remotes.contains("git@host:org/other.git"));
         assert!(remotes.contains(root.join("mirror").to_str().unwrap()));

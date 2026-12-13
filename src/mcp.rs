@@ -966,18 +966,7 @@ mod tests {
     fn search_branch_hint_and_read_roles() {
         let mut project = TestProject::new("mcp");
         let store = project.store();
-        store
-            .upsert_session(
-                "ag-1",
-                Some("t-1"),
-                "antigravity",
-                None,
-                None,
-                1000,
-                None,
-                false,
-            )
-            .unwrap();
+        store.seed_session("ag-1", Some("t-1"), "antigravity", 1000);
         store
             .append_event(
                 "ag-1",
@@ -1046,18 +1035,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        store
-            .upsert_session(
-                "s1:subagent:a",
-                None,
-                "claude-code",
-                None,
-                None,
-                1000,
-                None,
-                false,
-            )
-            .unwrap();
+        store.seed_session("s1:subagent:a", None, "claude-code", 1000);
         // 33 tool results, then a long roadmap answer at seq 33.
         for seq in 0..33 {
             store
@@ -1170,9 +1148,7 @@ mod tests {
 
         // A memory_read result ingested as a tool_result is hidden from default search.
         let store = project.store();
-        store
-            .upsert_session("echo", None, "claude-code", None, None, 3000, None, false)
-            .unwrap();
+        store.seed_session("echo", None, "claude-code", 3000);
         store
             .append_event("echo", Some(0), 3000, "tool_result", None, &raw_text, None)
             .unwrap();
@@ -1217,9 +1193,7 @@ mod tests {
         let text = "p".repeat(30_000);
         let mut expected = Vec::new();
         for (sid, count, ts) in [("s1", 12, 1000), ("s2", 4, 2000)] {
-            store
-                .upsert_session(sid, Some("t"), "codex", None, None, ts, None, false)
-                .unwrap();
+            store.seed_session(sid, Some("t"), "codex", ts);
             for i in 0..count {
                 let seq = 2 * i;
                 store
@@ -1323,9 +1297,7 @@ mod tests {
         assert!(err.contains("first query row"));
 
         let store = project.store();
-        store
-            .upsert_session("echo", None, "codex", None, None, 0, None, false)
-            .unwrap();
+        store.seed_session("echo", None, "codex", 0);
         store
             .append_event("echo", None, 1, "tool_result", None, &raw, None)
             .unwrap();

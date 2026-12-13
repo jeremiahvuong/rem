@@ -1236,15 +1236,8 @@ mod tests {
     impl Machine {
         fn new(base: &Path, repo: &str, origin: &str, cache: &str) -> Self {
             let dir = base.join(repo);
-            fs::create_dir_all(&dir).unwrap();
-            for args in [&["init", "-q"][..], &["remote", "add", "origin", origin]] {
-                assert!(Command::new("git")
-                    .args(args)
-                    .current_dir(&dir)
-                    .status()
-                    .unwrap()
-                    .success());
-            }
+            crate::project::tests::git(&dir, &["init", "-q"]);
+            crate::project::tests::git(&dir, &["remote", "add", "origin", origin]);
             let ctx = ProjectContext::resolve(Some(&dir)).unwrap();
             let store = Store::open(&ctx.db_path).unwrap();
             let sync_git = cache_path(&base.join(cache), &ctx.db_path);
@@ -1561,10 +1554,8 @@ mod tests {
 
     #[test]
     fn imported_tool_fields_match_local_redaction_on_replay() {
-        let store = Store::open(Path::new(":memory:")).unwrap();
-        store
-            .upsert_session("s", None, "agent", None, None, 1, None, false)
-            .unwrap();
+        let store = Store::in_memory();
+        store.seed_session("s", None, "agent", 1);
         let raw = "sk-proj-1234567890abcdef1234567890";
         let ev = WireEvent {
             wire_seq: 1,
@@ -1603,10 +1594,8 @@ mod tests {
 
     #[test]
     fn legacy_tool_fields_match_without_editing_history_or_merging_distinct_redacted_calls() {
-        let store = Store::open(Path::new(":memory:")).unwrap();
-        store
-            .upsert_session("s", None, "agent", None, None, 1, None, false)
-            .unwrap();
+        let store = Store::in_memory();
+        store.seed_session("s", None, "agent", 1);
         let raw = "sk-proj-1234567890abcdef1234567890";
         store
             .conn()
@@ -1648,9 +1637,7 @@ mod tests {
             ev.insert(&store, "r", "peer").unwrap(),
             Import::Inserted
         ));
-        store
-            .upsert_session("r", None, "agent", None, None, 1, None, false)
-            .unwrap();
+        store.seed_session("r", None, "agent", 1);
         let other = "sk-proj-0000000000000000000000000";
         store
             .append_event("r", Some(0), 3, &ev.role, Some(other), "read", Some(other))

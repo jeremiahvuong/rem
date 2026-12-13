@@ -1332,6 +1332,10 @@ mod tests {
             let new = |name, dest| {
                 let m = Machine::new(&base, &format!("{alias}-{name}"), alias, "cache");
                 let dir = &m.ctx.canonical_root;
+                // The primary worktree's origin takes precedence over a shared upstream.
+                git(dir, &["config", "extensions.worktreeConfig", "true"]);
+                git(dir, &["config", "--unset", "remote.origin.url"]);
+                git(dir, &["config", "--worktree", "remote.origin.url", alias]);
                 git(
                     dir,
                     &["remote", "add", "upstream", "https://mirror.invalid/app"],

@@ -613,9 +613,11 @@ fn read_remotes(repo: &GitRepo) -> Option<ProjectRemotes> {
                 .args(args)
                 .output()
                 .ok()?;
-            out.status
-                .success()
-                .then(|| String::from_utf8(out.stdout).ok())?
+            // config --get-regexp returns 1 when this checkout has no matches.
+            match (args[0], out.status.code()) {
+                (_, Some(0)) | ("config", Some(1)) => String::from_utf8(out.stdout).ok(),
+                _ => None,
+            }
         };
         let config = git(&[
             "config",
@@ -641,7 +643,7 @@ fn read_remotes(repo: &GitRepo) -> Option<ProjectRemotes> {
             let (remote, field) = name.strip_prefix("remote.")?.rsplit_once('.')?;
             names.insert(remote);
             // Inherited remotes are guarded but cannot opt a project into sync.
-            if scope == "local" && field == "url" {
+            if matches!(scope, "local" | "worktree") && field == "url" {
                 first.get_or_insert(remote);
                 if remote == "origin" {
                     origin.get_or_insert(remote);
@@ -1242,11 +1244,26 @@ pub(crate) mod tests {
         }
         // Without a git remote there is nothing to match across machines, so it never syncs.
         let dir = env::temp_dir().join(format!("rem-nokey-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        assert!(ProjectContext::resolve(Some(&dir))
-            .unwrap()
-            .remotes()
-            .is_none());
+        git(&dir, &["init", "-q"]);
+        let ctx = ProjectContext::resolve(Some(&dir)).unwrap();
+        assert!(ctx.remotes().is_none());
+
+        // A linked checkout can share a database without any remotes of its own.
+        git(&dir, &["config", "extensions.worktreeConfig", "true"]);
+        git(
+            &dir,
+            &["config", "--worktree", "remote.origin.url", urls[0]],
+        );
+        git(
+            &dir,
+            &[
+                "worktree", "add", "-q", "--orphan", "-b", "linked", "linked",
+            ],
+        );
+        let linked = ProjectContext::resolve(Some(&dir.join("linked"))).unwrap();
+        let key = project_key("github.com/jeremiahvuong/rem").unwrap();
+        assert_eq!(ctx.remotes().unwrap().key, key);
+        assert_eq!(linked.remotes().unwrap().key, key);
         let _ = fs::remove_dir_all(&dir);
     }
 }

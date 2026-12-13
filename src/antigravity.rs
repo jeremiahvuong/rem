@@ -12,11 +12,10 @@ use crate::db::{
     is_manual_session_id, now_ms, open_foreign, AppendError, Cursor, Store, Transcript,
 };
 use crate::sync::{
-    clean_user_prompt, extract_file_paths_from_json, file_mtime_and_len, first_line_title,
-    CursorMap, ExtractedEvent as Event, ProjectMatcher, SyncStats,
+    clean_user_prompt, file_mtime_and_len, tool_call, CursorMap, ExtractedEvent as Event,
+    PendingSession, ProjectMatcher, SyncStats,
 };
 use rusqlite::Connection;
-use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -157,17 +156,15 @@ fn ingest_conversation(
     let Ok(mut rows) = stmt.query([start_idx as i64]) else {
         return Ok(());
     };
-    let title = (!title.is_empty()).then_some(title);
+    let mut session = PendingSession::new("antigravity");
+    if !title.is_empty() {
+        session.custom_title(title);
+    }
 
     let tx = store.conn().unchecked_transaction()?;
     let mut source = Transcript::new(store, &key, next_seq);
     let mut next_idx = start_idx as i64;
     let mut added = 0usize;
-    let mut session_ensured = false;
-    let mut session_max_ts = 0i64;
-    let mut session_thread_id: Option<String> = None;
-    let mut session_auto_title: Option<String> = None;
-    let mut session_dirty = false;
 
     // Only a clean EOF settles the mtime. Zero forces a retry, even without a timestamp change.
     let cursor_mtime = loop {
@@ -210,69 +207,10 @@ fn ingest_conversation(
         if events.is_empty() && thread_id.is_none() {
             continue;
         }
-        let ts = created_ms.unwrap_or(mtime);
-        let auto_title = if title.is_none() && session_auto_title.is_none() {
-            events
-                .iter()
-                .find(|(r, _, _, _)| r == "user")
-                .map(|(_, _, text, _)| first_line_title(text))
-                .filter(|t| !t.is_empty())
-        } else {
-            None
-        };
-        if !session_ensured {
-            let (sess_title, overwrite) = match title {
-                Some(t) => (Some(t), true),
-                None => (auto_title.as_deref(), false),
-            };
-            store.upsert_session(
-                id,
-                thread_id.as_deref(),
-                "antigravity",
-                None,
-                None,
-                ts,
-                sess_title,
-                overwrite,
-            )?;
-            session_ensured = true;
-            session_max_ts = ts;
-            session_thread_id = thread_id;
-            session_auto_title = auto_title;
-        } else {
-            if ts > session_max_ts {
-                session_max_ts = ts;
-                session_dirty = true;
-            }
-            if let Some(tid) = thread_id {
-                if session_thread_id.as_deref() != Some(tid.as_str()) {
-                    session_thread_id = Some(tid);
-                    session_dirty = true;
-                }
-            }
-            if session_auto_title.is_none() && auto_title.is_some() {
-                session_auto_title = auto_title;
-                session_dirty = true;
-            }
-        }
+        session.record(store, id, created_ms.unwrap_or(mtime), thread_id, &events)?;
         added += source.ingest(id, idx as u64, created_ms, mtime, events)?;
     };
-    if session_dirty {
-        let (sess_title, overwrite) = match title {
-            Some(t) => (Some(t), true),
-            None => (session_auto_title.as_deref(), false),
-        };
-        store.upsert_session(
-            id,
-            session_thread_id.as_deref(),
-            "antigravity",
-            None,
-            None,
-            session_max_ts,
-            sess_title,
-            overwrite,
-        )?;
-    }
+    session.flush(store, id)?;
     let cursor = Cursor {
         offset: next_idx as u64,
         mtime: cursor_mtime,
@@ -334,16 +272,9 @@ fn step_events_and_ts(step_type: i64, p: &[u8]) -> Result<Step, ()> {
                                 _ => {}
                             }
                         }
-                        let name = name.unwrap_or("tool");
-                        let args = args.unwrap_or("");
-                        let files = serde_json::from_str::<Value>(args)
-                            .ok()
-                            .and_then(|v| extract_file_paths_from_json(&v));
-                        out.push((
-                            "tool_call".into(),
-                            Some(name.into()),
-                            format!("{name}: {args}"),
-                            files,
+                        out.push(tool_call(
+                            Some(name.unwrap_or("tool")),
+                            args.unwrap_or_default(),
                         ));
                     }
                 }

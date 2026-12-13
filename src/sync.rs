@@ -314,6 +314,85 @@ fn next_line<'a>(
     Some(std::str::from_utf8(buf).unwrap_or_default().trim())
 }
 
+pub(crate) type ExtractedEvent = (String, Option<String>, String, Option<String>);
+
+/// Create a session before its first event, then batch metadata changes until
+/// the end of the file transaction. A handoff or custom title can arrive alone.
+#[derive(Default)]
+pub(crate) struct PendingSession<'a> {
+    agent: &'static str,
+    git_sha: Option<&'a str>,
+    branch: Option<String>,
+    thread_id: Option<String>,
+    title: Option<String>,
+    custom: bool,
+    max_ts: Option<i64>,
+    dirty: bool,
+}
+
+impl PendingSession<'_> {
+    pub(crate) fn new(agent: &'static str) -> Self {
+        Self {
+            agent,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn custom_title(&mut self, title: &str) {
+        self.title = Some(title.into());
+        self.custom = true;
+        self.dirty = true;
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        store: &Store,
+        sid: &str,
+        ts: i64,
+        thread: Option<String>,
+        events: &[ExtractedEvent],
+    ) -> Result<(), String> {
+        let first = self.max_ts.is_none();
+        if self.max_ts.is_none_or(|prev| ts > prev) {
+            self.max_ts = Some(ts);
+            self.dirty = true;
+        }
+        if thread.is_some() && thread != self.thread_id {
+            self.thread_id = thread;
+            self.dirty = true;
+        }
+        if self.title.is_none() {
+            self.title = events
+                .iter()
+                .find(|(role, ..)| role == "user")
+                .map(|(_, _, text, _)| first_line_title(text))
+                .filter(|title| !title.is_empty());
+            self.dirty |= self.title.is_some();
+        }
+        if first {
+            self.flush(store, sid)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush(&mut self, store: &Store, sid: &str) -> Result<(), String> {
+        if let Some(ts) = self.max_ts.filter(|_| self.dirty) {
+            store.upsert_session(
+                sid,
+                self.thread_id.as_deref(),
+                self.agent,
+                self.branch.as_deref(),
+                self.git_sha,
+                ts,
+                self.title.as_deref(),
+                self.custom,
+            )?;
+            self.dirty = false;
+        }
+        Ok(())
+    }
+}
+
 /// Claude Code encodes project paths by replacing any non-alphanumeric char (other than `-`) with `-`.
 fn encode_claude_project_dir(path: &Path) -> String {
     path.to_string_lossy()
@@ -470,15 +549,6 @@ fn sync_claude_code(
     result
 }
 
-struct PendingSession {
-    thread_id: Option<String>,
-    branch: Option<String>,
-    max_ts: i64,
-    title: Option<String>,
-    overwrite_title: bool,
-    dirty: bool,
-}
-
 fn ingest_claude_file(
     store: &mut Store,
     matcher: &mut ProjectMatcher<'_>,
@@ -550,154 +620,66 @@ fn ingest_claude_file(
                 continue;
             };
 
-            let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
-            if kind != "user" && kind != "assistant" && kind != "custom-title" {
-                continue;
-            }
-
-            let base_sid = val
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .unwrap_or(fallback_sid);
-            // Subagent files share their parent's sessionId; namespace with agentId to avoid seq collisions.
-            let sid = match val.get("agentId").and_then(Value::as_str) {
-                Some(aid) if !aid.is_empty() => format!("{base_sid}:subagent:{aid}"),
-                _ => base_sid.to_string(),
+            let kind = val["type"].as_str().unwrap_or_default();
+            let (events, thread, title) = match kind {
+                "custom-title" => {
+                    let Some(title) = val["customTitle"].as_str() else {
+                        continue;
+                    };
+                    (Vec::new(), None, Some(title))
+                }
+                "user" | "assistant" => {
+                    let msg = &val["message"];
+                    let role = msg["role"].as_str().unwrap_or(kind);
+                    let (events, thread) = extract_claude_content(role, msg.get("content"));
+                    if events.is_empty() && thread.is_none() {
+                        continue;
+                    }
+                    (events, thread, None)
+                }
+                _ => continue,
             };
 
-            if is_manual_session_id(&sid) {
+            let base = val["sessionId"].as_str().unwrap_or(fallback_sid);
+            if is_manual_session_id(base) {
                 continue;
             }
-            let branch = val.get("gitBranch").and_then(Value::as_str);
-            let timestamp = val
-                .get("sentAtMs")
-                .and_then(Value::as_i64)
-                .or_else(|| parse_iso_ms(val.get("timestamp").and_then(Value::as_str)));
-            let ts = timestamp.unwrap_or(cursor.mtime);
-
-            if kind == "custom-title" {
-                if let Some(title) = val.get("customTitle").and_then(Value::as_str) {
-                    if let Some(ps) = sessions.get_mut(&sid) {
-                        ps.title = Some(title.to_string());
-                        ps.overwrite_title = true;
-                        ps.max_ts = ps.max_ts.max(ts);
-                        if let Some(b) = branch {
-                            ps.branch = Some(b.to_string());
-                        }
-                        ps.dirty = true;
-                    } else {
-                        store.upsert_session(
-                            &sid,
-                            None,
-                            "claude-code",
-                            branch,
-                            None,
-                            ts,
-                            Some(title),
-                            true,
-                        )?;
-                        sessions.insert(
-                            sid,
-                            PendingSession {
-                                thread_id: None,
-                                branch: branch.map(str::to_string),
-                                max_ts: ts,
-                                title: Some(title.to_string()),
-                                overwrite_title: true,
-                                dirty: false,
-                            },
-                        );
-                    }
-                }
-                continue;
-            }
-
-            let Some(msg) = val.get("message") else {
-                continue;
+            // Subagents share the parent session ID but have their own sequence.
+            let subagent = str_at(&val, "agentId").map(|id| format!("{base}:subagent:{id}"));
+            let sid = subagent.as_deref().unwrap_or(base);
+            let timestamp = val["sentAtMs"]
+                .as_i64()
+                .or_else(|| parse_iso_ms(val["timestamp"].as_str()));
+            let session = match sessions.get_mut(sid) {
+                Some(session) => session,
+                None => sessions
+                    .entry(sid.into())
+                    .or_insert_with(|| PendingSession::new("claude-code")),
             };
-            let msg_role = msg.get("role").and_then(Value::as_str).unwrap_or(kind);
-            let content_val = msg.get("content");
-
-            let (cleaned, thread_id) = extract_claude_content(msg_role, content_val);
-            if cleaned.is_empty() && thread_id.is_none() {
-                continue;
+            if let Some(branch) = val["gitBranch"].as_str() {
+                if session.branch.as_deref() != Some(branch) {
+                    session.branch = Some(branch.into());
+                    session.dirty = true;
+                }
             }
-
-            // Only derive an automatic title from actual user text, never from tool_result blocks.
-            let auto_title = cleaned
-                .iter()
-                .find(|(r, _, _, _)| r == "user")
-                .map(|(_, _, text, _)| first_line_title(text))
-                .filter(|t| !t.is_empty());
-
-            if let Some(ps) = sessions.get_mut(&sid) {
-                if ts > ps.max_ts {
-                    ps.max_ts = ts;
-                    ps.dirty = true;
-                }
-                if let Some(tid) = thread_id {
-                    if ps.thread_id.as_deref() != Some(tid.as_str()) {
-                        ps.thread_id = Some(tid);
-                        ps.dirty = true;
-                    }
-                }
-                if let Some(b) = branch {
-                    if ps.branch.as_deref() != Some(b) {
-                        ps.branch = Some(b.to_string());
-                        ps.dirty = true;
-                    }
-                }
-                if ps.title.is_none() && auto_title.is_some() {
-                    ps.title = auto_title;
-                    ps.dirty = true;
-                }
-            } else {
-                store.upsert_session(
-                    &sid,
-                    thread_id.as_deref(),
-                    "claude-code",
-                    branch,
-                    None,
-                    ts,
-                    auto_title.as_deref(),
-                    false,
-                )?;
-                sessions.insert(
-                    sid.clone(),
-                    PendingSession {
-                        thread_id,
-                        branch: branch.map(str::to_string),
-                        max_ts: ts,
-                        title: auto_title,
-                        overwrite_title: false,
-                        dirty: false,
-                    },
-                );
+            if let Some(title) = title {
+                session.custom_title(title);
             }
-
-            added_here += source.ingest(&sid, position, timestamp, cursor.mtime, cleaned)?;
+            session.record(
+                store,
+                sid,
+                timestamp.unwrap_or(cursor.mtime),
+                thread,
+                &events,
+            )?;
+            added_here += source.ingest(sid, position, timestamp, cursor.mtime, events)?;
         }
-
-        for (sid, ps) in sessions {
-            if ps.dirty {
-                store.upsert_session(
-                    &sid,
-                    ps.thread_id.as_deref(),
-                    "claude-code",
-                    ps.branch.as_deref(),
-                    None,
-                    ps.max_ts,
-                    ps.title.as_deref(),
-                    ps.overwrite_title,
-                )?;
-            }
+        for (sid, mut session) in sessions {
+            session.flush(store, &sid)?;
         }
-
         Ok(added_here)
     })
 }
-
-pub(crate) type ExtractedEvent = (String, Option<String>, String, Option<String>);
 
 /// Splits a Claude message into events. User text is cleaned (T3 wrappers, handoff replay) *before*
 /// attachment markers are added, so markers are never stripped and never lead a title. Markers trail
@@ -747,23 +729,11 @@ fn extract_claude_content(
                             None,
                         ));
                     }
-                    "tool_use" => {
-                        let name = block
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
-                        let input = block.get("input");
-                        let files = input.and_then(extract_file_paths_from_json);
-                        let input_str = input
-                            .and_then(|v| serde_json::to_string(v).ok())
-                            .unwrap_or_else(|| "null".to_string());
-                        let body = format!("{}: {}", name.as_deref().unwrap_or("tool"), input_str);
-                        out.push(("tool_call".to_string(), name, body, files));
-                    }
+                    "tool_use" => out.push(json_tool_call(block["name"].as_str(), &block["input"])),
                     "tool_result" => {
                         let text = match block.get("content") {
                             Some(Value::String(s)) => s.clone(),
-                            Some(Value::Array(items)) => text_with_markers(items),
+                            Some(items @ Value::Array(_)) => text_with_markers(Some(items)),
                             Some(other) => other.to_string(),
                             None => String::new(),
                         };
@@ -967,8 +937,9 @@ fn ingest_codex_file(
         return Ok(());
     }
 
-    let branch = payload["git"]["branch"].as_str();
-    let git_sha = payload["git"]["commit_hash"].as_str();
+    let mut session = PendingSession::new("codex");
+    session.branch = payload["git"]["branch"].as_str().map(str::to_owned);
+    session.git_sha = payload["git"]["commit_hash"].as_str();
     log.ingest(
         store,
         cursors,
@@ -976,12 +947,6 @@ fn ingest_codex_file(
         Some(&scan.rollouts),
         |reader, cursor, source| {
             let mut added_here = 0usize;
-            let mut session_ensured = false;
-            let mut session_max_ts = 0i64;
-            let mut session_thread_id: Option<String> = None;
-            let mut session_title: Option<String> = None;
-            let mut session_dirty = false;
-
             loop {
                 let position = cursor.offset;
                 let Some(trimmed) = next_line(reader, &mut buf, cursor) else {
@@ -995,145 +960,93 @@ fn ingest_codex_file(
                     continue;
                 };
 
-                let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
-                if kind != "response_item" {
+                if val["type"] != "response_item" {
                     continue;
                 }
-                let timestamp = parse_iso_ms(val.get("timestamp").and_then(Value::as_str));
-                let ts = timestamp.unwrap_or(cursor.mtime);
-                let Some(p) = val.get("payload") else {
+                let (event, thread) = codex_item(&val["payload"]);
+                if event.is_none() && thread.is_none() {
                     continue;
-                };
-
-                let mut thread_id: Option<String> = None;
-                let ptype = p.get("type").and_then(Value::as_str).unwrap_or("");
-                let parsed: Option<ExtractedEvent> = match ptype {
-                    "message" => {
-                        let role = p.get("role").and_then(Value::as_str).unwrap_or("");
-                        if role == "user" || role == "assistant" {
-                            let (raw, markers) = split_codex_content(p.get("content"));
-                            if is_codex_replay(&raw, role) {
-                                continue;
-                            }
-                            let text = if role == "user" {
-                                let (t, tid) = clean_user_prompt(&raw);
-                                thread_id = tid;
-                                t
-                            } else {
-                                raw
-                            };
-                            let text = append_markers(text, markers);
-                            if text.trim().is_empty() {
-                                None
-                            } else {
-                                Some((role.to_string(), None, text, None))
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                    "function_call" => {
-                        let name = p.get("name").and_then(Value::as_str).map(str::to_string);
-                        let args = p.get("arguments").and_then(Value::as_str).unwrap_or("");
-                        let files = serde_json::from_str::<Value>(args)
-                            .ok()
-                            .and_then(|v| extract_file_paths_from_json(&v));
-                        Some((
-                            "tool_call".to_string(),
-                            name.clone(),
-                            format!("{}: {}", name.as_deref().unwrap_or("tool"), args),
-                            files,
-                        ))
-                    }
-                    "custom_tool_call" => {
-                        let name = p.get("name").and_then(Value::as_str).map(str::to_string);
-                        let input_val = p.get("input");
-                        let input_str = match input_val {
-                            Some(Value::String(s)) => s.clone(),
-                            Some(other) => other.to_string(),
-                            None => String::new(),
-                        };
-                        let files = input_val
-                            .and_then(|v| match v {
-                                Value::String(s) => serde_json::from_str::<Value>(s).ok(),
-                                other => Some(other.clone()),
-                            })
-                            .and_then(|v| extract_file_paths_from_json(&v));
-                        Some((
-                            "tool_call".to_string(),
-                            name.clone(),
-                            format!("{}: {}", name.as_deref().unwrap_or("tool"), input_str),
-                            files,
-                        ))
-                    }
-                    "function_call_output" | "custom_tool_call_output" => {
-                        let out = extract_codex_text(p.get("output"));
-                        if out.is_empty() {
-                            None
-                        } else {
-                            Some(("tool_result".to_string(), None, out, None))
-                        }
-                    }
-                    _ => None,
-                };
-
-                // A bare handoff carries session metadata even if the next turn arrives in a later sync.
-                if parsed.is_some() || thread_id.is_some() {
-                    let auto_title = parsed
-                        .as_ref()
-                        .filter(|(role, ..)| role == "user" && session_title.is_none())
-                        .map(|(_, _, text, _)| first_line_title(text))
-                        .filter(|t| !t.is_empty());
-                    if !session_ensured {
-                        store.upsert_session(
-                            sid,
-                            thread_id.as_deref(),
-                            "codex",
-                            branch,
-                            git_sha,
-                            ts,
-                            auto_title.as_deref(),
-                            false,
-                        )?;
-                        session_ensured = true;
-                        session_max_ts = ts;
-                        session_thread_id = thread_id;
-                        session_title = auto_title;
-                    } else {
-                        if ts > session_max_ts {
-                            session_max_ts = ts;
-                            session_dirty = true;
-                        }
-                        if let Some(tid) = thread_id {
-                            if session_thread_id.as_deref() != Some(tid.as_str()) {
-                                session_thread_id = Some(tid);
-                                session_dirty = true;
-                            }
-                        }
-                        if session_title.is_none() && auto_title.is_some() {
-                            session_title = auto_title;
-                            session_dirty = true;
-                        }
-                    }
                 }
-                added_here += source.ingest(sid, position, timestamp, cursor.mtime, parsed)?;
-            }
-
-            if session_dirty {
-                store.upsert_session(
+                let timestamp = parse_iso_ms(val["timestamp"].as_str());
+                session.record(
+                    store,
                     sid,
-                    session_thread_id.as_deref(),
-                    "codex",
-                    branch,
-                    git_sha,
-                    session_max_ts,
-                    session_title.as_deref(),
-                    false,
+                    timestamp.unwrap_or(cursor.mtime),
+                    thread,
+                    event.as_slice(),
                 )?;
+                added_here += source.ingest(sid, position, timestamp, cursor.mtime, event)?;
             }
-
+            session.flush(store, sid)?;
             Ok(added_here)
         },
+    )
+}
+
+/// A handoff can supply a thread ID without a visible message.
+fn codex_item(p: &Value) -> (Option<ExtractedEvent>, Option<String>) {
+    let mut thread = None;
+    let event = match p["type"].as_str() {
+        Some("message") => {
+            let Some(role @ ("user" | "assistant")) = p["role"].as_str() else {
+                return (None, None);
+            };
+            let (raw, markers) = split_codex_content(p.get("content"));
+            if is_codex_replay(&raw, role) {
+                return (None, None);
+            }
+            let text = if role == "user" {
+                let (text, tid) = clean_user_prompt(&raw);
+                thread = tid;
+                text
+            } else {
+                raw
+            };
+            let text = append_markers(text, markers);
+            (!text.trim().is_empty()).then(|| (role.into(), None, text, None))
+        }
+        Some("function_call") => Some(tool_call(
+            p["name"].as_str(),
+            p["arguments"].as_str().unwrap_or_default(),
+        )),
+        Some("custom_tool_call") => {
+            let name = p["name"].as_str();
+            Some(match p.get("input") {
+                Some(Value::String(s)) => tool_call(name, s),
+                Some(input) => json_tool_call(name, input),
+                None => tool_call(name, ""),
+            })
+        }
+        Some("function_call_output" | "custom_tool_call_output") => {
+            let out = text_with_markers(p.get("output"));
+            (!out.is_empty()).then(|| ("tool_result".into(), None, out, None))
+        }
+        _ => None,
+    };
+    (event, thread)
+}
+
+pub(crate) fn tool_call(name: Option<&str>, args: &str) -> ExtractedEvent {
+    let files = serde_json::from_str::<Value>(args)
+        .ok()
+        .and_then(|v| extract_file_paths_from_json(&v));
+    tool_event(name, args, files)
+}
+
+fn json_tool_call(name: Option<&str>, input: &Value) -> ExtractedEvent {
+    tool_event(name, input, extract_file_paths_from_json(input))
+}
+
+fn tool_event(
+    name: Option<&str>,
+    args: impl std::fmt::Display,
+    files: Option<String>,
+) -> ExtractedEvent {
+    (
+        "tool_call".into(),
+        name.map(str::to_owned),
+        format!("{}: {args}", name.unwrap_or("tool")),
+        files,
     )
 }
 
@@ -1153,7 +1066,7 @@ fn is_codex_replay(text: &str, role: &str) -> bool {
     })
 }
 
-fn extract_codex_text(val: Option<&Value>) -> String {
+fn text_with_markers(val: Option<&Value>) -> String {
     let (text, markers) = split_codex_content(val);
     append_markers(text, markers)
 }
@@ -1187,11 +1100,6 @@ fn split_text_and_markers(items: &[Value]) -> (String, Vec<String>) {
         }
     }
     (text, markers)
-}
-
-fn text_with_markers(items: &[Value]) -> String {
-    let (text, markers) = split_text_and_markers(items);
-    append_markers(text, markers)
 }
 
 /// Appends markers after text (one per line), so titles and prompt cleaning only ever see the text.
@@ -1290,28 +1198,19 @@ fn human_bytes(n: u64) -> String {
     }
 }
 
-pub(crate) fn extract_file_paths_from_json(val: &Value) -> Option<String> {
-    let obj = val.as_object()?;
-    let mut paths = Vec::new();
-    for key in [
+fn extract_file_paths_from_json(val: &Value) -> Option<String> {
+    let paths: Vec<_> = [
         "file_path",
         "path",
         "Path",
         "TargetFile",
         "filePath",
         "filename",
-    ] {
-        if let Some(s) = obj.get(key).and_then(Value::as_str) {
-            if !s.is_empty() {
-                paths.push(s.to_string());
-            }
-        }
-    }
-    if paths.is_empty() {
-        None
-    } else {
-        Some(paths.join(" "))
-    }
+    ]
+    .iter()
+    .filter_map(|key| str_at(val, key))
+    .collect();
+    (!paths.is_empty()).then(|| paths.join(" "))
 }
 
 /// Strip T3 harness wrappers (<t3_code_instructions> ... <user_request>...</user_request>),
@@ -1370,7 +1269,7 @@ pub(crate) fn clean_user_prompt(text: &str) -> (String, Option<String>) {
     (inner.to_string(), thread_id)
 }
 
-pub(crate) fn first_line_title(s: &str) -> String {
+fn first_line_title(s: &str) -> String {
     let line = s
         .lines()
         .map(str::trim)

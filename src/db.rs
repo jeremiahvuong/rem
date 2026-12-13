@@ -1125,10 +1125,13 @@ impl QuoteState {
         {
             return true;
         }
+        let outer_close = closes_literal(s, next)
+            || s.get(next)
+                .is_none_or(|&c| c.is_ascii_whitespace() || matches!(c, b'|' | b'&' | b'>' | b'<'));
         self.stack[..self.top - 1].iter().any(|&(sq, sw, _)| {
             b == sq
-                && (width == sw || (sq == b'"' && width < sw && closes_literal(s, next)))
-                && closes_literal(s, next)
+                && ((width == sw && outer_close)
+                    || (sq == b'"' && width < sw && closes_literal(s, next)))
         })
     }
 }
@@ -1166,7 +1169,10 @@ fn is_pad_terminator(
     quotes: &QuoteState,
     multiline: Option<(u8, usize)>,
 ) -> bool {
-    if s[p..].starts_with(b"...") || s[p..].starts_with("…".as_bytes()) {
+    if s[p..].starts_with(b"...")
+        || s[p..].starts_with("…".as_bytes())
+        || skip_html_break(s, p).is_some()
+    {
         return true;
     }
     match next_unescaped_byte(s, p) {
@@ -1176,17 +1182,21 @@ fn is_pad_terminator(
                 || matches!(b, b'\n' | b'\r' | b';' | b',' | b')' | b'}' | b']')
                 || (b == b'`'
                     && s.get(np)
-                        .is_none_or(|&c| !is_word_byte(c) && !matches!(c, b'/' | b'$')))
+                        .is_none_or(|&c| !is_word_byte(c) && !matches!(c, b'/' | b'$' | b'(')))
                 || (b == b'<'
-                    && s.get(np) == Some(&b'/')
-                    && {
-                        let tag = scan(s, np + 1, |c| {
-                            c.is_ascii_alphanumeric() || matches!(c, b':' | b'_' | b'.' | b'-')
-                        });
-                        let ws = scan(s, tag, |c| c.is_ascii_whitespace());
-                        let close = if s.get(ws) == Some(&b'/') { ws + 1 } else { ws };
-                        s.get(close) == Some(&b'>')
-                    })
+                    && next_unescaped_byte(s, np).is_some_and(|(sl, after_sl)| {
+                        sl == b'/' && {
+                            let tag = scan(s, after_sl, |c| {
+                                c.is_ascii_alphanumeric() || matches!(c, b':' | b'_' | b'.' | b'-')
+                            });
+                            let ws = scan(s, tag, |c| c.is_ascii_whitespace());
+                            let close = match next_unescaped_byte(s, ws) {
+                                Some((b'/', after_s)) => after_s,
+                                _ => ws,
+                            };
+                            next_unescaped_byte(s, close).is_some_and(|(gt, _)| gt == b'>')
+                        }
+                    }))
                 || (b == b'.'
                     && (next_unescaped_byte(s, np)
                         .is_none_or(|(c, _)| !is_word_byte(c) && c != b'/' && c != b'.')
@@ -2060,18 +2070,41 @@ fn find_matching_pem_end(s: &[u8], partial: usize, end: usize, marker: &[u8]) ->
     None
 }
 
+fn has_unmatched_closer(line: &[u8]) -> bool {
+    let (mut brace, mut bracket) = (0usize, 0usize);
+    for &b in line {
+        match b {
+            b'{' => brace += 1,
+            b'}' if brace > 0 => brace -= 1,
+            b'}' => return true,
+            b'[' => bracket += 1,
+            b']' if bracket > 0 => bracket -= 1,
+            b']' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 // Classify a single wrapped line (e.g. `K+="..."`, `echo "..." >> k`, `f.write("...\n")`)
 // for truncated keys that lack `-----END`. Returns `(kind, tok_end, tok_len)`:
 // kind 0 = non-key, 1 = pending header/empty quote, 2 = short quoted chunk, 3 = strong body line,
-// 4 = hard structural boundary (PEM_BEGIN, closing `}`/`]`, or sibling `:` property).
+// 4 = hard structural boundary (PEM_BEGIN, unmatched closing `}`/`]`, or sibling `:` property).
 fn classify_wrapped_line(s: &[u8], line_start: usize, line_end: usize, saw_body: bool, prev_len: usize) -> (u8, usize, usize) {
     let line = &s[line_start..line_end];
     let trimmed = line.trim_ascii();
+    let is_yaml_key = !armor_header(trimmed) && {
+        let k = trimmed
+            .iter()
+            .take_while(|&&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+            .count();
+        k > 0
+            && trimmed.get(k) == Some(&b':')
+            && trimmed.get(k + 1).is_none_or(|&c| horizontal(c))
+    };
     if line.windows(PEM_BEGIN.len()).any(|w| w == PEM_BEGIN)
-        || trimmed.starts_with(b"}")
-        || trimmed.starts_with(b"]")
-        || trimmed.ends_with(b"}")
-        || trimmed.ends_with(b"]")
+        || has_unmatched_closer(trimmed)
+        || is_yaml_key
     {
         return (4, line_start, 0);
     }
@@ -2161,9 +2194,7 @@ fn classify_wrapped_line(s: &[u8], line_start: usize, line_end: usize, saw_body:
         if tok.len >= 4 && pad_len <= 2 {
             let starts_slash = tok.prefix[0] == b'/';
             let looks_path = !(saw_body
-                && prev_len >= 16
-                && tok.len == prev_len
-                && tok.has_upper2)
+                && (pad_len > 0 || tok.has_plus || (prev_len >= 16 && tok.len == prev_len)))
                 && ((starts_slash && (tok.slash_count >= 2 || !tok.has_upper2 || !tok.has_digit))
                     || (tok.slash_count > 0 && !tok.has_upper && !tok.has_plus)
                     || (tok.slash_count >= 2 && !tok.has_upper2 && !tok.has_plus));
@@ -2228,20 +2259,27 @@ fn classify_wrapped_line(s: &[u8], line_start: usize, line_end: usize, saw_body:
 
 fn extend_wrapped_truncated_pem(s: &[u8], partial: usize) -> usize {
     let mut nl_rel = None;
+    let (mut brace, mut bracket) = (0usize, 0usize);
     for (k, &b) in s[partial..].iter().enumerate().take(128) {
         if matches!(b, b'\n' | b'\r') {
             nl_rel = Some(k);
             break;
         }
-        let trailing_semi = b == b';'
-            && s[partial + k + 1..]
+        match b {
+            b'{' => brace += 1,
+            b'}' if brace > 0 => brace -= 1,
+            b'[' => bracket += 1,
+            b']' if bracket > 0 => bracket -= 1,
+            b',' | b'}' | b']' => return partial,
+            b';' if s[partial + k + 1..]
                 .iter()
                 .take_while(|&&c| !matches!(c, b'\n' | b'\r'))
-                .all(|&c| horizontal(c));
-        if (matches!(b, b',' | b'}' | b']' | b';') && !trailing_semi)
-            || s[partial + k..].starts_with(PEM_BEGIN)
-        {
-            return partial;
+                .any(|&c| !horizontal(c)) =>
+            {
+                return partial;
+            }
+            _ if s[partial + k..].starts_with(PEM_BEGIN) => return partial,
+            _ => {}
         }
     }
     let Some(nl_rel) = nl_rel else {
@@ -2506,7 +2544,7 @@ fn is_short_b64_line(s: &[u8], pos: usize, saw_body: bool, prev_len: usize) -> b
     {
         return false;
     }
-    if saw_body && prev_len >= 8 && len == prev_len {
+    if saw_body && ((p > d && len >= 2) || (prev_len >= 8 && len == prev_len)) {
         return true;
     }
     let slice = &s[pos..d];
@@ -3657,8 +3695,32 @@ mod tests {
                 "K=`echo [PRIVATE KEY REDACTED]`| tee".to_string(),
             ),
             (
-                "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 SEP=\",\" DIR=.. FOO=`/bin/ls` BAR=`$CMD` VAR=</dev/null".to_string(),
-                "KEY=[PRIVATE KEY REDACTED] SEP=\",\" DIR=.. FOO=`/bin/ls` BAR=`$CMD` VAR=</dev/null".to_string(),
+                "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 SEP=\",\" DIR=.. FOO=`/bin/ls` BAR=`$CMD` SUB=`(whoami)` VAR=</dev/null".to_string(),
+                "KEY=[PRIVATE KEY REDACTED] SEP=\",\" DIR=.. FOO=`/bin/ls` BAR=`$CMD` SUB=`(whoami)` VAR=</dev/null".to_string(),
+            ),
+            (
+                format!(r#"{{"xml": "<key>-----BEGIN RSA PRIVATE KEY----- {a} CANARYab==<\/key>"}}"#),
+                r#"{"xml": "<key>[PRIVATE KEY REDACTED]<\/key>"}"#.to_string(),
+            ),
+            (
+                format!(r#"{{"xml": "\u003ckey\u003e-----BEGIN RSA PRIVATE KEY----- {a} CANARYab==\u003c/key\u003e"}}"#),
+                r#"{"xml": "\u003ckey\u003e[PRIVATE KEY REDACTED]\u003c/key\u003e"}"#.to_string(),
+            ),
+            (
+                "-----BEGIN PRIVATE KEY-----<br>QkJC==<br>KEEP".to_string(),
+                "[PRIVATE KEY REDACTED]<br>KEEP".to_string(),
+            ),
+            (
+                format!("echo \"don't: -----BEGIN PRIVATE KEY----- {a} CANARYab==\" && deploy"),
+                "echo \"don't: [PRIVATE KEY REDACTED]\" && deploy".to_string(),
+            ),
+            (
+                format!("echo 'say \"hi: -----BEGIN PRIVATE KEY----- {a} CANARYab==' | wc -c"),
+                "echo 'say \"hi: [PRIVATE KEY REDACTED]' | wc -c".to_string(),
+            ),
+            (
+                format!("echo \"don't: -----BEGIN PRIVATE KEY----- # comment\" && echo keep\n{a}"),
+                format!("echo \"don't: [PRIVATE KEY REDACTED] # comment\" && echo keep\n{a}"),
             ),
             (
                 format!("-----BEGIN PRIVATE KEY-----\n{a}\nLoading... done"),
@@ -3736,8 +3798,9 @@ mod tests {
             format!("-----BEGIN PRIVATE KEY-----\n{a}\n... [1200 characters truncated] ...\n{c}\n{b}"),
             format!("[12:00:01] -----BEGIN PRIVATE KEY-----\n[12:00:01] {a}\n[12:00:02] ... [1200 characters truncated] ...\n[12:00:03] {c}\nKEEP"),
             format!("-----BEGIN PRIVATE KEY-----\n{a}\n# rotated\n{c}\n{b}\n"),
-            "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC\n1rZXktdjEA\nAAAABG5vbm\nUAAAAEbm9u\nZQAAAAAAAA\nc2gtZW==\nKEEP".to_string(),
-            format!("K=\"-----BEGIN PRIVATE KEY-----\"\nK+=\"{a}\"\nK+=\"/F6pXJfPX27NQGCHi1S8zmOi0FviRdRwTHtwfLbfgcviecCfdT990frsl3hD3IqD\"\nKEEP"),
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC\n1rZXktdjEA\nAAAABG5vbm\nUAAAAEbm9u\nZQAAAAAAAA\nAA==\nKEEP".to_string(),
+            format!("K=\"-----BEGIN PRIVATE KEY-----\"\nK+=\"{a}\"\nK+=\"/F6pXJfPX27NQGCHi1S8zmOi0FviRdRwTHtwfLbfgcviecCfdT990frsl3hD3IqD\"\nK+=\"/3oq3IrW==\"\nKEEP"),
+            format!("echo \"-----BEGIN PRIVATE KEY-----\" > ${{KEY_FILE}}\necho \"{a}\" >> ${{KEY_FILE}}\necho \"QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJC==\" >> ${{KEY_FILE}}\nKEEP"),
             format!("let k = \"-----BEGIN PRIVATE KEY-----\\n\";\nk += \"{a}\\n\";\nk += \"{c}\\n\";\nKEEP"),
         ] {
             let out = redact_secrets(&input);
@@ -3750,8 +3813,10 @@ mod tests {
                     && !out.contains("MIGHAgEA")
                     && !out.contains("lQOYBFCANARY")
                     && !out.contains("ZQAAAAAAAA")
-                    && !out.contains("c2gtZW==")
+                    && !out.contains("AA==")
                     && !out.contains("F6pXJfPX")
+                    && !out.contains("3oq3IrW==")
+                    && !out.contains("QkJCQkJC")
                     && !out.contains("-----END "),
                 "leaked key body for {input:?} -> {out:?}"
             );
@@ -3797,6 +3862,14 @@ mod tests {
             (
                 format!("k = \"-----BEGIN PRIVATE KEY-----\"\nk += \"{a}\"\nnext: \"hello\"\nother = \"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\""),
                 "next: \"hello\"",
+            ),
+            (
+                format!("key:\n  - \"-----BEGIN PRIVATE KEY-----\"\n  - \"{a}\"\nnext:\n  - \"MIIEunrelated1234567890abcdefghij\""),
+                "next:\n  - \"MIIEunrelated",
+            ),
+            (
+                format!("function f() {{\n  k = \"-----BEGIN PRIVATE KEY-----\"\n  k += \"{a}\"\n  return k; }};\nconst cert = \"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\""),
+                "const cert = \"MIIDXTCC",
             ),
         ] {
             let out = redact_secrets(&input);

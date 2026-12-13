@@ -1296,10 +1296,12 @@ fn is_space_b64_chunk(
         return true;
     }
     if prev_strong && p == d {
-        let delim_after_p = matches!(
-            next_unescaped_byte(s, scan(s, p, horizontal)).map(|(b, _)| b),
-            None | Some(b'"' | b'\'' | b'\n' | b'\r' | b';' | b',' | b')' | b'}' | b']')
-        );
+        let after_p = scan(s, p, horizontal);
+        let delim_after_p = is_closing_delim(s, after_p)
+            || matches!(
+                next_unescaped_byte(s, after_p).map(|(b, _)| b),
+                None | Some(b'"' | b'\'' | b'\n' | b'\r')
+            );
         if delim_after_p
             && (d - pos >= 16
                 || (d - pos >= 4
@@ -1763,7 +1765,12 @@ fn armor_metadata_end(
                         }
                     } else if !ambiguous_py && clipped.is_none() {
                         let after = scan(s, next, horizontal);
-                        if s[after..].starts_with(b"&&") || s[after..].starts_with(b"||") {
+                        if s[after..].starts_with(b"&&")
+                            || s[after..].starts_with(b"||")
+                            || matches!(s.get(after), Some(b'|' | b'>'))
+                            || (s.get(after) == Some(&b'<')
+                                && matches!(s.get(after + 1), Some(b' ' | b'\t' | b'/')))
+                        {
                             clipped = Some(end);
                             no_cont_until = [0; 2];
                         }
@@ -2130,16 +2137,16 @@ fn find_matching_pem_end(s: &[u8], partial: usize, end: usize, marker: &[u8]) ->
     None
 }
 
-fn has_unmatched_closer(line: &[u8]) -> bool {
+fn has_unmatched_closer(line: &[u8], after: usize) -> bool {
     let (mut brace, mut bracket) = (0usize, 0usize);
-    for &b in line {
+    for (idx, &b) in line.iter().enumerate() {
         match b {
             b'{' => brace += 1,
             b'}' if brace > 0 => brace -= 1,
-            b'}' => return true,
+            b'}' if idx >= after => return true,
             b'[' => bracket += 1,
             b']' if bracket > 0 => bracket -= 1,
-            b']' => return true,
+            b']' if idx >= after => return true,
             _ => {}
         }
     }
@@ -2249,9 +2256,7 @@ fn classify_wrapped_line(
             let starts_slash = tok.prefix[0] == b'/';
             let looks_path = !(saw_body
                 && (pad_len > 0
-                    || (tok.has_plus
-                        && (tok.has_upper || tok.has_digit)
-                        && (tok.len >= 16 || !starts_slash))
+                    || (tok.has_plus && (tok.has_upper || tok.has_digit))
                     || (prev_len >= 16 && tok.len == prev_len)))
                 && ((starts_slash && (tok.slash_count >= 2 || !tok.has_upper2 || !tok.has_digit))
                     || (tok.slash_count > 0 && !tok.has_upper && !tok.has_plus)
@@ -2311,10 +2316,10 @@ fn classify_wrapped_line(
             best_kind,
             best_end,
             best_len,
-            has_unmatched_closer(s[best_end..line_end].trim_ascii()),
+            has_unmatched_closer(line, best_end - line_start),
         );
     }
-    let unmatched_closer = has_unmatched_closer(trimmed);
+    let unmatched_closer = has_unmatched_closer(trimmed, 0);
     if saw_header_or_empty {
         return (1, line_end, 0, unmatched_closer);
     }
@@ -2654,7 +2659,15 @@ fn is_short_b64_line(
     if !term_ok {
         return false;
     }
-    if saw_body && ((p > d && len >= 2) || (prev_len >= 8 && len == prev_len)) {
+    if saw_body
+        && ((p > d && len >= 2)
+            || (prev_len >= 8
+                && (len == prev_len
+                    || (len >= 4
+                        && tail == p
+                        && matches!(next_unescaped_byte(s, tail), Some((b'<' | b'`', _)))
+                        && is_closing_delim(s, tail)))))
+    {
         return true;
     }
     let slice = &s[pos..d];
@@ -3862,8 +3875,16 @@ mod tests {
                 "([PRIVATE KEY REDACTED])".to_string(),
             ),
             (
-                "<key>-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC\n1rZXktdjEA\nZQAAAAAAAA\nMTIzNA</key>".to_string(),
+                "<key>-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC\n1rZXktdjEA\nZQAAAAAAAA\nQWER</key>".to_string(),
                 "<key>[PRIVATE KEY REDACTED]</key>".to_string(),
+            ),
+            (
+                format!("<key>-----BEGIN OPENSSH PRIVATE KEY----- {a} c2gtZWQ1MT</key>"),
+                "<key>[PRIVATE KEY REDACTED]</key>".to_string(),
+            ),
+            (
+                format!("`-----BEGIN OPENSSH PRIVATE KEY----- {a} c2gtZWQ1MT`"),
+                "`[PRIVATE KEY REDACTED]`".to_string(),
             ),
             (
                 format!("`-----BEGIN OPENSSH PRIVATE KEY-----\n{a}\nc2gtZWQ1MT`"),
@@ -3878,8 +3899,8 @@ mod tests {
                 "k = (b'key: [PRIVATE KEY REDACTED]', 'KEEP_ME')".to_string(),
             ),
             (
-                r#"{"msg": "Users' guide: \"don't: -----BEGIN PGP PRIVATE KEY BLOCK-----\\nComment: foo\" && echo KEEP_ME", "next": "KEEP2"}"#.to_string(),
-                r#"{"msg": "Users' guide: \"don't: [PRIVATE KEY REDACTED]\" && echo KEEP_ME", "next": "KEEP2"}"#.to_string(),
+                r#"{"msg": "Users' guide: \"don't: -----BEGIN PGP PRIVATE KEY BLOCK-----\\nComment: foo\" | gpg --import", "next": "KEEP2"}"#.to_string(),
+                r#"{"msg": "Users' guide: \"don't: [PRIVATE KEY REDACTED]\" | gpg --import", "next": "KEEP2"}"#.to_string(),
             ),
             (
                 "Users' guide: \"don't: -----BEGIN PGP PRIVATE KEY BLOCK-----\\nComment: foo\" && echo KEEP_ME".to_string(),
@@ -3968,7 +3989,9 @@ mod tests {
             format!("worker: echo \"-----BEGIN PRIVATE KEY-----\" > k\nworker: echo \"{a}\" >> k\nWarning: disk almost full\nworker: echo \"{c}\" >> k\nKEEP"),
             format!("echo \"-----BEGIN PRIVATE KEY-----\" > k\necho \"{a}\" >> k\n100%] done\necho \"{c}\" >> k; }}\nKEEP"),
             format!("1] k = \"-----BEGIN PRIVATE KEY-----\"\n2] k += \"{a}\"\n3] k += \"{c}\"\n4] KEEP"),
-            format!("let k = \"-----BEGIN PRIVATE KEY-----\\n\";\nk += \"{a}\\n\";\nk += \"{c}\\n\";\nKEEP"),
+            format!("chunks.append(\"-----BEGIN PRIVATE KEY-----\")\nchunks.extend([\"{a}\"])\nchunks.extend([\"{c}\"])\nKEEP"),
+            format!("echo \"-----BEGIN PRIVATE KEY-----\" > k\n{{ echo \"${{P1:-\"{a}\"}}\" >> k; }}\necho \"{c}\" >> k\nKEEP"),
+            format!("let k = \"-----BEGIN PRIVATE KEY-----\\n\";\nk += \"{a}\\n\";\nk += \"/Ab+9xQk1\\n\";\nKEEP"),
         ] {
             let out = redact_secrets(&input);
             assert!(
@@ -4039,8 +4062,8 @@ mod tests {
                 "const cert = \"MIIDXTCC",
             ),
             (
-                format!("K=\"-----BEGIN PRIVATE KEY-----\"\nK+=\"{a}\"\nOUT=\"/opt/C++/bin\"\nKEEP"),
-                "/opt/C++/bin",
+                format!("K=\"-----BEGIN PRIVATE KEY-----\"\nK+=\"{a}\"\nOUT=\"/tmp/g++/output\"\nKEEP"),
+                "/tmp/g++/output",
             ),
         ] {
             let out = redact_secrets(&input);

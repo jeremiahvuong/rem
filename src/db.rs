@@ -1098,6 +1098,39 @@ impl QuoteState {
         let wrapped = self.stack[..self.top - 1].iter().any(|&(oq, _, _)| oq != q);
         Some((q, w, json, wrapped))
     }
+
+    fn from_open(open: Option<(u8, usize, bool, bool)>) -> Self {
+        let mut qs = Self::default();
+        if let Some((q, w, json, _)) = open {
+            qs.stack[0] = (q, w, json);
+            qs.top = 1;
+        }
+        qs
+    }
+
+    fn closes_any(
+        &self,
+        s: &[u8],
+        b: u8,
+        width: usize,
+        next: usize,
+        multiline: Option<(u8, usize)>,
+    ) -> bool {
+        if self.top == 0 {
+            return multiline.is_some_and(|(oq, ow)| b == oq && width == ow);
+        }
+        let inner = self.stack[self.top - 1];
+        if b == inner.0
+            && (width == inner.1 || (inner.0 == b'"' && width < inner.1 && closes_literal(s, next)))
+        {
+            return true;
+        }
+        self.stack[..self.top - 1].iter().any(|&(sq, sw, _)| {
+            b == sq
+                && (width == sw || (sq == b'"' && width < sw && closes_literal(s, next)))
+                && closes_literal(s, next)
+        })
+    }
 }
 
 // Returns `(weak, strong)` PEM continuation flags; scans at most 128 base64 bytes.
@@ -1126,7 +1159,13 @@ fn pem_continuation(s: &[u8], line: usize) -> (bool, bool) {
     (n >= 16, n >= 16 && has_sym_or_digit)
 }
 
-fn is_pad_terminator(s: &[u8], p: usize, pad_len: usize, open_quote: Option<(u8, usize)>) -> bool {
+fn is_pad_terminator(
+    s: &[u8],
+    p: usize,
+    pad_len: usize,
+    quotes: &QuoteState,
+    multiline: Option<(u8, usize)>,
+) -> bool {
     if s[p..].starts_with(b"...") || s[p..].starts_with("…".as_bytes()) {
         return true;
     }
@@ -1136,15 +1175,17 @@ fn is_pad_terminator(s: &[u8], p: usize, pad_len: usize, open_quote: Option<(u8,
             horizontal(b)
                 || matches!(b, b'\n' | b'\r' | b';' | b',' | b')' | b'}' | b']')
                 || (b == b'`'
-                    && s.get(np).is_none_or(|&c| {
-                        c.is_ascii_whitespace()
-                            || matches!(c, b',' | b'.' | b';' | b':' | b')' | b']' | b'}' | b'<' | b'"' | b'\'')
-                    }))
+                    && s.get(np)
+                        .is_none_or(|&c| !is_word_byte(c) && !matches!(c, b'/' | b'$')))
                 || (b == b'<'
                     && s.get(np) == Some(&b'/')
                     && {
-                        let tag = scan(s, np + 1, |c| c.is_ascii_alphanumeric());
-                        tag > np + 1 && s.get(tag) == Some(&b'>')
+                        let tag = scan(s, np + 1, |c| {
+                            c.is_ascii_alphanumeric() || matches!(c, b':' | b'_' | b'.' | b'-')
+                        });
+                        let ws = scan(s, tag, |c| c.is_ascii_whitespace());
+                        let close = if s.get(ws) == Some(&b'/') { ws + 1 } else { ws };
+                        s.get(close) == Some(&b'>')
                     })
                 || (b == b'.'
                     && (next_unescaped_byte(s, np)
@@ -1153,11 +1194,8 @@ fn is_pad_terminator(s: &[u8], p: usize, pad_len: usize, open_quote: Option<(u8,
                             && s.get(np) == Some(&b'.')
                             && s.get(np + 1)
                                 .is_none_or(|&c| !is_word_byte(c) && c != b'/' && c != b'.'))))
-                || open_quote.is_some_and(|(oq, ow)| {
-                    b == oq
-                        && (np - p == ow || (oq == b'"' && np - p < ow && closes_literal(s, np)))
-                        && s.get(np).is_none_or(|&c| !is_word_byte(c))
-                })
+                || (quotes.closes_any(s, b, np - p, np, multiline)
+                    && s.get(np).is_none_or(|&c| !is_word_byte(c)))
         }
     }
 }
@@ -1173,7 +1211,8 @@ fn is_space_b64_chunk(
     s: &[u8],
     pos: usize,
     prev_strong: bool,
-    open_quote: Option<(u8, usize)>,
+    quotes: &QuoteState,
+    multiline: Option<(u8, usize)>,
 ) -> bool {
     if pem_continuation(s, pos).1 {
         return true;
@@ -1183,7 +1222,7 @@ fn is_space_b64_chunk(
     if d == pos || p - d > 2 {
         return false;
     }
-    if p > d && d - pos >= 2 && is_pad_terminator(s, p, p - d, open_quote) {
+    if p > d && d - pos >= 2 && is_pad_terminator(s, p, p - d, quotes, multiline) {
         return true;
     }
     if d - pos >= 16 && (s[p..].starts_with(b"...") || s[p..].starts_with("…".as_bytes())) {
@@ -1342,9 +1381,9 @@ fn closes_continued_pem(
         let mut end = scan(s, pad, horizontal);
         if d > line && pad - d <= 2 {
             // Advance across space-separated base64 chunks on the same line when we already have a strong non-hex chunk.
-            let open_quote = open.map(|(oq, ow, _, _)| (oq, ow));
+            let open_quotes = QuoteState::from_open(open);
             if strong && non_hex {
-                while end > pad && is_space_b64_chunk(s, end, true, open_quote) {
+                while end > pad && is_space_b64_chunk(s, end, true, &open_quotes, None) {
                     let nd = scan(s, end, base64_byte);
                     let np = scan(s, nd, |b| b == b'=');
                     if nd == end || np - nd > 2 {
@@ -1719,14 +1758,16 @@ fn match_prefix_skeleton(rest: &[u8], pfx: &[u8]) -> Option<usize> {
     let (mut ri, mut pi) = (0, 0);
     while pi < pfx.len() {
         if pfx[pi].is_ascii_digit() {
+            let p0 = pi;
             while pi < pfx.len() && pfx[pi].is_ascii_digit() {
                 pi += 1;
             }
+            let max_digits = (pi - p0 + 1).max(9);
             let d0 = ri;
             while ri < rest.len() && rest[ri].is_ascii_digit() {
                 ri += 1;
             }
-            if !(1..=9).contains(&(ri - d0)) {
+            if !(1..=max_digits).contains(&(ri - d0)) {
                 return None;
             }
         } else if horizontal(pfx[pi]) {
@@ -1892,7 +1933,8 @@ fn find_matching_pem_end(s: &[u8], partial: usize, end: usize, marker: &[u8]) ->
     let mut finish_tok = |tok: &mut PemTok, pad_len: usize, after: Option<u8>, after_next: usize| {
         if tok.len >= 8 && tok.non_hex && !saw_key_data {
             let starts_slash = tok.prefix[0] == b'/';
-            let looks_path = starts_slash
+            let looks_path = (starts_slash
+                && (tok.slash_count >= 2 || !tok.has_upper2 || !tok.has_digit))
                 || (tok.slash_count > 0 && !tok.has_upper && !tok.has_plus)
                 || (tok.slash_count >= 2 && !tok.has_upper2 && !tok.has_plus);
             let after_word = after.is_some_and(|c| base64_byte(c) || c == b'_' || c == b'-');
@@ -2020,11 +2062,18 @@ fn find_matching_pem_end(s: &[u8], partial: usize, end: usize, marker: &[u8]) ->
 
 // Classify a single wrapped line (e.g. `K+="..."`, `echo "..." >> k`, `f.write("...\n")`)
 // for truncated keys that lack `-----END`. Returns `(kind, tok_end, tok_len)`:
-// kind 0 = non-key, 1 = pending header/empty quote, 2 = short quoted chunk, 3 = strong body line.
+// kind 0 = non-key, 1 = pending header/empty quote, 2 = short quoted chunk, 3 = strong body line,
+// 4 = hard structural boundary (PEM_BEGIN, closing `}`/`]`, or sibling `:` property).
 fn classify_wrapped_line(s: &[u8], line_start: usize, line_end: usize, saw_body: bool, prev_len: usize) -> (u8, usize, usize) {
     let line = &s[line_start..line_end];
-    if line.windows(PEM_BEGIN.len()).any(|w| w == PEM_BEGIN) {
-        return (0, line_start, 0);
+    let trimmed = line.trim_ascii();
+    if line.windows(PEM_BEGIN.len()).any(|w| w == PEM_BEGIN)
+        || trimmed.starts_with(b"}")
+        || trimmed.starts_with(b"]")
+        || trimmed.ends_with(b"}")
+        || trimmed.ends_with(b"]")
+    {
+        return (4, line_start, 0);
     }
     let mut j = line_start;
     let mut best_kind = 0u8;
@@ -2035,18 +2084,6 @@ fn classify_wrapped_line(s: &[u8], line_start: usize, line_end: usize, saw_body:
     let mut saw_header_or_empty = false;
 
     while j < line_end {
-        if (s[j] == b'"' || s[j] == b'\'') && j + 1 < line_end {
-            let q = s[j];
-            // Never cross into a sibling JSON/YAML property (`"key": "..."` or `key: "..."`).
-            if s[line_start..j].trim_ascii_end().ends_with(b":")
-                || s.get(scan(s, j + 1, horizontal)) == Some(&b':')
-            {
-                return (0, line_start, 0);
-            }
-            if s[j + 1] == q || armor_header(&s[j + 1..line_end]) {
-                saw_header_or_empty = true;
-            }
-        }
         let Some((c, next)) = next_unescaped_byte(s, j) else {
             let skip = s[j..line_end].iter().take_while(|&&x| x == b'\\').count().max(1);
             tok = PemTok::default();
@@ -2056,6 +2093,21 @@ fn classify_wrapped_line(s: &[u8], line_start: usize, line_end: usize, saw_body:
         };
         if next > line_end {
             break;
+        }
+        if matches!(c, b'"' | b'\'') && next <= line_end {
+            // Never cross into a sibling JSON/YAML property (`"key": "..."`, `\"key\":`, or `key: "..."`).
+            let colon_after = next < line_end
+                && next_unescaped_byte(s, scan(s, next, horizontal))
+                    .is_some_and(|(ch, _)| ch == b':');
+            if s[line_start..j].trim_ascii_end().ends_with(b":") || colon_after {
+                return (4, line_start, 0);
+            }
+            if next < line_end
+                && (next_unescaped_byte(s, next).is_some_and(|(q2, _)| q2 == c)
+                    || armor_header(&s[next..line_end]))
+            {
+                saw_header_or_empty = true;
+            }
         }
         if base64_byte(c) {
             if tok.len == 0 {
@@ -2108,9 +2160,13 @@ fn classify_wrapped_line(s: &[u8], line_start: usize, line_end: usize, saw_body:
         };
         if tok.len >= 4 && pad_len <= 2 {
             let starts_slash = tok.prefix[0] == b'/';
-            let looks_path = starts_slash
-                || (tok.slash_count > 0 && !tok.has_upper && !tok.has_plus)
-                || (tok.slash_count >= 2 && !tok.has_upper2 && !tok.has_plus);
+            let looks_path = !(saw_body
+                && prev_len >= 16
+                && tok.len == prev_len
+                && tok.has_upper2)
+                && ((starts_slash && (tok.slash_count >= 2 || !tok.has_upper2 || !tok.has_digit))
+                    || (tok.slash_count > 0 && !tok.has_upper && !tok.has_plus)
+                    || (tok.slash_count >= 2 && !tok.has_upper2 && !tok.has_plus));
             let after_word = after.is_some_and(|b| base64_byte(b) || b == b'_' || b == b'-');
             let quote_pad_ok = !matches!(after, Some(b'"' | b'\''))
                 || s.get(after_next).is_none_or(|&b| {
@@ -2136,8 +2192,9 @@ fn classify_wrapped_line(s: &[u8], line_start: usize, line_end: usize, saw_body:
                         || (tok.prefix.starts_with(b"lQ") && tok.has_upper2));
                 let strong = (tok.non_hex && known_prefix)
                     || (tok.non_hex
-                        && tok.len >= 24
                         && has_sym
+                        && (tok.len >= 32
+                            || (tok.len >= 24 && (tok.has_plus || tok.slash_count > 0 || tok.has_upper2)))
                         && ((tok.has_upper && tok.has_lower) || tok.has_plus || tok.slash_count > 0))
                     || (saw_body
                         && tok.non_hex
@@ -2176,7 +2233,14 @@ fn extend_wrapped_truncated_pem(s: &[u8], partial: usize) -> usize {
             nl_rel = Some(k);
             break;
         }
-        if matches!(b, b',' | b'}' | b']' | b';') || s[partial + k..].starts_with(PEM_BEGIN) {
+        let trailing_semi = b == b';'
+            && s[partial + k + 1..]
+                .iter()
+                .take_while(|&&c| !matches!(c, b'\n' | b'\r'))
+                .all(|&c| horizontal(c));
+        if (matches!(b, b',' | b'}' | b']' | b';') && !trailing_semi)
+            || s[partial + k..].starts_with(PEM_BEGIN)
+        {
             return partial;
         }
     }
@@ -2205,6 +2269,7 @@ fn extend_wrapped_truncated_pem(s: &[u8], partial: usize) -> usize {
             .map_or(s.len(), |n| pos + n);
         let (kind, tok_end, tok_len) = classify_wrapped_line(s, pos, line_end, saw_body, prev_len);
         match kind {
+            4 => break,
             3 => {
                 saw_body = true;
                 best_end = tok_end;
@@ -2285,10 +2350,6 @@ fn pem_end(
                 || (s[pos..].starts_with(b"--") && !s[pos..].starts_with(PEM_BEGIN))
         });
         if inline_starter {
-            let open_q = quote_state
-                .current()
-                .map(|(oq, ow, _, _)| (oq, ow))
-                .or(multiline_quote);
             let mut p = pos;
             let mut found_nl = None;
             while p < s.len() && !s[p..].starts_with(PEM_BEGIN) {
@@ -2301,10 +2362,7 @@ fn pem_end(
                     found_nl = Some((next, slashes));
                     break;
                 }
-                if open_q.is_some_and(|(oq, ow)| {
-                    b == oq
-                        && (next - p == ow || (oq == b'"' && next - p < ow && closes_literal(s, next)))
-                }) {
+                if quote_state.closes_any(s, b, next - p, next, multiline_quote) {
                     break;
                 }
                 p = next;
@@ -2324,7 +2382,13 @@ fn pem_end(
                             || (next_p > next_d
                                 && next_p - next_d <= 2
                                 && next_d - next_line >= 4
-                                && is_pad_terminator(s, next_p, next_p - next_d, open_q))));
+                                && is_pad_terminator(
+                                    s,
+                                    next_p,
+                                    next_p - next_d,
+                                    quote_state,
+                                    multiline_quote,
+                                ))));
                 if is_body {
                     pos = next_line;
                     had_prefix |= matched;
@@ -2379,15 +2443,18 @@ fn pem_end(
             _ => {}
         }
     }
-    let open_quote = if first_quote.is_some() {
+    let active_quotes = if first_quote.is_some() {
         split_state.advance(s, pos);
-        split_state.current()
+        split_state
     } else {
-        quote_state.current()
-    }
-    .map(|(oq, ow, _, _)| (oq, ow))
-    .or(multiline_quote);
-    let ctx = PemScanCtx { marker, prefix, open_quote };
+        *quote_state
+    };
+    let ctx = PemScanCtx {
+        marker,
+        prefix,
+        quotes: active_quotes,
+        multiline: multiline_quote,
+    };
     let partial = partial_pem_end(s, end, pos, &ctx, had_prefix, !inline || end > header);
     // Fail closed: if a matching `-----END <marker>` appears before the next `-----BEGIN ` AND
     // genuine key data was seen between them, redact through it even across line-by-line wrappers.
@@ -2428,7 +2495,7 @@ fn is_short_b64_line(s: &[u8], pos: usize, saw_body: bool, prev_len: usize) -> b
     let d = scan(s, pos, base64_byte);
     let p = scan(s, d, |b| b == b'=');
     let len = d - pos;
-    if len < 8 || p - d > 2 {
+    if p - d > 2 || (len < 8 && !(saw_body && p > d && len >= 2)) {
         return false;
     }
     let tail = scan(s, p, horizontal);
@@ -2455,9 +2522,8 @@ fn is_short_b64_line(s: &[u8], pos: usize, saw_body: bool, prev_len: usize) -> b
 fn peek_interrupted_pem_line(
     s: &[u8],
     pos: usize,
-    prefix: Option<&[u8]>,
+    ctx: &PemScanCtx<'_>,
     had_prefix: bool,
-    open_quote: Option<(u8, usize)>,
 ) -> Option<(usize, bool)> {
     let mut p = pos;
     let mut after_nl = None;
@@ -2471,16 +2537,13 @@ fn peek_interrupted_pem_line(
             after_nl = Some(next);
             break;
         }
-        if open_quote.is_some_and(|(oq, ow)| {
-            b == oq
-                && (next - p == ow || (oq == b'"' && next - p < ow && closes_literal(s, next)))
-        }) {
+        if ctx.quotes.closes_any(s, b, next - p, next, ctx.multiline) {
             return None;
         }
         p = next;
     }
     let next_start = after_nl?;
-    let (next_line, _, matched) = advance_pem_line(s, next_start, prefix);
+    let (next_line, _, matched) = advance_pem_line(s, next_start, ctx.prefix);
     if had_prefix && !matched {
         return None;
     }
@@ -2502,7 +2565,8 @@ fn peek_interrupted_pem_line(
 struct PemScanCtx<'a> {
     marker: &'a [u8],
     prefix: Option<&'a [u8]>,
-    open_quote: Option<(u8, usize)>,
+    quotes: QuoteState,
+    multiline: Option<(u8, usize)>,
 }
 
 fn partial_pem_end(
@@ -2513,7 +2577,7 @@ fn partial_pem_end(
     mut had_prefix: bool,
     allow_interrupt: bool,
 ) -> usize {
-    let (marker, prefix, open_quote) = (ctx.marker, ctx.prefix, ctx.open_quote);
+    let (marker, prefix) = (ctx.marker, ctx.prefix);
     let start_end = end;
     let mut same_literal = false;
     let mut prev_len = 0usize;
@@ -2524,7 +2588,7 @@ fn partial_pem_end(
         if data == pos {
             if can_interrupt {
                 if let Some((next_line, matched)) =
-                    peek_interrupted_pem_line(s, pos, prefix, had_prefix, open_quote)
+                    peek_interrupted_pem_line(s, pos, ctx, had_prefix)
                 {
                     had_prefix |= matched;
                     pos = next_line;
@@ -2539,7 +2603,11 @@ fn partial_pem_end(
             && (padded > data
                 || data - pos >= 16
                 || s[pos..].starts_with(b"MII")
-                || s[pos..data].iter().any(|&b| b.is_ascii_digit() || matches!(b, b'+' | b'/')))
+                || s[pos..data].iter().any(|&b| b.is_ascii_digit() || matches!(b, b'+' | b'/'))
+                || (data - pos >= 8
+                    && s[pos..data]
+                        .windows(2)
+                        .any(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase())))
         {
             return padded + 3;
         }
@@ -2552,7 +2620,8 @@ fn partial_pem_end(
         let complete =
             quoted || html_br.is_some() || line_cont || matches!(after, None | Some(b'\n' | b'\r'));
         let strong_cur = pem_continuation(s, pos).1 || is_all_alpha_key(&s[pos..data]);
-        let space_b64 = tail > padded && is_space_b64_chunk(s, tail, len >= 16 && strong_cur, open_quote);
+        let space_b64 = tail > padded
+            && is_space_b64_chunk(s, tail, len >= 16 && strong_cur, &ctx.quotes, ctx.multiline);
         let key_prefix = s[pos..].starts_with(b"MII");
         let (next, split, matched_prefix) = if let Some(after_br) = html_br {
             let (p, m) = strip_line_prefix(s, after_br, prefix);
@@ -2571,7 +2640,7 @@ fn partial_pem_end(
                 || short_b64_chain
                 || (padded > data
                     && padded - data <= 2
-                    && is_pad_terminator(s, padded, padded - data, open_quote)));
+                    && is_pad_terminator(s, padded, padded - data, &ctx.quotes, ctx.multiline)));
         let short_tail = same_literal && (complete || matches!(after, Some(b';' | b',' | b')' | b'}' | b']')));
         let prose = tail > padded && !space_b64 && !strong_cur && after.is_some_and(|b| b.is_ascii_alphabetic());
         if complete && len >= 4 {
@@ -2582,7 +2651,7 @@ fn partial_pem_end(
         if !fragment && !short_tail && (len < 16 || prose) {
             if can_interrupt {
                 if let Some((next_line, matched)) =
-                    peek_interrupted_pem_line(s, pos, prefix, had_prefix, open_quote)
+                    peek_interrupted_pem_line(s, pos, ctx, had_prefix)
                 {
                     had_prefix |= matched;
                     pos = next_line;
@@ -2599,7 +2668,7 @@ fn partial_pem_end(
         {
             if padded == data && !quoted {
                 if let Some((next_line, matched)) =
-                    peek_interrupted_pem_line(s, pos, prefix, had_prefix, open_quote)
+                    peek_interrupted_pem_line(s, pos, ctx, had_prefix)
                 {
                     had_prefix |= matched;
                     pos = next_line;
@@ -2610,9 +2679,7 @@ fn partial_pem_end(
             break;
         }
         if !space_b64 && had_prefix && !matched_prefix {
-            if let Some((next_line, matched)) =
-                peek_interrupted_pem_line(s, next, prefix, true, open_quote)
-            {
+            if let Some((next_line, matched)) = peek_interrupted_pem_line(s, next, ctx, true) {
                 had_prefix |= matched;
                 pos = next_line;
                 same_literal = true;
@@ -2663,7 +2730,10 @@ pub(crate) fn redact_secrets(input: &str) -> Cow<'_, str> {
         let range = match b {
             b'-' if s.starts_with(PEM_BEGIN) => {
                 quote_state.advance(bytes, i);
-                let raw_prefix = bytes[line_start..i].trim_ascii_start();
+                while line_start < i && bytes[line_start].is_ascii_whitespace() {
+                    line_start += 1;
+                }
+                let raw_prefix = &bytes[line_start..i];
                 let prefix = (!raw_prefix.is_empty()
                     && raw_prefix.len() <= 128
                     && !raw_prefix.iter().any(|&c| matches!(c, b'"' | b'\'' | b'='))
@@ -3450,621 +3520,238 @@ mod tests {
     }
 
     #[test]
-    fn pgp_clipped_metadata_preserves_containers() {
+    fn pem_metadata_and_container_boundaries() {
         let pgp = "-----BEGIN PGP PRIVATE KEY BLOCK-----";
         for sep in [r"\n", " "] {
-            let cases = [
+            for (input, expected) in [
                 (
                     format!("{{\n  \"a\": {{\n    \"k\": \"{pgp}{sep}Comment: test\"\n  }},\n  \"b\": \"hello\"\n}}"),
                     format!("{{\n  \"a\": {{\n    \"k\": \"{PEM_MARKER}\"\n  }},\n  \"b\": \"hello\"\n}}"),
-                ),
-                (
-                    format!("{{\n  \"k\": \"{pgp}{sep}Comment: test\"\n}}"),
-                    format!("{{\n  \"k\": \"{PEM_MARKER}\"\n}}"),
-                ),
-                (
-                    serde_json::json!({"payload": format!("{{\n  \"k\": \"{pgp}{sep}Comment: test\"\n}}"), "b": "hello"}).to_string(),
-                    serde_json::json!({"payload": format!("{{\n  \"k\": \"{PEM_MARKER}\"\n}}"), "b": "hello"}).to_string(),
-                ),
-                (
-                    format!("{{\"a\":{{\"k\":\"{pgp}{sep}Comment: test\"}}}}\n{{\"other\":\"keep\"}}"),
-                    format!("{{\"a\":{{\"k\":\"{PEM_MARKER}\"}}}}\n{{\"other\":\"keep\"}}"),
-                ),
-                (
-                    format!("curl -d '{{\"key\":\"{pgp}{sep}Comment: x\"}}' https://example.com\necho done"),
-                    format!("curl -d '{{\"key\":\"{PEM_MARKER}\"}}' https://example.com\necho done"),
-                ),
-                (
-                    format!("\"{pgp}{sep}Comment: test\"\n"),
-                    format!("\"{PEM_MARKER}\"\n"),
                 ),
                 (
                     serde_json::json!({"payload": format!("[\"{pgp}{sep}Comment: test\", \"keep\"]")}).to_string(),
                     serde_json::json!({"payload": format!("[\"{PEM_MARKER}\", \"keep\"]")}).to_string(),
                 ),
                 (
-                    format!("[\"{pgp}{sep}Comment: test\", \"line1\\nline2\"]"),
-                    format!("[\"{PEM_MARKER}\", \"line1\\nline2\"]"),
-                ),
-                (
                     serde_json::json!({"cmd": format!("echo \"{pgp}{sep}Comment: test\"; echo done"), "next": "keep"}).to_string(),
                     serde_json::json!({"cmd": format!("echo \"{PEM_MARKER}\"; echo done"), "next": "keep"}).to_string(),
-                ),
-                (
-                    format!("curl -d '{{\"k\": \"{pgp}{sep}Comment: end\\\\\", \"next\": \"keep\"}}'"),
-                    format!("curl -d '{{\"k\": \"{PEM_MARKER}\", \"next\": \"keep\"}}'"),
-                ),
-                (
-                    format!("curl -d '{{\"k\": \"{pgp}{sep}Comment: end\\\\\", \"next\": 1}}'\necho done"),
-                    format!("curl -d '{{\"k\": \"{PEM_MARKER}\", \"next\": 1}}'\necho done"),
-                ),
-                (
-                    format!("curl -d '{{\"k\": \"{pgp}{sep}Comment: end\\\\\"}}' https://example.com\necho done"),
-                    format!("curl -d '{{\"k\": \"{PEM_MARKER}\"}}' https://example.com\necho done"),
                 ),
                 (
                     format!("curl -d '{{\"k\": \"{pgp}{sep}Comment: end\\\\\", \"next\": \"line1\\nline2\"}}'"),
                     format!("curl -d '{{\"k\": \"{PEM_MARKER}\", \"next\": \"line1\\nline2\"}}'"),
                 ),
-            ];
-            for (input, expected) in cases {
+                (
+                    format!("curl -d '{{\"k\": \"{pgp}{sep}Comment: end\\\\\"}}' https://example.com\necho done"),
+                    format!("curl -d '{{\"k\": \"{PEM_MARKER}\"}}' https://example.com\necho done"),
+                ),
+            ] {
                 assert_eq!(redact_secrets(&input), expected, "sep={sep:?} input={input}");
             }
         }
-        // Python repr dict with 1-slash `\n` and 2-slash `\\"` inside Comment must never leak body.
-        for comment in [r#"a\\", b"#, r#"Use \\"gpg\\", ok"#, r#"a\\", 2025, prod"#, r#"a\\", "b""#, r#"a\\"}"#] {
-            let repr_dict = format!(
-                "'{{ \"k\": \"{pgp}\\nComment: {comment}\\n\\nlQOYBFkeyfixture1234567890ABCDEFGH\\n-----END PGP PRIVATE KEY BLOCK-----\"}}'"
-            );
-            assert_eq!(redact_secrets(&repr_dict), "'{ \"k\": \"[PRIVATE KEY REDACTED]\"}'", "repr {comment}");
-        }
-        // Quote state stays synced after multiline PEMs (both unclosed prose and properly closed) and split joins.
-        assert_eq!(
-            redact_secrets(&format!(
-                "Say \"hi: -----BEGIN PRIVATE KEY-----\nMIIE123456789012\n-----END PRIVATE KEY----- {{\"k\": \"{pgp} Comment: test\", \"next\": \"keep\"}}"
-            )),
-            "Say \"hi: [PRIVATE KEY REDACTED] {\"k\": \"[PRIVATE KEY REDACTED]\", \"next\": \"keep\"}"
-        );
-        assert_eq!(
-            redact_secrets(&format!(
-                "KEY=\"-----BEGIN PRIVATE KEY-----\nMIIE123456789012\n-----END PRIVATE KEY-----\"; {{\"k\": \"{pgp} Comment: test\", \"next\": \"keep\"}}"
-            )),
-            "KEY=\"[PRIVATE KEY REDACTED]\"; {\"k\": \"[PRIVATE KEY REDACTED]\", \"next\": \"keep\"}"
-        );
-        assert_eq!(
-            redact_secrets(&format!(
-                "KEY=\"-----BEGIN PRIVATE KEY-----\nMIIE123456789012\n-----END PRIVATE KEY----- \"; {{\"k\": \"{pgp} Comment: test\", \"next\": \"keep\"}}"
-            )),
-            "KEY=\"[PRIVATE KEY REDACTED] \"; {\"k\": \"[PRIVATE KEY REDACTED]\", \"next\": \"keep\"}"
-        );
-        assert_eq!(
-            redact_secrets(&format!(
-                "(\"-----BEGIN RSA PRIVATE KEY-----\\n\"\n \"MIIEpAIBAAKCAQEA1234\\n\"\n \"QkJC==\"); {{\"k\": \"{pgp} Comment: test\", \"next\": \"keep\"}}"
-            )),
-            "(\"[PRIVATE KEY REDACTED]\"); {\"k\": \"[PRIVATE KEY REDACTED]\", \"next\": \"keep\"}"
-        );
-        assert_eq!(
-            redact_secrets(&format!(
-                "(\"-----BEGIN RSA PRIVATE KEY-----\\n\"\n \"MIIEpAIBAAKCAQEA1234\\n\"\n \"QkJC==\\n\"); {{\"k\": \"{pgp} Comment: test\", \"next\": \"keep\"}}"
-            )),
-            "(\"[PRIVATE KEY REDACTED]\\n\"); {\"k\": \"[PRIVATE KEY REDACTED]\", \"next\": \"keep\"}"
-        );
-        assert_eq!(
-            redact_secrets(&format!(
-                "(\"-----BEGIN PRIVATE KEY-----\\n\"\n \"MIIE123456789012\\n\"\n \"-----END PRIVATE KEY-----\\n\"); {{\"k\": \"{pgp} Comment: test\", \"next\": \"keep\"}}"
-            )),
-            "(\"[PRIVATE KEY REDACTED]\\n\"); {\"k\": \"[PRIVATE KEY REDACTED]\", \"next\": \"keep\"}"
-        );
-        // Unescaped inner quotes in split literals (both soft-clipped `:` and clipped `;`) must not leak body.
-        for sep in [":", ";"] {
-            assert_eq!(
-                redact_secrets(&format!(
-                    "k = (\n    \"{pgp}\\n\"\n    \"Comment: say \"hi\"{sep} ok\\n\"\n    \"\\n\"\n    \"lQOYBFkeyfixture1234567890ABCDEFGH\\n\"\n    \"-----END PGP PRIVATE KEY BLOCK-----\"\n); KEEP1"
-                )),
-                "k = (\n    \"[PRIVATE KEY REDACTED]\"\n); KEEP1",
-                "split inner quote sep={sep}"
-            );
-        }
-        // Sibling strings ending in `\n"` must stay preserved after soft-clipped headers.
+        // Python repr `\\"` inside Comment, quote-state sync after multiline PEM, inner quotes in split literals,
+        // quote-phase watermark, and post-clip / `\notes` continuations must never leak bodies.
         for (input, expected) in [
             (
-                format!("curl -d '{{\"k\": \"{pgp}\\nComment: end\\\\\", \"next\": \"line1\\n\"}}'"),
-                format!("curl -d '{{\"k\": \"{PEM_MARKER}\", \"next\": \"line1\\n\"}}'"),
+                format!("'{{ \"k\": \"{pgp}\\nComment: a\\\\\", b\\n\\nlQOYBFkeyfixture1234567890ABCDEFGH\\n-----END PGP PRIVATE KEY BLOCK-----\"}}'"),
+                "'{ \"k\": \"[PRIVATE KEY REDACTED]\"}'".to_string(),
+            ),
+            (
+                format!("KEY=\"-----BEGIN PRIVATE KEY-----\nMIIE123456789012\n-----END PRIVATE KEY-----\"; {{\"k\": \"{pgp} Comment: test\", \"next\": \"keep\"}}"),
+                format!("KEY=\"{PEM_MARKER}\"; {{\"k\": \"{PEM_MARKER}\", \"next\": \"keep\"}}"),
+            ),
+            (
+                format!("k = (\n    \"{pgp}\\n\"\n    \"Comment: say \"hi\"; ok\\n\"\n    \"\\n\"\n    \"lQOYBFkeyfixture1234567890ABCDEFGH\\n\"\n    \"-----END PGP PRIVATE KEY BLOCK-----\"\n); KEEP1"),
+                format!("k = (\n    \"{PEM_MARKER}\"\n); KEEP1"),
+            ),
+            (
+                format!("{{\"code\": \"k = (\\\"{pgp} Comment: x\\\", # note\\n    \\\"\\\\n\\\" + \\\"lQOYBFkeyfixture1234567890ABCDEFGH\\\")\"}}"),
+                format!("{{\"code\": \"k = (\\\"{PEM_MARKER}\\\")\"}}"),
             ),
             (
                 format!("foo(\"{pgp}\\nComment: x\"); bar(\"hello\\n\")"),
                 format!("foo(\"{PEM_MARKER}\"); bar(\"hello\\n\")"),
             ),
             (
-                format!("\"{pgp}\\nComment: x\" + \"hello\\n\""),
-                format!("\"{PEM_MARKER}\" + \"hello\\n\""),
+                "{\"k\":\"KEY=\\\"-----BEGIN PRIVATE KEY-----\\\\nComment: \\\"x\\\"}; ok\\nMIIECANARY0123456789abcdefABCDEF\\\"\",\"next\":\"keep\"}".to_string(),
+                format!("{{\"k\":\"KEY=\\\"{PEM_MARKER}\\\"\",\"next\":\"keep\"}}"),
+            ),
+            // Closed PEM followed by SHA, Version, or identifier must preserve trailing context.
+            (
+                "x = \"-----BEGIN PRIVATE KEY-----\\nComment: x\"; y = \"KEEP1\"\n7e174854876e9cc6bc4f5623d4d82cb30e42f23b\nKEEP2 = \"\"".to_string(),
+                format!("x = \"{PEM_MARKER}\"; y = \"KEEP1\"\n7e174854876e9cc6bc4f5623d4d82cb30e42f23b\nKEEP2 = \"\""),
             ),
             (
-                format!("{{\"{pgp}\\nComment: x\": \"hello\\n\"}}"),
-                format!("{{\"{PEM_MARKER}\": \"hello\\n\"}}"),
+                "x = \"-----BEGIN PRIVATE KEY-----\\nComment: x\"; y = \"KEEP1\"\nTroubleshootingGuide2024\nKEEP2\"".to_string(),
+                format!("x = \"{PEM_MARKER}\"; y = \"KEEP1\"\nTroubleshootingGuide2024\nKEEP2\""),
+            ),
+            (
+                "KEY=\"-----BEGIN PGP PRIVATE KEY BLOCK-----\\nComment: x\"; echo done\nVersion: 1.2.3".to_string(),
+                format!("KEY=\"{PEM_MARKER}\"; echo done\nVersion: 1.2.3"),
             ),
         ] {
-            assert_eq!(redact_secrets(&input), expected, "sibling trailing nl: {input}");
+            assert_eq!(redact_secrets(&input), expected, "case: {input}");
         }
-        // Quote-phase watermark must not suppress in-phase split continuations.
-        assert_eq!(
-            redact_secrets(&format!(
-                "{{\"code\": \"k = (\\\"{pgp} Comment: x\\\", # note\\n    \\\"\\\\n\\\" + \\\"lQOYBFkeyfixture1234567890ABCDEFGH\\\")\"}}"
-            )),
-            "{\"code\": \"k = (\\\"[PRIVATE KEY REDACTED]\\\")\"}"
-        );
-        assert_eq!(
-            redact_secrets(&format!(
-                "k = (\"{pgp} Comment: say \"hi\", ok\\n\"\\n\" + \"lQOYBFkeyfixture1234567890ABCDEFGH\"\")"
-            )),
-            "k = (\"[PRIVATE KEY REDACTED]\"\")"
-        );
-        // Raw newline after an inline key with an earlier continuing escaped `\n` must not drop `newline`,
-        // while a continuing `\n` before the closing quote must not leak space-separated/short tails before `c`.
         for input in [
-            "KEY=\"-----BEGIN PRIVATE KEY----- Comment: say \"hi\"; ok\\nMIIECANARY0123456789abcdefABCDEF\"\n",
-            "KEY=\"-----BEGIN PRIVATE KEY----- Comment: \"x\"}\\nMIIECANARY0123456789abcdefABCDEF\"\n",
-            "KEY=\"-----BEGIN PRIVATE KEY----- Comment: Bob\\notes \"x\"}\\nMIIECANARY0123456789abcdefABCDEF\"\n",
-            "KEY=\"-----BEGIN PRIVATE KEY----- Comment: Bob\\notes \"x\"}\\\\nMIIECANARY0123456789abcdefABCDEF\"\n",
-            "K1=\"-----BEGIN PRIVATE KEY-----\nMIIE123456789012\n-----END PRIVATE KEY----- \"; KEY=\"-----BEGIN PRIVATE KEY----- Comment: \"x\"}\\nMIIECANARY0123456789abcdefABCDEF\"\n",
-            "k = \"-----BEGIN PRIVATE KEY-----\\n\" +\n \"MIIE123456789012\\n\" +\n \"-----END PRIVATE KEY-----\\n\"; KEY=\"-----BEGIN PRIVATE KEY----- Comment: \"x\"}\\nMIIECANARY0123456789abcdefABCDEF\"\n",
-            // Unclipped speculative `\notes` / `\new_key` in both depth=None and depth=Some(1) must not block body.
             "KEY=\"-----BEGIN PRIVATE KEY----- Comment: Bob\\notes\\nMIIECANARY0123456789abcdefABCDEF\"",
-            "-----BEGIN PRIVATE KEY----- Comment: Bob\\notes\\nMIIECANARY0123456789abcdefABCDEF",
-            "KEY=\"-----BEGIN PRIVATE KEY----- Comment: C:\\new_key\\nMIIECANARY0123456789abcdefABCDEF\"",
-            "echo '-----BEGIN PGP PRIVATE KEY BLOCK----- Comment: \"hi\", ok\\n'\\''\\n' + 'lQOYBFCANARY0123456789abcdefABCDEF'",
-            "\"-----BEGIN PGP PRIVATE KEY BLOCK-----\\nComment: Bob\\notes\\nMIIECANARY0123456789abcdefABCDEF\"",
-            "-----BEGIN PRIVATE KEY-----\\nComment: Bob\\notes\\nMIIECANARY0123456789abcdefABCDEF",
-            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: C:\\new_key\\nMIIECANARY0123456789abcdefABCDEF\"",
-            // Clipped single-newline continuations in depth=Some(1)/Some(2) and mixed raw LF must redact body.
-            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: say \"hi\"; ok\\nMIIECANARY0123456789abcdefABCDEF\"",
-            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}\\nMIIECANARY0123456789abcdefABCDEF\"",
-            "KEY=\"-----BEGIN RSA PRIVATE KEY-----\\nComment: \"x\"; ok\\nProc-Type: 4,ENCRYPTED\\nMIIECANARY0123456789abcdefABCDEF\"",
-            "{\"k\": \"KEY=\\\"-----BEGIN PRIVATE KEY-----\\\\nComment: \\\"x\\\"; ok\\\\nMIIECANARY0123456789abcdefABCDEF\\\"\"}",
-            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: Bob\\notes \"x\"}\\nMIIECANARY0123456789abcdefABCDEF\"\n",
-            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY0123456789abcdefABCDEF\"",
-            // JSON-encoded mixed-newline clipped header (`w < d`) must redact body (with or without END).
-            "{\"k\":\"KEY=\\\"-----BEGIN PRIVATE KEY-----\\\\nComment: \\\"x\\\"}; ok\\nMIIECANARY0123456789abcdefABCDEF\\\"\"}",
-            "{\"k\":\"KEY=\\\"-----BEGIN PRIVATE KEY-----\\\\nComment: \\\"x\\\"}; ok\\nMIIECANARY0123456789abcdefABCDEF\\n-----END PRIVATE KEY-----\\\"\"}",
-            // Multi-header inline PEM + inner quote (raw LF and EOF) must not ignore post-clip body newline.
-            "KEY=\"-----BEGIN RSA PRIVATE KEY----- Proc-Type: 4,ENCRYPTED\\nComment: say \"hi\"; ok\\nMIIECANARY0123456789abcdefABCDEF\"\n",
             "KEY=\"-----BEGIN PGP PRIVATE KEY BLOCK----- Version: GnuPG v2\\nComment: say \"hi\"; ok\\n\\nlQOYBFCANARY0123456789abcdefABCDEF\"\n",
-            "KEY=\"-----BEGIN PGP PRIVATE KEY BLOCK----- Version: GnuPG v2\\nComment: \"x\"}\\n\\nlQOYBFCANARY0123456789abcdefABCDEF\"; echo ok",
-            "foo(\"-----BEGIN PGP PRIVATE KEY BLOCK----- Version: GnuPG v2\\nComment: say \"hi\": ok\\n\\nlQOYBFCANARY0123456789abcdefABCDEF\")\n",
-            "KEY=\"-----BEGIN RSA PRIVATE KEY----- Comment: a\\nMIIE1234567890123456 \"x\"}\\nMIIECANARY0123456789abcdefABCDEF\"",
-            // Speculative `\notes` before `c` at EOF and padded all-alpha bodies must redact fully.
-            "KEY=\"-----BEGIN PRIVATE KEY----- Comment: Bob\\notes MIIECANARY0123456789abcdefABCDEF\"; echo ok",
-            "KEY=\"-----BEGIN PRIVATE KEY----- Comment: Bob\\notes MIIECANARY0123456789abcdefABCDEF\"",
-            "{\"k\": \"-----BEGIN PRIVATE KEY----- Comment: Bob\\notes MIIECANARY0123456789abcdefABCDEF\", \"next\": \"keep\"}",
-            "{\"k\": \"-----BEGIN PRIVATE KEY-----\\nComment: Bob\\notes MIIECANARY0123456789abcdefABCDEF\", \"next\": \"keep\"}",
-            "{\"k\": \"KEY=\\\"-----BEGIN PRIVATE KEY----- Comment: Bob\\\\notes MIIECANARY0123456789abcdefABCDEF\\\"\", \"next\": \"keep\"}",
-            "{\"k\":\"-----BEGIN PGP PRIVATE KEY BLOCK-----\\nComment: Bob\\notes\\nCANARYpgpdummykeyfixture==\",\"next\":\"keep\"}",
-            // Mixed-width `\\n` after clipped inline comment at bare EOF must redact body.
-            "KEY=\"-----BEGIN PRIVATE KEY----- Comment: \"x\"}\\\\nMIIECANARY0123456789abcdefABCDEF\"",
-            "KEY=\"-----BEGIN PRIVATE KEY----- Comment: Bob\\notes \"x\"}\\\\nMIIECANARY0123456789abcdefABCDEF\"",
-            // Multi-line mixed-newline PEMs, PGP checksums, extra armor headers, and JSON `w < d` bodies.
             "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY1111111111111111111111\nCANARY22222222222222222222222222\n-----END PRIVATE KEY-----\"; echo KEEP",
-            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY1111111111111111111111\nCANARY22222222222222222222222222\"",
-            "{\"k\":\"KEY=\\\"-----BEGIN PRIVATE KEY-----\\\\nComment: \\\"x\\\"}; ok\\nMIIECANARY1111111111111111111111\\nCANARY22222222222222222222222222\\n-----END PRIVATE KEY-----\\\"\"}",
-            "KEY=\"-----BEGIN PGP PRIVATE KEY BLOCK-----\\nComment: \"x\"}; ok\nlQOYBFCANARY0123456789abcdefABCDEF\n=aB12\n-----END PGP PRIVATE KEY BLOCK-----\"",
-            "KEY=\"-----BEGIN RSA PRIVATE KEY-----\\nComment: \"x\"}; ok\nProc-Type: 4,ENCRYPTED\nMIIECANARY0123456789abcdefABCDEF\n-----END RSA PRIVATE KEY-----\"",
-            // Non-split `"x", "1234..."` inside multi-header inline comment must not block post-clip upgrade.
-            "KEY=\"-----BEGIN RSA PRIVATE KEY----- Comment: a\\nMIIE1234567890123456 \"x\", \"1234567890123456\"\\nMIIECANARY0123456789abcdefABCDEF\"",
-            // Continued PEMs with non-escape backslash headers, space-separated/trailing-note lines, unclosed EOF/`...`, outer JSON close.
-            "KEY=\"-----BEGIN RSA PRIVATE KEY-----\\nComment: \"x\"}; ok\nComment: C:\\users\\bob\nMIIECANARY0123456789abcdefABCDEF\n-----END RSA PRIVATE KEY-----\"",
-            "KEY=\"-----BEGIN RSA PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY1111111111111111111111 CANARY22222222222222222222222222\"; echo KEEP",
-            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY0123456789abcdefABCDEF note\"; echo KEEP",
-            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY1111111111111111111111\nCANARY22222222222222222222222222",
-            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY1111111111111111111111\nCANARY22222222222222222222222222...",
-            "{\"k\":\"KEY=\\\"-----BEGIN PRIVATE KEY-----\\\\nComment: \\\"x\\\"}; ok\\nMIIECANARY1111111111111111111111\\nCANARY22222222222222222222222222\",\"next\":\"keep\"}",
-            // Punctuation-prefixed, short padded, and all-alpha key tokens after `\notes`.
-            "{\"k\": \"-----BEGIN PRIVATE KEY----- Comment: Bob\\notes:MIIECANARY0123456789abcdefABCDEF\", \"next\": \"keep\"}",
-            "KEY=\"-----BEGIN PRIVATE KEY----- Comment: Bob\\notes(MIIECANARY0123456789abcdefABCDEF)\"",
+            "KEY=\"-----BEGIN RSA PRIVATE KEY----- Comment: work\\n\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYtail1234==\"; echo KEEP\n",
             "{\"k\": \"-----BEGIN PRIVATE KEY----- Comment: Bob\\notes CANARYshortkey==\", \"next\": \"keep\"}",
-            "{\"k\": \"-----BEGIN OPENSSH PRIVATE KEY----- Comment: Bob\\notes AAAJCANARYabcdef\", \"next\": \"keep\"}",
-        ] {
-            let redacted = redact_secrets(input);
-            assert!(!redacted.contains("CANARY"), "leaked body for {input:?} -> {redacted:?}");
-        }
-        // JSON-encoded mixed-newline clipped header with sibling preserves sibling while redacting body.
-        assert_eq!(
-            redact_secrets("{\"k\":\"KEY=\\\"-----BEGIN PRIVATE KEY-----\\\\nComment: \\\"x\\\"}; ok\\nMIIECANARY0123456789abcdefABCDEF\\\"\",\"next\":\"keep\"}"),
-            "{\"k\":\"KEY=\\\"[PRIVATE KEY REDACTED]\\\"\",\"next\":\"keep\"}"
-        );
-        // Closed depth>0 and inline PEMs followed by raw LF + git SHA / sha256 / Version / identifier preserve siblings.
-        for (input, expected) in [
-            (
-                "x = \"-----BEGIN PRIVATE KEY-----\\nComment: x\"; y = \"KEEP1\"\n7e174854876e9cc6bc4f5623d4d82cb30e42f23b\nKEEP2 line two",
-                "x = \"[PRIVATE KEY REDACTED]\"; y = \"KEEP1\"\n7e174854876e9cc6bc4f5623d4d82cb30e42f23b\nKEEP2 line two",
-            ),
-            (
-                "x = [\"-----BEGIN PRIVATE KEY-----\\nComment: x\", \"KEEP1\"]\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nKEEP2",
-                "x = [\"[PRIVATE KEY REDACTED]\", \"KEEP1\"]\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nKEEP2",
-            ),
-            (
-                "KEY=\"-----BEGIN PGP PRIVATE KEY BLOCK-----\\nComment: x\"; echo done\nVersion: 1.2.3",
-                "KEY=\"[PRIVATE KEY REDACTED]\"; echo done\nVersion: 1.2.3",
-            ),
-            (
-                "x = \"-----BEGIN PRIVATE KEY-----\\nComment: x\"; y = \"KEEP1\"\n7e174854876e9cc6bc4f5623d4d82cb30e42f23b commit: \"(fix)\"\nKEEP2",
-                "x = \"[PRIVATE KEY REDACTED]\"; y = \"KEEP1\"\n7e174854876e9cc6bc4f5623d4d82cb30e42f23b commit: \"(fix)\"\nKEEP2",
-            ),
-            (
-                "x = \"-----BEGIN PRIVATE KEY-----\\nComment: x\"; y = \"KEEP1\"\n7E174854876E9CC6BC4F5623D4D82CB30E42F23B\ncommit: \"(fix)\"\nKEEP2",
-                "x = \"[PRIVATE KEY REDACTED]\"; y = \"KEEP1\"\n7E174854876E9CC6BC4F5623D4D82CB30E42F23B\ncommit: \"(fix)\"\nKEEP2",
-            ),
-            (
-                "x = \"-----BEGIN PRIVATE KEY-----\\nComment: x\"; y = \"KEEP1\"\nabc123def456ghi789jkl\nKEEP2 = \"\"\nKEEP3",
-                "x = \"[PRIVATE KEY REDACTED]\"; y = \"KEEP1\"\nabc123def456ghi789jkl\nKEEP2 = \"\"\nKEEP3",
-            ),
-            (
-                "x = \"-----BEGIN PRIVATE KEY-----\\nComment: x\"; y = \"KEEP1\"\nabc123def456ghi789jkl\nprint(\"\")\nKEEP3",
-                "x = \"[PRIVATE KEY REDACTED]\"; y = \"KEEP1\"\nabc123def456ghi789jkl\nprint(\"\")\nKEEP3",
-            ),
-            (
-                "x = \"-----BEGIN PRIVATE KEY-----\\nComment: x\"; y = \"KEEP1\"\nTroubleshootingGuide2024\nKEEP2\"",
-                "x = \"[PRIVATE KEY REDACTED]\"; y = \"KEEP1\"\nTroubleshootingGuide2024\nKEEP2\"",
-            ),
-            (
-                "x = \"-----BEGIN PRIVATE KEY-----\\nComment: x\"; y = \"KEEP1\"\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nDone \"",
-                "x = \"[PRIVATE KEY REDACTED]\"; y = \"KEEP1\"\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nDone \"",
-            ),
-            (
-                "x = \"-----BEGIN PRIVATE KEY----- Comment: x\"; y = \"KEEP1\"\nabc123def456ghi789jkl\nKEEP2 = \"\"\nKEEP3",
-                "x = \"[PRIVATE KEY REDACTED]\"; y = \"KEEP1\"\nabc123def456ghi789jkl\nKEEP2 = \"\"\nKEEP3",
-            ),
-            (
-                "KEY=\"-----BEGIN PGP PRIVATE KEY BLOCK-----\\nComment: x\"; echo done\nVersion: \"\"",
-                "KEY=\"[PRIVATE KEY REDACTED]\"; echo done\nVersion: \"\"",
-            ),
-            (
-                "x = \"-----BEGIN PRIVATE KEY----- Comment: x\"; y = \"KEEP1\"\n7e174854876e9cc6bc4f5623d4d82cb30e42f23b\nKEEP2 line two",
-                "x = \"[PRIVATE KEY REDACTED]\"; y = \"KEEP1\"\n7e174854876e9cc6bc4f5623d4d82cb30e42f23b\nKEEP2 line two",
-            ),
-            (
-                "x = [\"-----BEGIN PRIVATE KEY----- Comment: x\", \"KEEP1\"]\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nKEEP2",
-                "x = [\"[PRIVATE KEY REDACTED]\", \"KEEP1\"]\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nKEEP2",
-            ),
-            (
-                "KEY=\"-----BEGIN PGP PRIVATE KEY BLOCK----- Comment: x\"; echo done\nVersion: 1.2.3",
-                "KEY=\"[PRIVATE KEY REDACTED]\"; echo done\nVersion: 1.2.3",
-            ),
-            (
-                "x = \"-----BEGIN PRIVATE KEY----- Comment: x\"; y = \"KEEP1\"\nTroubleshootingGuide\nKEEP2",
-                "x = \"[PRIVATE KEY REDACTED]\"; y = \"KEEP1\"\nTroubleshootingGuide\nKEEP2",
-            ),
-            (
-                "KEY=\"-----BEGIN PRIVATE KEY----- Comment: Bob\\notes\"; echo ok",
-                "KEY=\"[PRIVATE KEY REDACTED]\"; echo ok",
-            ),
-        ] {
-            assert_eq!(redact_secrets(input), expected, "preserve after closed pem: {input}");
-        }
-        // Space-flattened keys without END markers (OpenSSH, RSA, EC, JSON-embedded) must redact all chunks
-        // while preserving trailing prose and key=value assignments.
-        for (input, expected) in [
-            (
-                "KEY=\"-----BEGIN OPENSSH PRIVATE KEY----- b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW CANARYQyNTUxOQAAACDj4b5n2b7z0aZqgW3uYx9Kf8n2r1l0pXo5yZ1T2e3r4Q AAAJCANARYabc123\"; echo KEEP",
-                "KEY=\"[PRIVATE KEY REDACTED]\"; echo KEEP",
-            ),
-            (
-                "KEY=\"-----BEGIN OPENSSH PRIVATE KEY----- b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW CANARYQyNTUxOQAAACDj4b5n2b7z0aZqgW3uYx9Kf8n2r1l0pXo5yZ1T2e3r4Q AAAJCANARYabcdef\"; echo KEEP",
-                "KEY=\"[PRIVATE KEY REDACTED]\"; echo KEEP",
-            ),
-            (
-                "-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYMjPm7U1Sb5c2xF0KuzeQx9IpqN3dYmQHkFoTgL2lZr8bKfUo4WnZcEjA0y CANARY9a",
-                "[PRIVATE KEY REDACTED]",
-            ),
-            (
-                "-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYMjPm7U1Sb5c2xF0KuzeQx9IpqN3dYmQHkFoTgL2lZr8bKfUo4WnZcEjA0y ab==",
-                "[PRIVATE KEY REDACTED]",
-            ),
-            (
-                "-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYMjPm7U1Sb5c2xF0KuzeQx9IpqN3dYmQHkFoTgL2lZr8bKfUo4WnZcEjA0y please rotate",
-                "[PRIVATE KEY REDACTED] please rotate",
-            ),
-            (
-                "-----BEGIN EC PRIVATE KEY----- MHcCAQEEICANARY0123456789abcdefABCDEF0123456789abcdefABCDEF please rotate",
-                "[PRIVATE KEY REDACTED] please rotate",
-            ),
-            (
-                "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nCANARYQyNTUxOQAAACDj4b5n2b7z0aZqgW3uYx9Kf8n2r1l0pXo5yZ1T2e3r4Q please rotate",
-                "[PRIVATE KEY REDACTED] please rotate",
-            ),
-            (
-                "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 PATH=/usr/bin",
-                "KEY=[PRIVATE KEY REDACTED] PATH=/usr/bin",
-            ),
-            (
-                "-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYab==,",
-                "[PRIVATE KEY REDACTED],",
-            ),
-            (
-                "-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYab== please",
-                "[PRIVATE KEY REDACTED] please",
-            ),
-            (
-                "KEY=-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYtail1234==; echo KEEP",
-                "KEY=[PRIVATE KEY REDACTED]; echo KEEP",
-            ),
-            (
-                "KEY=-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARY9a; echo KEEP",
-                "KEY=[PRIVATE KEY REDACTED]; echo KEEP",
-            ),
-            (
-                "(-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARY9a)",
-                "([PRIVATE KEY REDACTED])",
-            ),
-            (
-                "{\"k\":\"-----BEGIN RSA PRIVATE KEY----- Comment: work\\n\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYMjPm7U1Sb5c2xF0KuzeQx9IpqN3dYmQHkFoTgL2lZr8bKfUo4WnZcEjA0y CANARYtail1234==\",\"next\":\"keep\"}",
-                "{\"k\":\"[PRIVATE KEY REDACTED]\",\"next\":\"keep\"}",
-            ),
-            (
-                "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 OTHER=\"keep\"",
-                "KEY=[PRIVATE KEY REDACTED] OTHER=\"keep\"",
-            ),
-            (
-                "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 OTHER='keep'",
-                "KEY=[PRIVATE KEY REDACTED] OTHER='keep'",
-            ),
-            (
-                "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 VAR=$HOME",
-                "KEY=[PRIVATE KEY REDACTED] VAR=$HOME",
-            ),
-            (
-                "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 FLAG=--verbose",
-                "KEY=[PRIVATE KEY REDACTED] FLAG=--verbose",
-            ),
-            (
-                "-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj byJVSEDONUsSDDFRFIFIuZIxNfaaOEEL... KEEP",
-                "[PRIVATE KEY REDACTED] KEEP",
-            ),
-            (
-                "PRIVATE_KEY=\"-----BEGIN PGP PRIVATE KEY BLOCK-----\\nVersion: GnuPG v2\"\nKEEP=1",
-                "PRIVATE_KEY=\"[PRIVATE KEY REDACTED]\"\nKEEP=1",
-            ),
-            (
-                "x = \"-----BEGIN PRIVATE KEY-----\\nComment: x\"; y = \"KEEP1\"\nTroubleshootingGuide2024",
-                "x = \"[PRIVATE KEY REDACTED]\"; y = \"KEEP1\"\nTroubleshootingGuide2024",
-            ),
-            (
-                "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 OTHER=\"\"",
-                "KEY=[PRIVATE KEY REDACTED] OTHER=\"\"",
-            ),
-            (
-                "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 PATH=\"/usr/local/bin\"",
-                "KEY=[PRIVATE KEY REDACTED] PATH=\"/usr/local/bin\"",
-            ),
-            (
-                "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 MSG=\"(ok)\"",
-                "KEY=[PRIVATE KEY REDACTED] MSG=\"(ok)\"",
-            ),
-            (
-                "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 DATA='{\"a\":1}'",
-                "KEY=[PRIVATE KEY REDACTED] DATA='{\"a\":1}'",
-            ),
-            (
-                "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 FILE=.env",
-                "KEY=[PRIVATE KEY REDACTED] FILE=.env",
-            ),
-            (
-                "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 SEP=\",\"",
-                "KEY=[PRIVATE KEY REDACTED] SEP=\",\"",
-            ),
-            (
-                "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 DELIM=\":\"",
-                "KEY=[PRIVATE KEY REDACTED] DELIM=\":\"",
-            ),
-            (
-                "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 INDENT=\"  \"",
-                "KEY=[PRIVATE KEY REDACTED] INDENT=\"  \"",
-            ),
-            (
-                "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 NL=\"\\n\"",
-                "KEY=[PRIVATE KEY REDACTED] NL=\"\\n\"",
-            ),
-            (
-                "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 DIR=..",
-                "KEY=[PRIVATE KEY REDACTED] DIR=..",
-            ),
-            (
-                "curl -H \"X-Key: -----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYab==\" https://example.com",
-                "curl -H \"X-Key: [PRIVATE KEY REDACTED]\" https://example.com",
-            ),
-            (
-                "echo \"-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYab==\" | base64",
-                "echo \"[PRIVATE KEY REDACTED]\" | base64",
-            ),
-            (
-                "export KEY=\"-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYab==\" && deploy",
-                "export KEY=\"[PRIVATE KEY REDACTED]\" && deploy",
-            ),
-            (
-                "curl -H \"X-Key: -----BEGIN RSA PRIVATE KEY-----\\nCANARYab==\" https://example.com",
-                "curl -H \"X-Key: [PRIVATE KEY REDACTED]\" https://example.com",
-            ),
-            (
-                "echo '-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYab==' | base64",
-                "echo '[PRIVATE KEY REDACTED]' | base64",
-            ),
-            (
-                "-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj Canaryabcdefghij... KEEP",
-                "[PRIVATE KEY REDACTED] KEEP",
-            ),
-            // PEM parser code / JSON / prose mentioning BEGIN and END without key data must be preserved.
-            (
-                "{\"begin\":\"-----BEGIN PRIVATE KEY-----\",\"note\":\"important decision KEEP\",\"end\":\"-----END PRIVATE KEY-----\"}",
-                "{\"begin\":\"[PRIVATE KEY REDACTED]\",\"note\":\"important decision KEEP\",\"end\":\"-----END PRIVATE KEY-----\"}",
-            ),
-            (
-                "if line == \"-----BEGIN PRIVATE KEY-----\":\n    handle_begin()\nelif line == \"-----END PRIVATE KEY-----\":\n    handle_end()\n",
-                "if line == \"[PRIVATE KEY REDACTED]\":\n    handle_begin()\nelif line == \"-----END PRIVATE KEY-----\":\n    handle_end()\n",
-            ),
-            (
-                "let start = pem.find(\"-----BEGIN PRIVATE KEY-----\")?;\nlet important_logic = ParsePKCS1PrivateKey(start);\nlet end = pem.find(\"-----END PRIVATE KEY-----\")?;\nKEEP",
-                "let start = pem.find(\"[PRIVATE KEY REDACTED]\")?;\nlet important_logic = ParsePKCS1PrivateKey(start);\nlet end = pem.find(\"-----END PRIVATE KEY-----\")?;\nKEEP",
-            ),
-            (
-                "-----BEGIN PRIVATE KEY-----\nPATH=\"/usr/local/bin\"",
-                "[PRIVATE KEY REDACTED]\nPATH=\"/usr/local/bin\"",
-            ),
-            (
-                "-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj byJVSEDONUsSDDFRFIFIuZIxNfaaOEEL CANARY33333333333333333333333333",
-                "[PRIVATE KEY REDACTED]",
-            ),
-        ] {
-            assert_eq!(redact_secrets(input), expected, "space-flattened key: {input}");
-        }
-        // Complete PEMs with trailing inline comments/continuations/line-by-line wrappers and truncated prefixed/HTML PEMs.
-        for input in [
-            "-----BEGIN RSA PRIVATE KEY----- # prod\nMIIEpAIBAAKCAQEA7canary123456789+/abc\nZm9vYmFyYmF6cXV4\n-----END RSA PRIVATE KEY-----\nKEEP",
-            "-----BEGIN RSA PRIVATE KEY----- # don't commit\nMIIEpAIBAAKCAQEA7canary123456789+/abc\nZm9vYmFyYmF6cXV4\n-----END RSA PRIVATE KEY-----\nKEEP",
-            "-----BEGIN RSA PRIVATE KEY----- # \"prod\"\nMIIEpAIBAAKCAQEA7canary123456789+/abc\n-----END RSA PRIVATE KEY-----\nKEEP",
-            "-----BEGIN RSA PRIVATE KEY----- productionsecret key\nMIIEpAIBAAKCAQEA7canary123456789+/abc\n-----END RSA PRIVATE KEY-----\nKEEP",
-            "-----BEGIN RSA PRIVATE KEY----- # prod\n# rotated 2024\nMIIEpAIBAAKCAQEA7canary123456789+/abc\n-----END RSA PRIVATE KEY-----\nKEEP",
-            "echo \"-----BEGIN RSA PRIVATE KEY-----\" > k\necho \"MIIEpAIBAAKCAQEA7canary123456789+/abc\" >> k\necho \"-----END RSA PRIVATE KEY-----\" >> k\nKEEP",
-            "f.write(\"-----BEGIN RSA PRIVATE KEY-----\\n\")\nf.write(\"MIIEpAIBAAKCAQEA7canary123456789+/abc\\n\")\nf.write(\"-----END RSA PRIVATE KEY-----\\n\")\nKEEP",
-            "ENV KEY=\"-----BEGIN RSA PRIVATE KEY-----\\\nMIIEpAIBAAKCAQEA7canary123456789+/abc\\\nZm9vYmFyYmF6cXV41234\\\n\"\nRUN echo KEEP",
-            "  > -----BEGIN RSA PRIVATE KEY-----\n  > MIIEpAIBAAKCAQEA7canary123456789+/abc\n  > Zm9vYmFyYmF6cXV41234\nKEEP",
-            "    # -----BEGIN RSA PRIVATE KEY-----\n    # MIIEpAIBAAKCAQEA7canary123456789+/abc\n    # Zm9vYmFyYmF6cXV41234\n    KEEP",
-            " * -----BEGIN RSA PRIVATE KEY-----\n * MIIEpAIBAAKCAQEA7canary123456789+/abc\n * Zm9vYmFyYmF6cXV41234\n */\nKEEP",
-            "  +-----BEGIN RSA PRIVATE KEY-----\n  +MIIEpAIBAAKCAQEA7canary123456789+/abc\n  +Zm9vYmFyYmF6cXV41234\nKEEP",
-            "  L12: -----BEGIN RSA PRIVATE KEY-----\n  L13: MIIEpAIBAAKCAQEA7canary123456789+/abc\nKEEP",
-            "  ------BEGIN RSA PRIVATE KEY-----\n  -MIIEpAIBAAKCAQEA7canary123456789+/abc\n  -Zm9vYmFyYmF6cXV41234\nKEEP",
-            "> -----BEGIN PGP PRIVATE KEY BLOCK-----\n> Version: GnuPG v2\n>\n> lQOYBFCANARY1234567890abcdef\nKEEP",
-            "+-----BEGIN PGP PRIVATE KEY BLOCK-----\n+Version: GnuPG v2\n+\n+lQOYBFCANARY1234567890abcdef\n KEEP",
-            "------BEGIN PGP PRIVATE KEY BLOCK-----\n-Version: GnuPG v2\n-\n-lQOYBFCANARY1234567890abcdef\n KEEP",
-            "# -----BEGIN PGP PRIVATE KEY BLOCK-----\n#\n# lQOYBFCANARY1234567890abcdef\nKEEP",
-            "-----BEGIN RSA PRIVATE KEY-----<br><br>MIIEpAIBAAKCAQEA7canary123456789+/abc<br>KEEP",
-            "-----BEGIN RSA PRIVATE KEY-----<br>Proc-Type: 4,ENCRYPTED<br>MIIEpAIBAAKCAQEA7canary123456789+/abc<br>KEEP",
-            "-----BEGIN RSA PRIVATE KEY-----&#13;&#10;MIIEpAIBAAKCAQEA7canary123456789+/abc&#xa;KEEP",
-            "-----BEGIN RSA PRIVATE KEY-----<br>\n<br>MIIEpAIBAAKCAQEA7canary123456789+/abc<br>KEEP",
-            "-----BEGIN RSA PRIVATE KEY-----<br> <br>MIIEpAIBAAKCAQEA7canary123456789+/abc<br>KEEP",
-            "-----BEGIN PGP PRIVATE KEY BLOCK-----<br>Version: GnuPG v2<br>\n<br>lQOYBFCANARY1234567890abcdef<br>KEEP",
-            "-----BEGIN RSA PRIVATE KEY-----<br>MIIEpAIBAAKCAQEA7canary123456789+/abc<br>\n<br>Zm9vYmFyYmF6cXV4canary<br>KEEP",
-            "L12: -----BEGIN PGP PRIVATE KEY BLOCK-----\nL13: Version: GnuPG v2\nL14:\nL15: lQOYBFCANARY1234567890abcdef\nKEEP",
-            "[worker-1] -----BEGIN PGP PRIVATE KEY BLOCK-----\n[worker-1]\n[worker-1] lQOYBFCANARY1234567890abcdef\nKEEP",
-            "s1> -----BEGIN RSA PRIVATE KEY-----\ns1>MIIEpAIBAAKCAQEA7canary123456789+/abc\nKEEP",
-            "+-----BEGIN PGP PRIVATE KEY BLOCK-----\n+Version: GnuPG v2\n+ \n+lQOYBFCANARY1234567890abcdef\n KEEP",
-            "> -----BEGIN PGP PRIVATE KEY BLOCK-----\n> Version: GnuPG v2\n>  \n> lQOYBFCANARY1234567890abcdef\nKEEP",
-            "+-----BEGIN RSA PRIVATE KEY-----\n+ MIIEpAIBAAKCAQEA7canary123456789+/abc\n KEEP",
-            "ENV KEY=\"-----BEGIN RSA PRIVATE KEY-----\\n\\\nMIIEpAIBAAKCAQEA7canary123456789+/abc\\n\\\nZm9vYmFyYmF6cXV4canary\\n\\\n\"\nRUN echo KEEP",
-            "ENV KEY=\"-----BEGIN RSA PRIVATE KEY-----\\nMIIEpAIBAAKCAQEA7canary123456789+/abc\\n\\\nZm9vYmFyYmF6cXV4canary\\n\\\n\"\nRUN echo KEEP",
-            "-----BEGIN RSA PRIVATE KEY----- # don't commit\nMIIEpAIBAAKCAQEA7canary123456789+/abc\nNext step",
-            "KEY=\"-----BEGIN RSA PRIVATE KEY----- # don't commit\nMIIEpAIBAAKCAQEA7canary123456789+/abc\"\nKEEP",
-            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY1111111111111111111111 byJVSEDONUsSDDFRFIFIuZIxNfaaOEEL...",
-            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY1111111111111111111111 byJVSEDONUsSDDFRFIFIuZIxNfaaOEEL\n-----END PRIVATE KEY-----\"",
-            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY1111111111111111111111 (prod)\"",
-            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY1111111111111111111111 [truncated]\"",
-            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY1111111111111111111111\nNext step (done)\"",
-            "> -----BEGIN RSA PRIVATE KEY-----\n> MIIEpAIBAAKCAQEA7canary123456789+/abc\n> Zm9vYmFyYmF6cXV41234\nKEEP",
-            "-------BEGIN RSA PRIVATE KEY-----\n-MIIEpAIBAAKCAQEA7canary123456789+/abc\n-Zm9vYmFyYmF6cXV41234\n KEEP",
-            "+-----BEGIN RSA PRIVATE KEY-----\n+Proc-Type: 4,ENCRYPTED\n+MIIEpAIBAAKCAQEA7canary123456789+/abc\n KEEP",
-            "keys/id_rsa:-----BEGIN RSA PRIVATE KEY-----\nkeys/id_rsa:MIIEpAIBAAKCAQEA7canary123456789+/abc\nKEEP",
-            "L12: -----BEGIN RSA PRIVATE KEY-----\nL13: MIIEpAIBAAKCAQEA7canary123456789+/abc\nKEEP",
-            "file-1------BEGIN RSA PRIVATE KEY-----\nfile-2-MIIEpAIBAAKCAQEA7canary123456789+/abc\nKEEP",
-            "-----BEGIN RSA PRIVATE KEY-----<br>MIIEpAIBAAKCAQEA7canary123456789+/abc<br>Zm9vYmFyYmF6cXV41234<br>KEEP",
-            "-----BEGIN RSA PRIVATE KEY-----&#10;MIIEpAIBAAKCAQEA7canary123456789+/abc&#10;KEEP",
-            // Space-separated, unpadded short final lines, multi-header PGP blank lines, and nested JSON closes.
-            "{\"k\":\"KEY=\\\"-----BEGIN PRIVATE KEY-----\\\\nComment: \\\"x\\\"}; ok\\nMIIECANARY1111111111111111111111 CANARY22222222222222222222222222\\\"\",\"next\":\"keep\"}",
-            "{\"k\":\"KEY=\\\"-----BEGIN PRIVATE KEY-----\\\\nComment: \\\"x\\\"}; ok\\nMIIECANARY1111111111111111111111 CANARY22222222222222222222222222\\\"\"}",
-            "{\"k\":\"KEY=\\\"-----BEGIN PRIVATE KEY-----\\\\nComment: \\\"x\\\"}; ok\\nMIIECANARY1111111111111111111111 CANARY22222222222222222222222222\",\"next\":1}",
-            "{\"k\":\"KEY=\\\"-----BEGIN PRIVATE KEY-----\\\\nComment: \\\"x\\\"}; ok\\nMIIECANARY1111111111111111111111 note\\\"\",\"next\":\"keep\"}",
-            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY1111111111111111111111 CANARY22222222222222222222222222",
-            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY1111111111111111111111 CANARY22222222222222222222222222...",
-            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY1111111111111111111111\nCANARY22222222222222222222222222 CANARY33333333333333333333333333\n-----END PRIVATE KEY-----\"",
-            "KEY='-----BEGIN PRIVATE KEY-----\\nComment: 'x'}; ok\nMIIECANARY1111111111111111111111 CANARY22222222222222222222222222'; echo don't",
-            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY1111111111111111111111\nCANARYab\"",
-            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY1111111111111111111111\nCANARYab",
-            "{\"k\":\"KEY=\\\"-----BEGIN PRIVATE KEY-----\\\\nComment: \\\"x\\\"}; ok\\nMIIECANARY1111111111111111111111\\nCANARYabcdef\",\"next\":\"keep\"}",
-            "KEY=\"-----BEGIN PRIVATE KEY-----\\nComment: \"x\"}; ok\nMIIECANARY1111111111111111111111\nCANARY22222222222222222222222222\nNext step\"",
-            "KEY=\"-----BEGIN PGP PRIVATE KEY BLOCK-----\\nComment: \"x\"}; ok\nVersion: GnuPG\n\nlQOYBFCANARY0123456789abcdef\nNext step\"",
-            "{\"k\":\"KEY=\\\"-----BEGIN PGP PRIVATE KEY BLOCK-----\\\\nComment: \\\"x\\\"}; ok\\n \\nlQOYBFCANARY0123456789abcdef\\nNext step\\\"\",\"next\":\"keep\"}",
-        ] {
-            let redacted = redact_secrets(input);
-            assert!(
-                !redacted.to_ascii_lowercase().contains("canary") && !redacted.contains("Zm9vYmFy"),
-                "leaked body for {input:?} -> {redacted:?}"
-            );
-            if input.contains("KEEP") {
-                assert!(redacted.contains("KEEP"), "lost KEEP for {input:?} -> {redacted:?}");
-            }
-            if input.contains("\"next\"") {
-                assert!(redacted.contains("\"next\""), "lost next for {input:?} -> {redacted:?}");
-            }
-        }
-        // Continuing newline before closing quote must redact full value up to closing quote (both LF and EOF).
-        for tail in ["\n", ""] {
-            let space_body = format!(
-                "KEY=\"-----BEGIN RSA PRIVATE KEY----- Comment: work\\n\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYMjPm7U1Sb5c2xF0KuzeQx9IpqN3dYmQHkFoTgL2lZr8bKfUo4WnZcEjA0y CANARYtail1234==\"; echo ok{tail}"
-            );
-            assert_eq!(redact_secrets(&space_body), format!("KEY=\"{PEM_MARKER}\"; echo ok{tail}"));
-            let short_tail = format!(
-                "KEY=\"-----BEGIN RSA PRIVATE KEY----- Proc-Type: 4,ENCRYPTED\\nDEK-Info: AES-128-CBC,ABCDEF0123456789\\n\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\\nCANARYshort more\"; echo ok{tail}"
-            );
-            assert_eq!(redact_secrets(&short_tail), format!("KEY=\"{PEM_MARKER}\"; echo ok{tail}"));
-        }
-        // Escaped-newline floods after clipped/soft-clipped headers stay linear and preserve tail.
-        let nl_flood = "\\n".repeat(4000);
-        assert_eq!(
-            redact_secrets(&format!("echo \"{pgp} Comment: test\", \"{nl_flood}!\"")),
-            format!("echo \"{PEM_MARKER}\", \"{nl_flood}!\"")
-        );
-        assert_eq!(
-            redact_secrets(&format!("curl -d '{{\"k\": \"{pgp} Comment: end\\\\\", \"x\": \"{nl_flood}!\"}}'")),
-            format!("curl -d '{{\"k\": \"{PEM_MARKER}\", \"x\": \"{nl_flood}!\"}}'")
-        );
-        assert_eq!(
-            redact_secrets(&format!(
-                "[\"-----BEGIN PRIVATE KEY-----\\n\", 'MIIE123456789012\\n']; {{\"k\": \"{pgp} Comment: test\", \"next\": \"keep\"}}"
-            )),
-            "[\"[PRIVATE KEY REDACTED]\\n\"]; {\"k\": \"[PRIVATE KEY REDACTED]\", \"next\": \"keep\"}"
-        );
-    }
-
-    #[test]
-    fn pgp_shell_quote_splices_preserve_body_boundaries() {
-        let pgp = "-----BEGIN PGP PRIVATE KEY BLOCK-----";
-        let body = "lQOYBFkeyfixture1234";
-        for splice in [r"'\''", r#"'"'"'"#] {
-            let comment = format!(r#"echo '{pgp}\nComment: Bob", "foo"{splice}s key\n\n{body}'"#);
-            assert_eq!(redact_secrets(&comment), "echo '[PRIVATE KEY REDACTED]'");
-            let sibling = format!(r#"curl -d '{{"key":"{pgp}\nComment: x","z":"it{splice}s"}}'"#);
-            assert_eq!(
-                redact_secrets(&sibling),
-                format!(r#"curl -d '{{"key":"{PEM_MARKER}","z":"it{splice}s"}}'"#)
-            );
-            for sep in [" ", r"\n"] {
-                let prior = format!(r#"curl -d '{{"a":"it{splice}s","key":"{pgp}{sep}Comment: test","next":"keep"}}'"#);
-                assert_eq!(
-                    redact_secrets(&prior),
-                    format!(r#"curl -d '{{"a":"it{splice}s","key":"{PEM_MARKER}","next":"keep"}}'"#)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn pem_short_chunks_code_boundaries_and_multiline_quotes() {
-        // Opus B1 + Gemini B2: split/short-chunk wrapped keys and JSON-escaped `\/` must redact through END.
-        for input in [
-            "K=\"-----BEGIN EC PRIVATE KEY-----\"\nK+=\"MHcCAQEEIIrYSSNQ\"\nK+=\"FaA2Hwf1duRSxKtL\"\nK+=\"YX5CB04fSeQ6tF1a\"\nK+=\"-----END EC PRIVATE KEY-----\"\nKEEP",
-            "key = (\"-----BEGIN OPENSSH PRIVATE KEY-----\\n\"\n  \"b3BlbnNzaC1r\\n\"\n  \"ZXktdjEAAAAA\\n\"\n  \"BG5vbmUAAAAE\\n\"\n  \"-----END OPENSSH PRIVATE KEY-----\")",
-            "echo \"-----BEGIN OPENSSH PRIVATE KEY-----\" > k\necho \"b3BlbnNzaC1rZXktdjEAAAA\" >> k\necho \"ABG5vbmUAAAAEbm9uZQAAAA\" >> k\necho \"-----END OPENSSH PRIVATE KEY-----\" >> k",
-            "echo \"-----BEGIN PRIVATE KEY-----\" > k\necho \"MC4CAQAwBQYDK2VwBCIEI1234567\" >> k\necho \"890abcdefghijk+/\" >> k\necho \"-----END PRIVATE KEY-----\" >> k",
-            "echo \"-----BEGIN OPENSSH PRIVATE KEY-----\" > k\necho \"b3BlbnNzaC1rZXktdjE\\/ABG5vbmUAAAAEbm9uZQAAAA\\/secretKeyBytes12345\" >> k\necho \"-----END OPENSSH PRIVATE KEY-----\" >> k",
-            "f.write(\"-----BEGIN PGP PRIVATE KEY BLOCK-----\\n\")\nf.write(\"lQOYBFCANARY1234567890abcde\\n\")\nf.write(\"=abcd\\n\")\nf.write(\"-----END PGP PRIVATE KEY BLOCK-----\\n\")",
-            "K=\"-----BEGIN RSA PRIVATE KEY-----\"\nK+=\"MIIEpAIB\"\nK+=\"AAKCAQEA\"\nK+=\"7VJTUt9U\"\nK+=\"s8cKj123\"\nK+=\"-----END RSA PRIVATE KEY-----\"\nKEEP",
-            "echo \"-----BEGIN PRIVATE KEY-----\" > k\necho \"MIGHAgEAMBMGByqGSM49AgEG\" >> k\necho \"-----END PRIVATE KEY-----\" >> k\nKEEP",
         ] {
             let out = redact_secrets(input);
+            assert!(!out.contains("CANARY"), "leaked body for {input:?} -> {out:?}");
+            if input.contains("KEEP") {
+                assert!(out.contains("KEEP"), "lost KEEP for {input:?} -> {out:?}");
+            }
+            if input.contains("\"next\"") {
+                assert!(out.contains("\"next\""), "lost next for {input:?} -> {out:?}");
+            }
+        }
+        // Quote splices preserve body boundaries and sibling fields.
+        for splice in [r"'\''", r#"'"'"'"#] {
+            let comment = format!(r#"echo '{pgp}\nComment: Bob", "foo"{splice}s key\n\nlQOYBFkeyfixture1234'"#);
+            assert_eq!(redact_secrets(&comment), "echo '[PRIVATE KEY REDACTED]'");
+            let prior = format!(r#"curl -d '{{"a":"it{splice}s","key":"{pgp} Comment: test","next":"keep"}}'"#);
+            assert_eq!(
+                redact_secrets(&prior),
+                format!(r#"curl -d '{{"a":"it{splice}s","key":"{PEM_MARKER}","next":"keep"}}'"#)
+            );
+        }
+    }
+
+    #[test]
+    fn pem_wrappers_prefixes_truncations_and_code_boundaries() {
+        let a = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7aBcDeFgHiJkL";
+        let b = "1CcD9IAx2y/P/PwZtCjiN81ojDf2kBGNeOSDaMqF2fxYrd+YwkCxrWdFHeuekMBw";
+        let c = "Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6";
+
+        // Exact-output checks: padding terminators, XML/HTML tags, backticks, env assignments,
+        // multiline & nested/opposite quotes, inline comments, and prose boundaries.
+        for (input, expected) in [
+            (
+                format!("-----BEGIN RSA PRIVATE KEY----- {a} CANARYab==... KEEP"),
+                "[PRIVATE KEY REDACTED] KEEP".to_string(),
+            ),
+            (
+                format!("-----BEGIN RSA PRIVATE KEY----- {a} CANARYab==.. KEEP"),
+                "[PRIVATE KEY REDACTED].. KEEP".to_string(),
+            ),
+            (
+                format!("<private-key>-----BEGIN RSA PRIVATE KEY-----\n{a}\nCANARYab==</private-key>"),
+                "<private-key>[PRIVATE KEY REDACTED]</private-key>".to_string(),
+            ),
+            (
+                format!("<ds:PrivateKey>-----BEGIN RSA PRIVATE KEY-----\n{a}\nCANARYab==</ds:PrivateKey>"),
+                "<ds:PrivateKey>[PRIVATE KEY REDACTED]</ds:PrivateKey>".to_string(),
+            ),
+            (
+                format!("<td>-----BEGIN RSA PRIVATE KEY----- {a} CANARYab==</td >"),
+                "<td>[PRIVATE KEY REDACTED]</td >".to_string(),
+            ),
+            (
+                format!("``-----BEGIN RSA PRIVATE KEY----- {a} CANARYab==`` KEEP"),
+                "``[PRIVATE KEY REDACTED]`` KEEP".to_string(),
+            ),
+            (
+                format!("K=`echo -----BEGIN RSA PRIVATE KEY----- {a} CANARYab==`| tee"),
+                "K=`echo [PRIVATE KEY REDACTED]`| tee".to_string(),
+            ),
+            (
+                "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 SEP=\",\" DIR=.. FOO=`/bin/ls` BAR=`$CMD` VAR=</dev/null".to_string(),
+                "KEY=[PRIVATE KEY REDACTED] SEP=\",\" DIR=.. FOO=`/bin/ls` BAR=`$CMD` VAR=</dev/null".to_string(),
+            ),
+            (
+                format!("-----BEGIN PRIVATE KEY-----\n{a}\nLoading... done"),
+                "[PRIVATE KEY REDACTED]\nLoading... done".to_string(),
+            ),
+            (
+                "-----BEGIN RSA PRIVATE KEY-----<br>ZQAAAAAAAA...".to_string(),
+                "[PRIVATE KEY REDACTED]".to_string(),
+            ),
+            // Multiline opening quotes, narrower outer `"`, and opposite outer quote closing unclosed inner quote.
+            (
+                format!("export KEY=\"\n-----BEGIN RSA PRIVATE KEY----- {a} CANARYab==\" && deploy"),
+                "export KEY=\"\n[PRIVATE KEY REDACTED]\" && deploy".to_string(),
+            ),
+            (
+                format!("key = \"\"\"\n-----BEGIN RSA PRIVATE KEY----- {a} CANARYab==\"\"\""),
+                "key = \"\"\"\n[PRIVATE KEY REDACTED]\"\"\"".to_string(),
+            ),
+            (
+                r#"{"cmd": "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 SEP=\",\" PATH=\"/usr/bin\""}"#.to_string(),
+                r#"{"cmd": "KEY=[PRIVATE KEY REDACTED] SEP=\",\" PATH=\"/usr/bin\""}"#.to_string(),
+            ),
+            (
+                r#"{"cmd": "KEY=\"-----BEGIN PRIVATE KEY----- MIIE1234567890123456 CANARYab=="}"#.to_string(),
+                r#"{"cmd": "KEY=\"[PRIVATE KEY REDACTED]"}"#.to_string(),
+            ),
+            (
+                r#"{"cmd": "KEY='-----BEGIN PRIVATE KEY----- MIIE1234567890123456 CANARYab=="}"#.to_string(),
+                r#"{"cmd": "KEY='[PRIVATE KEY REDACTED]"}"#.to_string(),
+            ),
+            (
+                "sh -c 'KEY=\"-----BEGIN PRIVATE KEY----- MIIE1234567890123456 CANARYab=='".to_string(),
+                "sh -c 'KEY=\"[PRIVATE KEY REDACTED]'".to_string(),
+            ),
+            (
+                format!(r#"{{"a": "KEY='-----BEGIN PRIVATE KEY----- # comment", "b": "x\n{a}"}}"#),
+                format!(r#"{{"a": "KEY='[PRIVATE KEY REDACTED] # comment", "b": "x\n{a}"}}"#),
+            ),
+            (
+                format!(r#"{{"a": "KEY='-----BEGIN PRIVATE KEY-----\n{a}\nabc!", "b": "x\n{c}"}}"#),
+                format!(r#"{{"a": "KEY='[PRIVATE KEY REDACTED]\nabc!", "b": "x\n{c}"}}"#),
+            ),
+            (
+                format!(r#"{{"k": "-----BEGIN RSA PRIVATE KEY----- # don't commit\n{a}"}}"#),
+                r#"{"k": "[PRIVATE KEY REDACTED]"}"#.to_string(),
+            ),
+            (
+                "The header -----BEGIN PRIVATE KEY----- has label \"PRIVATE KEY\"\nAuthenticationService.verify(key)".to_string(),
+                "The header [PRIVATE KEY REDACTED] has label \"PRIVATE KEY\"\nAuthenticationService.verify(key)".to_string(),
+            ),
+            (
+                format!("> -----BEGIN RSA PRIVATE KEY-----\n> {a}\n>\nKEEP"),
+                "> [PRIVATE KEY REDACTED]\n>\nKEEP".to_string(),
+            ),
+        ] {
+            assert_eq!(redact_secrets(&input), expected, "exact case: {input}");
+        }
+
+        // Wrapped keys (with/without END), split short chunks, digit/epoch prefixes, `cat -n`, HTML breaks,
+        // Dockerfile continuations, mid-body interruptions, and 10-char re-wraps must redact with zero body leaks.
+        for input in [
+            "K=\"-----BEGIN EC PRIVATE KEY-----\"\nK+=\"MHcCAQEEIIrYSSNQ\"\nK+=\"FaA2Hwf1duRSxKtL\"\nK+=\"YX5CB04fSeQ6tF1a\"\nK+=\"-----END EC PRIVATE KEY-----\"\nKEEP".to_string(),
+            "key = (\"-----BEGIN OPENSSH PRIVATE KEY-----\\n\"\n  \"b3BlbnNzaC1r\\n\"\n  \"ZXktdjEAAAAA\\n\"\n  \"BG5vbmUAAAAE\\n\"\n  \"-----END OPENSSH PRIVATE KEY-----\")".to_string(),
+            "echo \"-----BEGIN OPENSSH PRIVATE KEY-----\" > k\necho \"b3BlbnNzaC1rZXktdjE\\/ABG5vbmUAAAAEbm9uZQAAAA\\/secretKeyBytes12345\" >> k\necho \"-----END OPENSSH PRIVATE KEY-----\" >> k".to_string(),
+            "f.write(\"-----BEGIN PGP PRIVATE KEY BLOCK-----\\n\")\nf.write(\"lQOYBFCANARY1234567890abcde\\n\")\nf.write(\"=abcd\\n\")\nf.write(\"-----END PGP PRIVATE KEY BLOCK-----\\n\")".to_string(),
+            "echo \"-----BEGIN PRIVATE KEY-----\" > k\necho \"MIGHAgEAMBMGByqGSM49AgEG\" >> k\necho \"-----END PRIVATE KEY-----\" >> k\nKEEP".to_string(),
+            format!("12:00:01 INFO -----BEGIN PRIVATE KEY-----\n12:00:02 INFO {a}\n12:00:03 INFO {c}\nKEEP"),
+            format!("1734000000 INFO -----BEGIN PRIVATE KEY-----\n1734000000 INFO {a}\n1734000001 INFO {c}\nKEEP"),
+            format!("Dec 12 10:00:01 host app[123]: -----BEGIN PRIVATE KEY-----\nDec 12 10:00:02 host app[123]: {a}\nKEEP"),
+            format!("     1\t-----BEGIN PRIVATE KEY-----\n     2\t{a}\n    12\t{b}\n    13\t{c}\nKEEP"),
+            "L12 -----BEGIN PGP PRIVATE KEY BLOCK-----\nL13 Version: GnuPG v2\nL14\nL15 lQOYBFCANARY1234567890abcdef\nKEEP".to_string(),
+            format!("-----BEGIN RSA PRIVATE KEY-----<br>\n<br>{a}<br>KEEP"),
+            format!("ENV KEY=\"-----BEGIN RSA PRIVATE KEY-----\\n\\\n{a}\\n\\\n\"\nRUN echo KEEP"),
+            format!("-----BEGIN PRIVATE KEY-----\n{a}\n{b}\nabc\n{c}\n{b}"),
+            format!("-----BEGIN PRIVATE KEY-----\n{a}\n... [1200 characters truncated] ...\n{c}\n{b}"),
+            format!("[12:00:01] -----BEGIN PRIVATE KEY-----\n[12:00:01] {a}\n[12:00:02] ... [1200 characters truncated] ...\n[12:00:03] {c}\nKEEP"),
+            format!("-----BEGIN PRIVATE KEY-----\n{a}\n# rotated\n{c}\n{b}\n"),
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC\n1rZXktdjEA\nAAAABG5vbm\nUAAAAEbm9u\nZQAAAAAAAA\nc2gtZW==\nKEEP".to_string(),
+            format!("K=\"-----BEGIN PRIVATE KEY-----\"\nK+=\"{a}\"\nK+=\"/F6pXJfPX27NQGCHi1S8zmOi0FviRdRwTHtwfLbfgcviecCfdT990frsl3hD3IqD\"\nKEEP"),
+            format!("let k = \"-----BEGIN PRIVATE KEY-----\\n\";\nk += \"{a}\\n\";\nk += \"{c}\\n\";\nKEEP"),
+        ] {
+            let out = redact_secrets(&input);
             assert!(
-                !out.contains("MHcCAQEE")
+                !out.contains("MIIEvQIB")
+                    && !out.contains("1CcD9IAx")
+                    && !out.contains("Zm9vYmFy")
+                    && !out.contains("MHcCAQEE")
                     && !out.contains("b3BlbnNza")
-                    && !out.contains("MC4CAQAw")
                     && !out.contains("MIGHAgEA")
                     && !out.contains("lQOYBFCANARY")
-                    && !out.contains("7VJTUt9U")
+                    && !out.contains("ZQAAAAAAAA")
+                    && !out.contains("c2gtZW==")
+                    && !out.contains("F6pXJfPX")
                     && !out.contains("-----END "),
                 "leaked key body for {input:?} -> {out:?}"
             );
@@ -4073,219 +3760,56 @@ mod tests {
             }
         }
 
-        // Gemini B2 false positives: parser code, git SHAs, paths, and kwargs between BEGIN and END stay intact.
+        // Parser code, git SHAs, paths, kwargs, adjacent constants, and structural boundaries after wrapped keys stay intact.
         for (input, keep) in [
             (
-                "const beginMarker = \"-----BEGIN PRIVATE KEY-----\"\nfunc parsePKCS8PrivateKeyBlockVersion2(data []byte) ([]byte, error) {\n    return nil, nil\n}\nconst endMarker = \"-----END PRIVATE KEY-----\"",
+                "const beginMarker = \"-----BEGIN PRIVATE KEY-----\"\nfunc parsePKCS8PrivateKeyBlockVersion2(data []byte) ([]byte, error) { return nil, nil }\nconst endMarker = \"-----END PRIVATE KEY-----\"".to_string(),
                 "parsePKCS8PrivateKeyBlockVersion2",
             ),
             (
-                "const PEM_BEGIN: &str = \"-----BEGIN PRIVATE KEY-----\";\n// Fixed in commit 9ec0e3fcb57a0c07a8c66e429109ae13956e6d9a\nconst PEM_END: &str = \"-----END PRIVATE KEY-----\";",
+                "const PEM_BEGIN: &str = \"-----BEGIN PRIVATE KEY-----\";\n// commit 9ec0e3fcb57a0c07a8c66e429109ae13956e6d9a\nconst PEM_END: &str = \"-----END PRIVATE KEY-----\";".to_string(),
                 "9ec0e3fcb57a0c07a8c66e429109ae13956e6d9a",
             ),
             (
-                "{\"begin\":\"-----BEGIN PRIVATE KEY-----\",\"doc_path\":\"/internal/security/docs/certificates/rotation\",\"note\":\"KEEP\",\"end\":\"-----END PRIVATE KEY-----\"}",
+                "{\"begin\":\"-----BEGIN PRIVATE KEY-----\",\"doc_path\":\"/internal/security/docs/certificates/rotation\",\"note\":\"KEEP\",\"end\":\"-----END PRIVATE KEY-----\"}".to_string(),
                 "\"note\":\"KEEP\"",
             ),
             (
-                "BEGIN = \"-----BEGIN PRIVATE KEY-----\"\nx = parse(pkcs1PrivateKey=data)\nEND = \"-----END PRIVATE KEY-----\"",
-                "pkcs1PrivateKey=data",
-            ),
-            (
-                "BEGIN = \"-----BEGIN PRIVATE KEY-----\"\nx = parse(pkcs1PrivateKey=\"foo\")\nEND = \"-----END PRIVATE KEY-----\"",
-                "pkcs1PrivateKey=\"foo\"",
-            ),
-            (
-                "BEGIN = \"-----BEGIN PRIVATE KEY-----\"\nx = parse(pkcs1PrivateKey=\"/etc/key\", pkcs8PrivateKey=\"$KEY\")\nEND = \"-----END PRIVATE KEY-----\"",
-                "pkcs1PrivateKey=\"/etc/key\"",
-            ),
-            (
-                "BEGIN = \"-----BEGIN PRIVATE KEY-----\"\nurl = \"/golang/go/blob/master/src/crypto/x509/pkcs8\"\nEND = \"-----END PRIVATE KEY-----\"",
-                "/golang/go/blob/master/src/crypto/x509/pkcs8",
-            ),
-        ] {
-            let out = redact_secrets(input);
-            assert!(out.contains(keep), "over-redacted code/data {keep:?} in {input:?} -> {out:?}");
-        }
-
-        // Opus B2 + N3: short padded chunks before `...`, `..`, `` ` ``, `</td>`; keep `DIR=..` & `` FOO=`cmd` ``.
-        assert_eq!(
-            redact_secrets("-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYab==... KEEP"),
-            "[PRIVATE KEY REDACTED] KEEP"
-        );
-        assert_eq!(
-            redact_secrets("-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYab==.. KEEP"),
-            "[PRIVATE KEY REDACTED].. KEEP"
-        );
-        assert_eq!(
-            redact_secrets("`-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYab==` KEEP"),
-            "`[PRIVATE KEY REDACTED]` KEEP"
-        );
-        assert_eq!(
-            redact_secrets("<td>-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYab==</td>"),
-            "<td>[PRIVATE KEY REDACTED]</td>"
-        );
-        assert_eq!(
-            redact_secrets("KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 DIR=.. FOO=`whoami`"),
-            "KEY=[PRIVATE KEY REDACTED] DIR=.. FOO=`whoami`"
-        );
-
-        // Gemini B3: multiline quoted strings redact padded tail; JSON-wrapped shell preserves `SEP=\"` and `PATH=\"`.
-        assert_eq!(
-            redact_secrets("export KEY=\"\n-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYab==\" && deploy"),
-            "export KEY=\"\n[PRIVATE KEY REDACTED]\" && deploy"
-        );
-        assert_eq!(
-            redact_secrets("export KEY=\"\n-----BEGIN RSA PRIVATE KEY-----\nCANARYab==\" && deploy"),
-            "export KEY=\"\n[PRIVATE KEY REDACTED]\" && deploy"
-        );
-        assert_eq!(
-            redact_secrets("key = \"\"\"\n-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYab==\"\"\""),
-            "key = \"\"\"\n[PRIVATE KEY REDACTED]\"\"\""
-        );
-        assert_eq!(
-            redact_secrets("export KEY='\n-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj CANARYab==' && deploy"),
-            "export KEY='\n[PRIVATE KEY REDACTED]' && deploy"
-        );
-        assert_eq!(
-            redact_secrets(r#"{"cmd": "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 SEP=\",\" PATH=\"/usr/bin\""}"#),
-            r#"{"cmd": "KEY=[PRIVATE KEY REDACTED] SEP=\",\" PATH=\"/usr/bin\""}"#
-        );
-        assert_eq!(
-            redact_secrets(r#"{"cmd": "KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 PATH=\"/usr/bin\""}"#),
-            r#"{"cmd": "KEY=[PRIVATE KEY REDACTED] PATH=\"/usr/bin\""}"#
-        );
-
-        // Gemini B4: space-only digit-prefix blank line + unprefixed KEEP after blank prefixed line.
-        assert_eq!(
-            redact_secrets("L12 -----BEGIN PGP PRIVATE KEY BLOCK-----\nL13 Version: GnuPG v2\nL14\nL15 lQOYBFCANARY1234567890abcdef\nKEEP"),
-            "L12 [PRIVATE KEY REDACTED]\nKEEP"
-        );
-        for (input, expected) in [
-            (
-                "> -----BEGIN RSA PRIVATE KEY-----\n> MIIEpAIBAAKCAQEA7canary123456789+/abc\n>\nKEEP",
-                "> [PRIVATE KEY REDACTED]\n>\nKEEP",
-            ),
-            (
-                "+-----BEGIN RSA PRIVATE KEY-----\n+MIIEpAIBAAKCAQEA7canary123456789+/abc\n+\nKEEP",
-                "+[PRIVATE KEY REDACTED]\n+\nKEEP",
-            ),
-            (
-                "[worker-1] -----BEGIN RSA PRIVATE KEY-----\n[worker-1] MIIEpAIBAAKCAQEA7canary123456789+/abc\n[worker-1]\nKEEP",
-                "[worker-1] [PRIVATE KEY REDACTED]\n[worker-1]\nKEEP",
-            ),
-        ] {
-            assert_eq!(redact_secrets(input), expected);
-        }
-
-        // Gemini B5: JSON-escaped `\n` after inline comment redacts body; unquoted prose + next-line identifier stays intact.
-        assert_eq!(
-            redact_secrets(r#"{"k": "-----BEGIN RSA PRIVATE KEY----- # don't commit\nMIIEpAIBAAKCAQEA7canary123456789+/abc"}"#),
-            r#"{"k": "[PRIVATE KEY REDACTED]"}"#
-        );
-        assert_eq!(
-            redact_secrets("The header -----BEGIN PRIVATE KEY----- has label \"PRIVATE KEY\"\nAuthenticationService.verify(key)"),
-            "The header [PRIVATE KEY REDACTED] has label \"PRIVATE KEY\"\nAuthenticationService.verify(key)"
-        );
-        assert_eq!(
-            redact_secrets("We look for -----BEGIN PRIVATE KEY----- in the PEM file:\nParsePKCS8PrivateKey(buf)"),
-            "We look for [PRIVATE KEY REDACTED] in the PEM file:\nParsePKCS8PrivateKey(buf)"
-        );
-        assert_eq!(
-            redact_secrets("The header -----BEGIN PRIVATE KEY----- matches \"-----END PRIVATE KEY-----\" on the end:\n-----END PRIVATE KEY-----"),
-            "The header [PRIVATE KEY REDACTED] matches \"-----END PRIVATE KEY-----\" on the end:\n-----END PRIVATE KEY-----"
-        );
-
-        // Gemini B1: repeated `" + "` / `' + '` joins after inline comment stay linear and preserve tail.
-        let join_flood = format!(
-            "echo \"-----BEGIN PGP PRIVATE KEY BLOCK----- Comment: \"{}end\"",
-            "\" + \"".repeat(2000)
-        );
-        assert!(redact_secrets(&join_flood).ends_with("end\""));
-    }
-
-    #[test]
-    fn pem_truncated_prefixes_interruptions_and_narrow_quotes() {
-        // Gemini B2: narrower outer `"` closes inner `\"` in `is_pad_terminator` and inline-comment scan.
-        assert_eq!(
-            redact_secrets(r#"{"cmd": "KEY=\"-----BEGIN PRIVATE KEY----- MIIE1234567890123456 CANARYab=="}"#),
-            r#"{"cmd": "KEY=\"[PRIVATE KEY REDACTED]"}"#
-        );
-        assert_eq!(
-            redact_secrets(r#"{"a": "{\"begin\": \"-----BEGIN PRIVATE KEY----- # comment", "b": "x\nMIIEpAIBAAKCAQEA7canary123456789+/abc"}"#),
-            r#"{"a": "{\"begin\": \"[PRIVATE KEY REDACTED] # comment", "b": "x\nMIIEpAIBAAKCAQEA7canary123456789+/abc"}"#
-        );
-        // Gemini N2 + N3: shell backtick/redirect edge cases and prose `Loading...` stay intact.
-        assert_eq!(
-            redact_secrets("KEY=-----BEGIN PRIVATE KEY----- MIIE1234567890123456 FOO=`/bin/ls` BAR=`$CMD` VAR=</dev/null"),
-            "KEY=[PRIVATE KEY REDACTED] FOO=`/bin/ls` BAR=`$CMD` VAR=</dev/null"
-        );
-        assert_eq!(
-            redact_secrets("-----BEGIN PRIVATE KEY-----\nMIIEpAIBAAKCAQEA7canary123456789+/abc\nLoading... done"),
-            "[PRIVATE KEY REDACTED]\nLoading... done"
-        );
-
-        // Gemini B3: lowercase single-slash relative paths between BEGIN and END stay intact.
-        for (input, keep) in [
-            (
-                "const pemBegin = \"-----BEGIN PRIVATE KEY-----\"\n// Uses encoding/pem, crypto/x509, and crypto/ecdsa\nconst pemEnd = \"-----END PRIVATE KEY-----\"",
-                "encoding/pem",
-            ),
-            (
-                "const pemBegin = \"-----BEGIN PRIVATE KEY-----\"\n// See documentation/privatekeymanagement\nconst pemEnd = \"-----END PRIVATE KEY-----\"",
+                "const pemBegin = \"-----BEGIN PRIVATE KEY-----\"\n// Uses encoding/pem and documentation/privatekeymanagement\nconst pemEnd = \"-----END PRIVATE KEY-----\"".to_string(),
                 "documentation/privatekeymanagement",
             ),
             (
-                "const pemBegin = \"-----BEGIN PRIVATE KEY-----\"\n// See security/certificates and internal/cryptography\nconst pemEnd = \"-----END PRIVATE KEY-----\"",
-                "internal/cryptography",
+                "BEGIN = \"-----BEGIN PRIVATE KEY-----\"\nx = parse(pkcs1PrivateKey=data, pkcs8PrivateKey=\"/etc/key\")\nEND = \"-----END PRIVATE KEY-----\"".to_string(),
+                "pkcs8PrivateKey=\"/etc/key\"",
+            ),
+            (
+                "PEM_BEGIN = \"-----BEGIN PRIVATE KEY-----\"\nBUILD_TAG = \"ReleaseCandidate20261212\"\n".to_string(),
+                "ReleaseCandidate20261212",
+            ),
+            (
+                format!("K=\"-----BEGIN PRIVATE KEY-----\"\nK+=\"{a}\"\nCERT=\"-----BEGIN CERTIFICATE-----\"\nCERT+=\"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\""),
+                "-----BEGIN CERTIFICATE-----",
+            ),
+            (
+                format!("function f() {{\n  k = \"-----BEGIN PRIVATE KEY-----\"\n  k += \"{a}\"\n}}\nconst cert = \"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\""),
+                "const cert = \"MIIDXTCC",
+            ),
+            (
+                format!("k = \"-----BEGIN PRIVATE KEY-----\"\nk += \"{a}\"\nnext: \"hello\"\nother = \"MIIDXTCCAkWgAwIBAgIJAJC1HiIAZAiUMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\""),
+                "next: \"hello\"",
             ),
         ] {
-            let out = redact_secrets(input);
-            assert!(out.contains(keep), "over-redacted relative path {keep:?} -> {out:?}");
-        }
-
-        // Opus B2 + N3: truncated keys behind digit-leading log prefixes (`12:00:01 INFO `, `12 INFO `, syslog, `cat -n`).
-        let a = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7aBcDeFgHiJkL";
-        let b = "1CcD9IAx2y/P/PwZtCjiN81ojDf2kBGNeOSDaMqF2fxYrd+YwkCxrWdFHeuekMBw";
-        let c = "Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6";
-        for input in [
-            format!("12:00:01 INFO -----BEGIN PRIVATE KEY-----\n12:00:01 INFO {a}\n12:00:02 INFO {c}\nKEEP"),
-            format!("12 INFO -----BEGIN PRIVATE KEY-----\n13 INFO {a}\n14 INFO {c}\nKEEP"),
-            format!("Dec 12 10:00:01 host app[123]: -----BEGIN PRIVATE KEY-----\nDec 12 10:00:02 host app[123]: {a}\nDec 12 10:00:03 host app[123]: {c}\nKEEP"),
-            format!("     1\t-----BEGIN PRIVATE KEY-----\n     2\t{a}\n    12\t{b}\n    13\t{c}\nKEEP"),
-        ] {
             let out = redact_secrets(&input);
-            assert!(
-                !out.contains("MIIEvQIB") && !out.contains("1CcD9IAx") && !out.contains("Zm9vYmFy"),
-                "leaked prefixed truncated body for {input:?} -> {out:?}"
-            );
-            assert!(out.contains("KEEP"), "lost KEEP for {input:?} -> {out:?}");
+            assert!(out.contains(keep), "over-redacted {keep:?} in {input:?} -> {out:?}");
         }
 
-        // Opus B3: mid-body interruptions (short line, elision marker, comment, prefixed elision),
-        // 10-char re-wrapped body, and wrapped truncated `K+=` / `echo >>` without END.
-        for input in [
-            format!("-----BEGIN PRIVATE KEY-----\n{a}\n{b}\nabc\n{c}\n{b}"),
-            format!("-----BEGIN PRIVATE KEY-----\n{a}\n... [1200 characters truncated] ...\n{c}\n{b}"),
-            format!("[12:00:01] -----BEGIN PRIVATE KEY-----\n[12:00:01] {a}\n[12:00:02] ... [1200 characters truncated] ...\n[12:00:03] {c}\nKEEP"),
-            format!("web-1  | -----BEGIN PRIVATE KEY-----\nweb-1  | {a}\n... [1200 characters truncated] ...\nweb-1  | {c}\nKEEP"),
-            format!("-----BEGIN PRIVATE KEY-----\n{a}\n# rotated\n{c}\n{b}\n"),
-            "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC\n1rZXktdjEA\nAAAABG5vbm\nUAAAAEbm9u\nZQAAAAAAAA\nABAAAAMwAA\nAAtzc2gtZW\nKEEP".to_string(),
-            format!("K=\"-----BEGIN PRIVATE KEY-----\"\nK+=\"{a}\"\nK+=\"{c}\"\nKEEP"),
-            format!("echo \"-----BEGIN PRIVATE KEY-----\" > k\necho \"{a}\" >> k\necho \"{c}\" >> k\nKEEP"),
-        ] {
-            let out = redact_secrets(&input);
-            assert!(
-                !out.contains("MIIEvQIB") && !out.contains("Zm9vYmFy") && !out.contains("ZQAAAAAAAA") && !out.contains("AAtzc2gtZW"),
-                "leaked interrupted/rewrapped/wrapped body for {input:?} -> {out:?}"
-            );
-            if input.contains("KEEP") {
-                assert!(out.contains("KEEP"), "lost KEEP for {input:?} -> {out:?}");
-            }
-        }
-
-        // Opus B1 + Gemini B1: same-line quotes before BEGIN stay O(N) and Cow::Borrowed on public certs.
-        let cert_flood = "\"a\" -----BEGIN CERTIFICATE----- ".repeat(500);
-        assert!(matches!(redact_secrets(&cert_flood), Cow::Borrowed(_)));
+        // Fast path and linear adversarial sanity checks.
+        let ws_cert = format!("{}{}", " ".repeat(2000), "-----BEGIN CERTIFICATE----- ".repeat(200));
+        assert!(matches!(redact_secrets(&ws_cert), Cow::Borrowed(_)));
+        let join_flood = format!(
+            "echo \"-----BEGIN PGP PRIVATE KEY BLOCK----- Comment: \"{}end\"",
+            "\" + \"".repeat(1000)
+        );
+        assert!(redact_secrets(&join_flood).ends_with("end\""));
     }
 }

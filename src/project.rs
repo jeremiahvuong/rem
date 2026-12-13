@@ -187,30 +187,14 @@ impl ProjectRemotes {
         if target.contains(['\r', '\n']) {
             return Err(UNKNOWN.into());
         }
-        let probe = format!("rem-check-{}", std::process::id());
-        let out = git_for_dir(cache)
-            .env("LC_ALL", "C")
-            .env("REM_CHECK_URL", target)
-            .arg(format!("--config-env=remote.{probe}.url=REM_CHECK_URL"))
-            .args(["remote", "-v"])
-            .output()
-            .map_err(|_| UNKNOWN)?;
-        if !out.status.success() {
-            return Err(UNKNOWN.into());
-        }
+        let probe = probe_name(0);
+        let listing = list_remotes(&mut git_for_dir(cache), &[target]).ok_or(UNKNOWN)?;
         let mut fetch = false;
         let mut push = false;
-        for line in std::str::from_utf8(&out.stdout)
-            .map_err(|_| UNKNOWN)?
-            .lines()
-        {
-            let Some((name, entry)) = line.split_once('\t') else {
-                continue;
-            };
+        for (name, url, kind) in listed_urls(&listing) {
             if name != probe && name != target {
                 continue;
             }
-            let (url, kind) = entry.rsplit_once(" (").ok_or(UNKNOWN)?;
             if self.contains(url) {
                 return Err(SAME.into());
             }
@@ -593,6 +577,37 @@ pub(crate) fn git_for_dir(dir: &Path) -> Command {
     cmd
 }
 
+fn probe_name(index: usize) -> String {
+    format!("rem-check-{}-{index}", std::process::id())
+}
+
+// Git lists inherited remotes here even when `remote get-url` rejects them.
+// Temporary remotes let Git expand additional URLs without storing them.
+fn list_remotes(cmd: &mut Command, extra: &[&str]) -> Option<String> {
+    for (i, url) in extra.iter().enumerate() {
+        let var = format!("REM_CHECK_URL_{i}");
+        cmd.env(&var, url)
+            .arg(format!("--config-env=remote.{}.url={var}", probe_name(i)));
+    }
+    let out = cmd
+        .env("LC_ALL", "C")
+        .args(["remote", "-v"])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8(out.stdout).ok())?
+}
+
+fn listed_urls(listing: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    listing.lines().filter_map(|line| {
+        let (name, entry) = line.split_once('\t')?;
+        // A push-only remote has a blank fetch line.
+        let (url, kind) = entry.rsplit_once(" (")?;
+        Some((name, url, kind))
+    })
+}
+
 fn read_remotes(repo: &GitRepo) -> Option<ProjectRemotes> {
     // All worktrees publish the same database. Use one identity from the
     // primary checkout, but protect destinations from every live checkout.
@@ -629,6 +644,7 @@ fn read_remotes(repo: &GitRepo) -> Option<ProjectRemotes> {
         ])?;
         let mut entries = config.split_terminator('\0');
         let mut names = std::collections::BTreeSet::new();
+        let mut extra = Vec::new();
         let (mut first, mut origin) = (None, None);
         let mut rewrites = false;
         while let Some(scope) = entries.next() {
@@ -641,7 +657,10 @@ fn read_remotes(repo: &GitRepo) -> Option<ProjectRemotes> {
                 continue;
             }
             let (remote, field) = name.strip_prefix("remote.")?.rsplit_once('.')?;
-            names.insert(remote);
+            // remote -v lists only the first fetch URL of each remote.
+            if field == "url" && !names.insert(remote) {
+                extra.push(url);
+            }
             // Inherited remotes are guarded but cannot opt a project into sync.
             if matches!(scope, "local" | "worktree") && field == "url" {
                 first.get_or_insert(remote);
@@ -656,15 +675,9 @@ fn read_remotes(repo: &GitRepo) -> Option<ProjectRemotes> {
             let fetch = git(&["remote", "get-url", "--", origin.or(first)?])?;
             key = project_key(&normalize_git_url(&fetch, &root));
         }
-        if !rewrites {
-            continue;
-        }
-        for name in names {
-            let fetch = git(&["remote", "get-url", "--all", "--", name])?;
-            let push = git(&["remote", "get-url", "--push", "--all", "--", name])?;
-            for url in fetch.lines().chain(push.lines()) {
-                urls.push(normalize_git_url(url, &root));
-            }
+        if rewrites {
+            let listing = list_remotes(git_for_dir(&dir).current_dir(&root), &extra)?;
+            urls.extend(listed_urls(&listing).map(|(_, url, _)| normalize_git_url(url, &root)));
         }
     }
     Some(ProjectRemotes { key: key?, urls })
@@ -740,6 +753,14 @@ fn normalize_git_url(raw: &str, root: &Path) -> String {
         let local = |p: &Path| match repo_at(p) {
             RepoAt::Checkout(dir) => common_dir(&dir),
             RepoAt::Admin => common_dir(&fs::canonicalize(p).ok()?),
+            // Git also accepts a worktree's .git pointer as the URL itself.
+            _ if p.is_file() => {
+                let dir = git_cmd(
+                    Path::new("."),
+                    &["rev-parse", "--resolve-git-dir", p.to_str()?],
+                )?;
+                common_dir(&fs::canonicalize(dir).ok()?)
+            }
             _ => None,
         };
         let dir = local(&path)

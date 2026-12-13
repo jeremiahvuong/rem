@@ -376,6 +376,7 @@ fn git_rewrites_cannot_publish_to_a_project_remote() {
         "-C", "code.git", "worktree", "add", "-q", "--orphan", "-b", "topic", "../topic",
     ]);
     let topic = dir.join("topic");
+    let gitfile = topic.join(".git");
     let admin = format!("file://{}/worktrees/topic", code.display());
     let code_url = code.to_str().unwrap();
     for (origin, target) in [
@@ -388,6 +389,8 @@ fn git_rewrites_cannot_publish_to_a_project_remote() {
         (topic.to_str().unwrap(), code_url),
         (code_url, admin.as_str()),
         (admin.as_str(), code_url),
+        (gitfile.to_str().unwrap(), code_url),
+        (code_url, gitfile.to_str().unwrap()),
     ] {
         git(&["remote", "set-url", "origin", origin]);
         let out = sync(target);
@@ -422,6 +425,16 @@ fn git_rewrites_cannot_publish_to_a_project_remote() {
         );
         git(&["-C", "linked", "config", "--worktree", "--unset", key]);
     }
+    // Git lists inherited remotes but rejects individual get-url queries for them.
+    // A separate push URL also hides additional fetch URLs in the listing.
+    let mut global = fs::OpenOptions::new().append(true).open(&config).unwrap();
+    writeln!(global, "[remote \"inherited\"]\n url = short:other.git\n url = short:code.git\n pushurl = short:mirror.git").unwrap();
+    let out = sync(code_url);
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("project's own remote"),
+        "{out:?}"
+    );
     let out = sync("short:memory.git");
     assert!(out.status.success(), "{out:?}");
     for (repo, empty) in [(&code, true), (&memory, false)] {

@@ -563,11 +563,7 @@ struct CallerIdentity {
 /// Resolve per call: a long-lived server can span a /clear or provider handoff.
 fn resolve_caller(params: &Value) -> CallerIdentity {
     // Codex's native thread ID is the session ID in its rollout (shared server: per-call only).
-    if let Some(id) = params["_meta"]["threadId"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(id) = opt_str(&params["_meta"], "threadId") {
         return CallerIdentity {
             session_id: Some(id.to_owned()),
             thread_id: None,
@@ -809,11 +805,7 @@ fn dispatch_tool(
                 end_seq,
                 events: &[],
                 next_start: None,
-                session_id: if thread_id.is_some() {
-                    None
-                } else {
-                    session_id
-                },
+                session_id: session_id.filter(|_| thread_id.is_none()),
                 start_seq,
                 thread_id,
                 truncated: None,

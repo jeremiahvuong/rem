@@ -173,11 +173,8 @@ fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
     let mut missing = Vec::new();
     let mut cur = path;
     loop {
-        if let Ok(canon) = fs::canonicalize(cur) {
-            let mut out = canon;
-            for seg in missing.into_iter().rev() {
-                out.push(seg);
-            }
+        if let Ok(mut out) = fs::canonicalize(cur) {
+            out.extend(missing.into_iter().rev());
             return Some(out);
         }
         let mut comps = cur.components();
@@ -433,7 +430,6 @@ fn git_head_info_subprocess(dir: &Path) -> (Option<String>, Option<String>) {
 }
 
 fn resolve_ref_sha(git_dir: &Path, common_dir: &Path, ref_name: &str) -> Option<String> {
-    // 1. Loose ref in git_dir or common_dir.
     for base in [git_dir, common_dir] {
         if let Ok(raw) = fs::read_to_string(base.join(ref_name)) {
             let s = raw.trim();
@@ -442,7 +438,6 @@ fn resolve_ref_sha(git_dir: &Path, common_dir: &Path, ref_name: &str) -> Option<
             }
         }
     }
-    // 2. Fallback to packed-refs.
     let packed = fs::read_to_string(common_dir.join("packed-refs")).ok()?;
     for line in packed.lines() {
         let line = line.trim();

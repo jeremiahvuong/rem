@@ -609,18 +609,17 @@ impl WireEvent {
         let err = |e: rusqlite::Error| format!("import failed: {e}");
         let sid = &self.session_id;
         let id = aliases.get(sid).unwrap_or(sid);
+        let placeholder = || WireSession {
+            agent: "remote".into(),
+            started_at: self.ts,
+            updated_at: self.ts,
+            ..Default::default()
+        };
         let meta = match sessions.get(sid) {
             Some(meta) => *meta,
             None => {
                 // Older replicas can publish a chunk before its metadata.
-                WireSession {
-                    agent: "remote".into(),
-                    started_at: self.ts,
-                    updated_at: self.ts,
-                    ..Default::default()
-                }
-                .merge(store, id, peer)
-                .map_err(err)?;
+                placeholder().merge(store, id, peer).map_err(err)?;
                 sessions.insert(sid.clone(), None);
                 None
             }
@@ -636,13 +635,10 @@ impl WireEvent {
         if *id == fork {
             return Err(format!("conflicting turn in {id} at {}", self.seq));
         }
-        meta.unwrap_or(&WireSession {
-            agent: "remote".into(),
-            started_at: self.ts,
-            updated_at: self.ts,
-            ..Default::default()
-        })
-        .merge(store, &fork, peer)
+        match meta {
+            Some(meta) => meta.merge(store, &fork, peer),
+            None => placeholder().merge(store, &fork, peer),
+        }
         .map_err(err)?;
         store.conn().execute(
             "INSERT INTO remote_conflicts (machine_id, session_id, local_id) VALUES (?1, ?2, ?3)",
@@ -807,10 +803,6 @@ fn pull_peer(
         offset = end;
     }
 }
-
-// ---------------------------------------------------------------------------
-// Push
-// ---------------------------------------------------------------------------
 
 struct Export {
     meta_gen: i64,
@@ -1084,10 +1076,6 @@ fn compact(sync_git: &Path, chunks: &mut Vec<Chunk>) -> Result<(), String> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Git plumbing
-// ---------------------------------------------------------------------------
-
 struct Chunk {
     first: i64,
     last: i64,
@@ -1204,7 +1192,6 @@ fn git_line(sync_git: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Stri
     local_git(sync_git, args, input).map(|o| String::from_utf8_lossy(&o).trim().to_string())
 }
 
-/// Run git against the bare sync repo with a hard timeout; returns stdout on success.
 fn git(
     git_dir: &Path,
     args: &[&str],

@@ -101,16 +101,8 @@ fn list_conversations(summaries: &Connection) -> rusqlite::Result<Vec<(String, S
         if id.trim().is_empty() {
             continue;
         }
-        let title = row
-            .get::<_, Option<String>>(1)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let uris = row
-            .get::<_, Option<String>>(2)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let title = row.get::<_, String>(1).unwrap_or_default();
+        let uris = row.get::<_, String>(2).unwrap_or_default();
         out.push((id, title, uris));
     }
     Ok(out)

@@ -615,7 +615,6 @@ fn ingest_claude_file(
             let Some(trimmed) = next_line(reader, &mut buf, cursor) else {
                 break;
             };
-            // Fast pre-filter: skip progress/system/snapshot lines without full JSON DOM parsing.
             if !trimmed.contains("\"user\"")
                 && !trimmed.contains("\"assistant\"")
                 && !trimmed.contains("\"custom-title\"")
@@ -961,7 +960,6 @@ fn ingest_codex_file(
                 let Some(trimmed) = next_line(reader, &mut buf, cursor) else {
                     break;
                 };
-                // Fast pre-filter: only response_item lines produce events.
                 if !trimmed.contains("\"response_item\"") {
                     continue;
                 }
@@ -1080,7 +1078,6 @@ fn text_with_markers(val: Option<&Value>) -> String {
     append_markers(text, markers)
 }
 
-/// Returns the joined text parts and attachment markers of a Codex content/output value.
 fn split_codex_content(val: Option<&Value>) -> (String, Vec<String>) {
     match val {
         Some(Value::String(s)) => (s.clone(), Vec::new()),

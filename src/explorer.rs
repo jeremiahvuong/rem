@@ -90,12 +90,10 @@ fn handle_connection(
     {
         return Ok(());
     }
-    let parts: Vec<&str> = request_line.split_whitespace().collect();
-    if parts.len() < 2 {
+    let mut parts = request_line.split_whitespace();
+    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
         return write_response(&mut stream, "400 Bad Request", "text/plain", b"bad request");
-    }
-    let method = parts[0];
-    let target = parts[1];
+    };
 
     let mut content_length: usize = 0;
     loop {
@@ -112,11 +110,9 @@ fn handle_connection(
     }
 
     let mut body_bytes = vec![0u8; content_length];
-    if content_length > 0 {
-        reader
-            .read_exact(&mut body_bytes)
-            .map_err(|e| e.to_string())?;
-    }
+    reader
+        .read_exact(&mut body_bytes)
+        .map_err(|e| e.to_string())?;
     let body = String::from_utf8_lossy(&body_bytes);
 
     let (path, query_str) = target.split_once('?').unwrap_or((target, ""));
@@ -243,13 +239,11 @@ fn write_response(
 }
 
 fn parse_query(q: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for pair in q.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        map.insert(percent_decode(k, true), percent_decode(v, true));
-    }
-    map
+    q.split('&')
+        .filter(|p| !p.is_empty())
+        .map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (percent_decode(k, true), percent_decode(v, true))
+        })
+        .collect()
 }

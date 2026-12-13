@@ -68,7 +68,6 @@ const PROVIDER_OWNERS: &str = "
     GROUP BY n
     HAVING count(DISTINCT t) = 1";
 
-/// Sessions of adopted threads: their rem `session_id`s and the folders they ran in.
 #[derive(Default)]
 pub(crate) struct Adopted {
     pub ids: HashSet<String>,
@@ -349,7 +348,6 @@ fn reachable_threads(
     Some(new)
 }
 
-/// Run a two-parameter write for each pair in one transaction; returns rows changed.
 fn write_pairs(
     store: &mut Store,
     sql: &str,

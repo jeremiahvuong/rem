@@ -86,7 +86,9 @@ fn sync_at(
     home: &Path,
     state_db: &Path,
 ) -> Result<SyncStats, String> {
-    let version = store.conn().query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+    let version = store
+        .conn()
+        .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
         .map_err(|e| e.to_string())?;
     // Only the current verified roots can make a skipped rollout eligible.
     let scope = hints::hash(&ctx.worktree_roots);
@@ -94,7 +96,9 @@ fn sync_at(
     let mut cursors = match store.cursor_cache.take() {
         Some((cached, cursors)) if cached == stamp => cursors,
         _ => {
-            let mut rows = store.load_all_cursors().map_err(|e| format!("load cursors failed: {e}"))?;
+            let mut rows = store
+                .load_all_cursors()
+                .map_err(|e| format!("load cursors failed: {e}"))?;
             hints::restore(store.conn(), scope, &mut rows);
             rows
         }
@@ -103,9 +107,21 @@ fn sync_at(
     let mut stats = SyncStats::default();
     crate::t3::sync(store, state_db, ctx, |store, adopted| {
         sync_claude_code(store, &mut matcher, adopted, home, &mut cursors, &mut stats)?;
-        sync_codex(store, &mut matcher, &adopted.ids, home, &mut cursors, &mut stats)?;
+        sync_codex(
+            store,
+            &mut matcher,
+            &adopted.ids,
+            home,
+            &mut cursors,
+            &mut stats,
+        )?;
         crate::antigravity::sync_antigravity_with_cache(
-            store, &mut matcher, &adopted.ids, home, &mut cursors, &mut stats,
+            store,
+            &mut matcher,
+            &adopted.ids,
+            home,
+            &mut cursors,
+            &mut stats,
         )
     })?;
     if let Some(warning) = &stats.warning {
@@ -137,14 +153,16 @@ impl Cursor {
 
     /// A stale skipped rollout must never replace progress committed by another writer.
     fn save(&self, conn: &Connection, key: &str) -> Result<bool, String> {
-        let mut stmt = conn.prepare_cached(
-            "INSERT INTO ingest_cursors (file_path, byte_offset, mtime_ms, next_seq)
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT INTO ingest_cursors (file_path, byte_offset, mtime_ms, next_seq)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(file_path) DO UPDATE SET
                byte_offset = excluded.byte_offset, mtime_ms = excluded.mtime_ms,
                next_seq = excluded.next_seq
-             WHERE NOT ?5 OR ingest_cursors.next_seq = 0"
-        ).map_err(|e| format!("prepare cursor failed: {e}"))?;
+             WHERE NOT ?5 OR ingest_cursors.next_seq = 0",
+            )
+            .map_err(|e| format!("prepare cursor failed: {e}"))?;
         let skipped = self.seq == 0 && self.fingerprint.is_none();
         stmt.execute(params![key, self.offset, self.mtime, self.seq, skipped])
             .map(|n| n > 0)
@@ -176,7 +194,11 @@ struct Jsonl {
 }
 
 impl Jsonl {
-    fn open(path: &Path, cursors: &CursorMap, recheck: impl FnOnce(&Cursor) -> bool) -> Option<Self> {
+    fn open(
+        path: &Path,
+        cursors: &CursorMap,
+        recheck: impl FnOnce(&Cursor) -> bool,
+    ) -> Option<Self> {
         let (mtime, len) = file_mtime_and_len(path)?;
         let key = path.to_string_lossy();
         if let Some(old) = cursors.get(key.as_ref()) {
@@ -188,7 +210,10 @@ impl Jsonl {
             key: key.into_owned(),
             reader: BufReader::with_capacity(64 * 1024, File::open(path).ok()?),
             len,
-            cursor: Cursor { mtime, ..Cursor::default() },
+            cursor: Cursor {
+                mtime,
+                ..Cursor::default()
+            },
         })
     }
 
@@ -217,9 +242,14 @@ impl Jsonl {
 
     fn resume(&mut self, old: &Cursor) -> std::io::Result<()> {
         let start = self.cursor.offset; // after session_meta for Codex
-        // Without a verified prefix, replay from the start and check source links.
-        let Some(saved) = old.fingerprint else { return Ok(()) };
-        if old.offset < start || old.offset >= self.len || old.codex_id_hash != self.cursor.codex_id_hash {
+                                        // Without a verified prefix, replay from the start and check source links.
+        let Some(saved) = old.fingerprint else {
+            return Ok(());
+        };
+        if old.offset < start
+            || old.offset >= self.len
+            || old.codex_id_hash != self.cursor.codex_id_hash
+        {
             return Ok(());
         }
         if self.fingerprint(old.offset)? == saved {
@@ -237,7 +267,11 @@ impl Jsonl {
         cursors: &mut CursorMap,
         stats: &mut SyncStats,
         rollouts: Option<&LegacyRollouts>,
-        read: impl FnOnce(&mut BufReader<File>, &mut Cursor, &mut Transcript) -> Result<usize, AppendError>,
+        read: impl FnOnce(
+            &mut BufReader<File>,
+            &mut Cursor,
+            &mut Transcript,
+        ) -> Result<usize, AppendError>,
     ) -> Result<(), AppendError> {
         if let Some(old) = cursors.get(&self.key) {
             if self.resume(old).is_err() {
@@ -263,7 +297,11 @@ impl Jsonl {
 }
 
 /// Consume only complete lines. Bad UTF-8 is skippable, a read failure is retryable.
-fn next_line<'a>(reader: &mut impl BufRead, buf: &'a mut Vec<u8>, cursor: &mut Cursor) -> Option<&'a str> {
+fn next_line<'a>(
+    reader: &mut impl BufRead,
+    buf: &'a mut Vec<u8>,
+    cursor: &mut Cursor,
+) -> Option<&'a str> {
     buf.clear();
     if reader.read_until(b'\n', buf).is_err() {
         cursor.mtime = 0;
@@ -330,7 +368,10 @@ fn flush_skipped_cursors(
     if skipped.is_empty() {
         return Ok(());
     }
-    let tx = store.conn().unchecked_transaction().map_err(|e| e.to_string())?;
+    let tx = store
+        .conn()
+        .unchecked_transaction()
+        .map_err(|e| e.to_string())?;
     for (key, cursor) in skipped {
         if cursor.save(&tx, &key)? {
             stats.hints_changed |= cursor.codex_id_hash.is_some();
@@ -452,7 +493,9 @@ fn ingest_claude_file(
         is_adopted,
         parent_log,
     } = candidate;
-    let Some(mut log) = Jsonl::open(&path, cursors, |_| is_adopted) else { return Ok(()) };
+    let Some(mut log) = Jsonl::open(&path, cursors, |_| is_adopted) else {
+        return Ok(());
+    };
     // Check from byte zero even for old positive cursors. A subagent can inherit its
     // parent's cwd only after a complete read found no cwd of its own.
     if !is_adopted {
@@ -482,7 +525,10 @@ fn ingest_claude_file(
             return Ok(());
         }
     }
-    let fallback_sid = path.file_stem().and_then(|s| s.to_str()).unwrap_or("claude-session");
+    let fallback_sid = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("claude-session");
     log.ingest(store, cursors, stats, None, |reader, cursor, source| {
         let mut buf = Vec::new();
         let mut added_here = 0usize;
@@ -490,7 +536,9 @@ fn ingest_claude_file(
 
         loop {
             let position = cursor.offset;
-            let Some(trimmed) = next_line(reader, &mut buf, cursor) else { break };
+            let Some(trimmed) = next_line(reader, &mut buf, cursor) else {
+                break;
+            };
             // Fast pre-filter: skip progress/system/snapshot lines without full JSON DOM parsing.
             if !trimmed.contains("\"user\"")
                 && !trimmed.contains("\"assistant\"")
@@ -517,7 +565,9 @@ fn ingest_claude_file(
                 _ => base_sid.to_string(),
             };
 
-            if is_manual_session_id(&sid) { continue; }
+            if is_manual_session_id(&sid) {
+                continue;
+            }
             let branch = val.get("gitBranch").and_then(Value::as_str);
             let timestamp = val
                 .get("sentAtMs")
@@ -690,7 +740,12 @@ fn extract_claude_content(
                             continue;
                         }
                         last_text = Some(out.len());
-                        out.push((msg_role.to_string(), None, append_markers(t, pending.drain(..)), None));
+                        out.push((
+                            msg_role.to_string(),
+                            None,
+                            append_markers(t, pending.drain(..)),
+                            None,
+                        ));
                     }
                     "tool_use" => {
                         let name = block
@@ -776,7 +831,9 @@ fn collect_jsonl_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// Legacy files may omit the session ID. Common names are rollout-<id> and rollout-<timestamp>-<UUID>.
 fn rollout_id(stem: &str) -> &str {
-    let Some(name) = stem.strip_prefix("rollout-") else { return stem };
+    let Some(name) = stem.strip_prefix("rollout-") else {
+        return stem;
+    };
     match name.split_at_checked(name.len().saturating_sub(36)) {
         Some((prefix, id)) if prefix.ends_with('-') => id,
         _ => name,
@@ -794,7 +851,11 @@ struct CodexScan<'a> {
 
 impl<'a> CodexScan<'a> {
     fn new(exact: &'a HashSet<String>) -> Self {
-        Self { exact, hashes: exact.iter().map(hints::hash).collect(), rollouts: LegacyRollouts::default() }
+        Self {
+            exact,
+            hashes: exact.iter().map(hints::hash).collect(),
+            rollouts: LegacyRollouts::default(),
+        }
     }
 }
 
@@ -809,20 +870,34 @@ pub(crate) struct LegacyRollouts {
 impl LegacyRollouts {
     pub(crate) fn could_own(&self, path: &Path, sid: &str, saved: Option<(i64, u64)>) -> bool {
         if path.extension().is_some_and(|ext| ext == "db")
-            || path.ancestors().any(|dir| dir.ends_with(".claude/projects"))
+            || path
+                .ancestors()
+                .any(|dir| dir.ends_with(".claude/projects"))
         {
             return false;
         }
         let headers = self.headers.get_or_init(|| {
-            self.files.iter().cloned().map(|p| (p, OnceCell::new())).collect()
+            self.files
+                .iter()
+                .cloned()
+                .map(|p| (p, OnceCell::new()))
+                .collect()
         });
-        let Some(header) = headers.get(path) else { return true };
+        let Some(header) = headers.get(path) else {
+            return true;
+        };
         let id = header.get_or_init(|| {
-            if file_mtime_and_len(path)? != saved? { return None }
+            if file_mtime_and_len(path)? != saved? {
+                return None;
+            }
             let mut line = String::new();
-            BufReader::new(File::open(path).ok()?).read_line(&mut line).ok()?;
+            BufReader::new(File::open(path).ok()?)
+                .read_line(&mut line)
+                .ok()?;
             let meta: Value = serde_json::from_str(&line).ok()?;
-            if !line.ends_with('\n') || meta["type"] != "session_meta" { return None }
+            if !line.ends_with('\n') || meta["type"] != "session_meta" {
+                return None;
+            }
             codex_meta_id(&meta["payload"]).map(str::to_owned)
         });
         id.as_deref().is_none_or(|other| other == sid)
@@ -830,7 +905,8 @@ impl LegacyRollouts {
 }
 
 fn codex_meta_id(payload: &Value) -> Option<&str> {
-    ["id", "session_id"].into_iter()
+    ["id", "session_id"]
+        .into_iter()
         .filter_map(|k| payload[k].as_str().map(str::trim))
         .find(|s| !s.is_empty())
 }
@@ -847,7 +923,9 @@ fn ingest_codex_file(
     // A hash can trigger a header check. Only the actual ID or cwd grants access.
     let Some(mut log) = Jsonl::open(path, cursors, |old| {
         old.codex_id_hash.is_none_or(|id| scan.hashes.contains(&id))
-    }) else { return Ok(()) };
+    }) else {
+        return Ok(());
+    };
     let mut buf = Vec::new();
     let Some(first) = next_line(&mut log.reader, &mut buf, &mut log.cursor) else {
         return Ok(());
@@ -855,15 +933,23 @@ fn ingest_codex_file(
     let meta = serde_json::from_str::<Value>(first).unwrap_or_default();
     let payload = &meta["payload"];
     let valid = meta["type"] == "session_meta" && payload.is_object();
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("codex-session");
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("codex-session");
     let meta_id = codex_meta_id(payload);
     // Preserve the historical session key for ID-less logs. Only discovery uses the suffix.
     let sid = meta_id.unwrap_or(stem);
-    if is_manual_session_id(sid) { return Ok(()) }
+    if is_manual_session_id(sid) {
+        return Ok(());
+    }
     let provider_id = meta_id.unwrap_or_else(|| rollout_id(stem));
     log.cursor.codex_id_hash = Some(hints::hash(if valid { provider_id } else { "" }));
-    let eligible = valid && (scan.exact.contains(provider_id) || payload["cwd"].as_str()
-        .is_some_and(|cwd| matcher.matches(cwd)));
+    let eligible = valid
+        && (scan.exact.contains(provider_id)
+            || payload["cwd"]
+                .as_str()
+                .is_some_and(|cwd| matcher.matches(cwd)));
     if !eligible {
         // An outage or malformed replacement can't advance a previously ingested file.
         if let Some(old) = cursors.get_mut(&log.key) {
@@ -883,169 +969,180 @@ fn ingest_codex_file(
 
     let branch = payload["git"]["branch"].as_str();
     let git_sha = payload["git"]["commit_hash"].as_str();
-    log.ingest(store, cursors, stats, Some(&scan.rollouts), |reader, cursor, source| {
-        let mut added_here = 0usize;
-        let mut session_ensured = false;
-        let mut session_max_ts = 0i64;
-        let mut session_thread_id: Option<String> = None;
-        let mut session_title: Option<String> = None;
-        let mut session_dirty = false;
+    log.ingest(
+        store,
+        cursors,
+        stats,
+        Some(&scan.rollouts),
+        |reader, cursor, source| {
+            let mut added_here = 0usize;
+            let mut session_ensured = false;
+            let mut session_max_ts = 0i64;
+            let mut session_thread_id: Option<String> = None;
+            let mut session_title: Option<String> = None;
+            let mut session_dirty = false;
 
-        loop {
-            let position = cursor.offset;
-            let Some(trimmed) = next_line(reader, &mut buf, cursor) else { break };
-            // Fast pre-filter: only response_item lines produce events.
-            if !trimmed.contains("\"response_item\"") {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
+            loop {
+                let position = cursor.offset;
+                let Some(trimmed) = next_line(reader, &mut buf, cursor) else {
+                    break;
+                };
+                // Fast pre-filter: only response_item lines produce events.
+                if !trimmed.contains("\"response_item\"") {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
 
-            let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
-            if kind != "response_item" {
-                continue;
-            }
-            let timestamp = parse_iso_ms(val.get("timestamp").and_then(Value::as_str));
-            let ts = timestamp.unwrap_or(cursor.mtime);
-            let Some(p) = val.get("payload") else {
-                continue;
-            };
+                let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
+                if kind != "response_item" {
+                    continue;
+                }
+                let timestamp = parse_iso_ms(val.get("timestamp").and_then(Value::as_str));
+                let ts = timestamp.unwrap_or(cursor.mtime);
+                let Some(p) = val.get("payload") else {
+                    continue;
+                };
 
-            let mut thread_id: Option<String> = None;
-            let ptype = p.get("type").and_then(Value::as_str).unwrap_or("");
-            let parsed: Option<ExtractedEvent> = match ptype {
-                "message" => {
-                    let role = p.get("role").and_then(Value::as_str).unwrap_or("");
-                    if role == "user" || role == "assistant" {
-                        let (raw, markers) = split_codex_content(p.get("content"));
-                        if is_codex_replay(&raw, role) {
-                            continue;
-                        }
-                        let text = if role == "user" {
-                            let (t, tid) = clean_user_prompt(&raw);
-                            thread_id = tid;
-                            t
+                let mut thread_id: Option<String> = None;
+                let ptype = p.get("type").and_then(Value::as_str).unwrap_or("");
+                let parsed: Option<ExtractedEvent> = match ptype {
+                    "message" => {
+                        let role = p.get("role").and_then(Value::as_str).unwrap_or("");
+                        if role == "user" || role == "assistant" {
+                            let (raw, markers) = split_codex_content(p.get("content"));
+                            if is_codex_replay(&raw, role) {
+                                continue;
+                            }
+                            let text = if role == "user" {
+                                let (t, tid) = clean_user_prompt(&raw);
+                                thread_id = tid;
+                                t
+                            } else {
+                                raw
+                            };
+                            let text = append_markers(text, markers);
+                            if text.trim().is_empty() {
+                                None
+                            } else {
+                                Some((role.to_string(), None, text, None))
+                            }
                         } else {
-                            raw
+                            None
+                        }
+                    }
+                    "function_call" => {
+                        let name = p.get("name").and_then(Value::as_str).map(str::to_string);
+                        let args = p.get("arguments").and_then(Value::as_str).unwrap_or("");
+                        let files = serde_json::from_str::<Value>(args)
+                            .ok()
+                            .and_then(|v| extract_file_paths_from_json(&v));
+                        Some((
+                            "tool_call".to_string(),
+                            name.clone(),
+                            format!("{}: {}", name.as_deref().unwrap_or("tool"), args),
+                            files,
+                        ))
+                    }
+                    "custom_tool_call" => {
+                        let name = p.get("name").and_then(Value::as_str).map(str::to_string);
+                        let input_val = p.get("input");
+                        let input_str = match input_val {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(other) => other.to_string(),
+                            None => String::new(),
                         };
-                        let text = append_markers(text, markers);
-                        if text.trim().is_empty() {
+                        let files = input_val
+                            .and_then(|v| match v {
+                                Value::String(s) => serde_json::from_str::<Value>(s).ok(),
+                                other => Some(other.clone()),
+                            })
+                            .and_then(|v| extract_file_paths_from_json(&v));
+                        Some((
+                            "tool_call".to_string(),
+                            name.clone(),
+                            format!("{}: {}", name.as_deref().unwrap_or("tool"), input_str),
+                            files,
+                        ))
+                    }
+                    "function_call_output" | "custom_tool_call_output" => {
+                        let out = extract_codex_text(p.get("output"));
+                        if out.is_empty() {
                             None
                         } else {
-                            Some((role.to_string(), None, text, None))
+                            Some(("tool_result".to_string(), None, out, None))
                         }
-                    } else {
-                        None
                     }
-                }
-                "function_call" => {
-                    let name = p.get("name").and_then(Value::as_str).map(str::to_string);
-                    let args = p.get("arguments").and_then(Value::as_str).unwrap_or("");
-                    let files = serde_json::from_str::<Value>(args)
-                        .ok()
-                        .and_then(|v| extract_file_paths_from_json(&v));
-                    Some((
-                        "tool_call".to_string(),
-                        name.clone(),
-                        format!("{}: {}", name.as_deref().unwrap_or("tool"), args),
-                        files,
-                    ))
-                }
-                "custom_tool_call" => {
-                    let name = p.get("name").and_then(Value::as_str).map(str::to_string);
-                    let input_val = p.get("input");
-                    let input_str = match input_val {
-                        Some(Value::String(s)) => s.clone(),
-                        Some(other) => other.to_string(),
-                        None => String::new(),
-                    };
-                    let files = input_val
-                        .and_then(|v| match v {
-                            Value::String(s) => serde_json::from_str::<Value>(s).ok(),
-                            other => Some(other.clone()),
-                        })
-                        .and_then(|v| extract_file_paths_from_json(&v));
-                    Some((
-                        "tool_call".to_string(),
-                        name.clone(),
-                        format!("{}: {}", name.as_deref().unwrap_or("tool"), input_str),
-                        files,
-                    ))
-                }
-                "function_call_output" | "custom_tool_call_output" => {
-                    let out = extract_codex_text(p.get("output"));
-                    if out.is_empty() {
-                        None
-                    } else {
-                        Some(("tool_result".to_string(), None, out, None))
-                    }
-                }
-                _ => None,
-            };
+                    _ => None,
+                };
 
-            // A bare handoff carries session metadata even if the next turn arrives in a later sync.
-            if parsed.is_some() || thread_id.is_some() {
-                let auto_title = parsed
-                    .as_ref()
-                    .filter(|(role, ..)| role == "user" && session_title.is_none())
-                    .map(|(_, _, text, _)| first_line_title(text))
-                    .filter(|t| !t.is_empty());
-                if !session_ensured {
-                    store.upsert_session(
-                        sid,
-                        thread_id.as_deref(),
-                        "codex",
-                        branch,
-                        git_sha,
-                        ts,
-                        auto_title.as_deref(),
-                        false,
-                    )?;
-                    session_ensured = true;
-                    session_max_ts = ts;
-                    session_thread_id = thread_id;
-                    session_title = auto_title;
-                } else {
-                    if ts > session_max_ts {
+                // A bare handoff carries session metadata even if the next turn arrives in a later sync.
+                if parsed.is_some() || thread_id.is_some() {
+                    let auto_title = parsed
+                        .as_ref()
+                        .filter(|(role, ..)| role == "user" && session_title.is_none())
+                        .map(|(_, _, text, _)| first_line_title(text))
+                        .filter(|t| !t.is_empty());
+                    if !session_ensured {
+                        store.upsert_session(
+                            sid,
+                            thread_id.as_deref(),
+                            "codex",
+                            branch,
+                            git_sha,
+                            ts,
+                            auto_title.as_deref(),
+                            false,
+                        )?;
+                        session_ensured = true;
                         session_max_ts = ts;
-                        session_dirty = true;
-                    }
-                    if let Some(tid) = thread_id {
-                        if session_thread_id.as_deref() != Some(tid.as_str()) {
-                            session_thread_id = Some(tid);
+                        session_thread_id = thread_id;
+                        session_title = auto_title;
+                    } else {
+                        if ts > session_max_ts {
+                            session_max_ts = ts;
+                            session_dirty = true;
+                        }
+                        if let Some(tid) = thread_id {
+                            if session_thread_id.as_deref() != Some(tid.as_str()) {
+                                session_thread_id = Some(tid);
+                                session_dirty = true;
+                            }
+                        }
+                        if session_title.is_none() && auto_title.is_some() {
+                            session_title = auto_title;
                             session_dirty = true;
                         }
                     }
-                    if session_title.is_none() && auto_title.is_some() {
-                        session_title = auto_title;
-                        session_dirty = true;
-                    }
                 }
+                added_here += source.ingest(sid, position, timestamp, cursor.mtime, parsed)?;
             }
-            added_here += source.ingest(sid, position, timestamp, cursor.mtime, parsed)?;
-        }
 
-        if session_dirty {
-            store.upsert_session(
-                sid,
-                session_thread_id.as_deref(),
-                "codex",
-                branch,
-                git_sha,
-                session_max_ts,
-                session_title.as_deref(),
-                false,
-            )?;
-        }
+            if session_dirty {
+                store.upsert_session(
+                    sid,
+                    session_thread_id.as_deref(),
+                    "codex",
+                    branch,
+                    git_sha,
+                    session_max_ts,
+                    session_title.as_deref(),
+                    false,
+                )?;
+            }
 
-        Ok(added_here)
-    })
+            Ok(added_here)
+        },
+    )
 }
 
 /// T3 prefixes replayed turns with a metadata line. Ordinary bracketed prose is user content.
 fn is_codex_replay(text: &str, role: &str) -> bool {
-    let Some(rest) = text.strip_prefix("[Historical ").and_then(|s| s.strip_prefix(role)) else {
+    let Some(rest) = text
+        .strip_prefix("[Historical ")
+        .and_then(|s| s.strip_prefix(role))
+    else {
         return false;
     };
     rest.lines().next().is_some_and(|header| {
@@ -1134,13 +1231,21 @@ fn attachment_marker(block: &Value) -> Option<String> {
         .or_else(|| str_at(block, "file_id"))
         .or_else(|| str_at(block, "file_url"));
 
-    let image_url = str_at(block, "image_url").or_else(|| block.get("image_url").and_then(|u| str_at(u, "url")));
+    let image_url = str_at(block, "image_url")
+        .or_else(|| block.get("image_url").and_then(|u| str_at(u, "url")));
     // Inline payloads (data URLs, raw base64 `file_data`) only ever contribute media + size.
-    for inline in [image_url, str_at(block, "file_data")].into_iter().flatten() {
+    for inline in [image_url, str_at(block, "file_data")]
+        .into_iter()
+        .flatten()
+    {
         match inline.strip_prefix("data:").and_then(|r| r.split_once(',')) {
             Some((meta, payload)) => {
                 media = media.or(meta.split(';').next().filter(|m| !m.is_empty()));
-                let n = if meta.ends_with(";base64") { base64_decoded_len(payload) } else { payload.len() as u64 };
+                let n = if meta.ends_with(";base64") {
+                    base64_decoded_len(payload)
+                } else {
+                    payload.len() as u64
+                };
                 size = size.or(Some(n));
             }
             None if inline.starts_with("data:") => {}
@@ -1152,7 +1257,11 @@ fn attachment_marker(block: &Value) -> Option<String> {
     let mut parts: Vec<String> = Vec::with_capacity(4);
     parts.extend(media.map(str::to_string));
     parts.extend(size.map(human_bytes));
-    parts.extend(str_at(block, "title").or_else(|| str_at(block, "filename")).map(|n| format!("\"{n}\"")));
+    parts.extend(
+        str_at(block, "title")
+            .or_else(|| str_at(block, "filename"))
+            .map(|n| format!("\"{n}\"")),
+    );
     parts.extend(location.map(str::to_string));
     Some(if parts.is_empty() {
         format!("[{kind}]")
@@ -1237,14 +1346,16 @@ pub(crate) fn clean_user_prompt(text: &str) -> (String, Option<String>) {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
         }
-        handoff = thread_id.is_some() || header.contains(" handoff records; detailed coverage references omitted.");
+        handoff = thread_id.is_some()
+            || header.contains(" handoff records; detailed coverage references omitted.");
     }
     // Handoffs and side chats put the typed prompt after `User message:`; a bare handoff header
     // (Codex gets the replay as separate items) has none and is dropped.
     if handoff || inner.starts_with("You are in a side chat beside the main thread.") {
         if inner.ends_with("\nUser message:") {
             inner = "";
-        } else if let Some((_, msg)) = inner.rsplit_once("\nUser message:\n")
+        } else if let Some((_, msg)) = inner
+            .rsplit_once("\nUser message:\n")
             .or_else(|| inner.rsplit_once("\nUser message:\r\n"))
         {
             inner = msg.trim();
@@ -1345,7 +1456,10 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
         let db_path = base.join("rem.db");
         let log_path = base.join("sess.jsonl");
-        let base_str = fs::canonicalize(&base).unwrap().to_string_lossy().to_string();
+        let base_str = fs::canonicalize(&base)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
 
         // Write one complete line and one partial line without trailing '\n'.
         let part1 = format!(
@@ -1366,7 +1480,10 @@ mod tests {
 
         assert_eq!(ingest_local_claude(&mut store, &log_path), 1);
 
-        let evs = store.read_session("s1", 0, Some(10), crate::db::ReadOptions::capped(4096), &[]).unwrap().events;
+        let evs = store
+            .read_session("s1", 0, Some(10), crate::db::ReadOptions::capped(4096), &[])
+            .unwrap()
+            .events;
         assert_eq!(evs.len(), 2);
         assert_eq!(evs[1].content, "Partial finished");
 
@@ -1421,7 +1538,15 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         let out_hits = store
-            .search("test result", None, Some("tool_result"), None, None, None, 10)
+            .search(
+                "test result",
+                None,
+                Some("tool_result"),
+                None,
+                None,
+                None,
+                10,
+            )
             .unwrap();
         assert_eq!(out_hits.len(), 1);
 
@@ -1453,17 +1578,37 @@ mod tests {
         let (mut cursors, mut stats) = (CursorMap::new(), SyncStats::default());
         let mut ingest = |store: &mut Store, adopted: &HashSet<String>, cursors: &mut CursorMap| {
             let mut skipped = Vec::new();
-            ingest_codex_file(store, &mut matcher, &CodexScan::new(adopted), &log, cursors, &mut skipped, &mut stats).unwrap();
+            ingest_codex_file(
+                store,
+                &mut matcher,
+                &CodexScan::new(adopted),
+                &log,
+                cursors,
+                &mut skipped,
+                &mut stats,
+            )
+            .unwrap();
             cursors.extend(skipped);
         };
 
         // Outside the project: skipped, leaving a cursor at the end of the file.
         ingest(&mut store, &HashSet::new(), &mut cursors);
-        assert!(store.read_session(id, 0, Some(5), crate::db::ReadOptions::capped(4096), &[]).unwrap().events.is_empty());
+        assert!(store
+            .read_session(id, 0, Some(5), crate::db::ReadOptions::capped(4096), &[])
+            .unwrap()
+            .events
+            .is_empty());
 
         // Once adopted, the whole file is ingested despite that cursor.
         ingest(&mut store, &HashSet::from([id.to_string()]), &mut cursors);
-        assert_eq!(store.read_session(id, 0, Some(5), crate::db::ReadOptions::capped(4096), &[]).unwrap().events.len(), 1);
+        assert_eq!(
+            store
+                .read_session(id, 0, Some(5), crate::db::ReadOptions::capped(4096), &[])
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1473,7 +1618,8 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
         let id = "01a1ae2c-eb40-7780-a3ad-3e5d1cba3b4c";
         let log = base.join(format!("rollout-{id}.jsonl"));
-        let meta = serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":"/elsewhere"}});
+        let meta =
+            serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":"/elsewhere"}});
         let header = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user",
             "content":"Context handoff (full_thread_summary):\nProvider context handoff. Thread: parent."}});
         fs::write(&log, format!("{meta}\n{header}\n")).unwrap();
@@ -1482,19 +1628,46 @@ mod tests {
         let ingest = |store: &mut Store| {
             let mut cursors = store.load_all_cursors().unwrap();
             let mut matcher = ProjectMatcher::new(&ctx);
-            ingest_codex_file(store, &mut matcher, &CodexScan::new(&HashSet::from([id.to_string()])), &log,
-                &mut cursors, &mut Vec::new(), &mut SyncStats::default()).unwrap();
+            ingest_codex_file(
+                store,
+                &mut matcher,
+                &CodexScan::new(&HashSet::from([id.to_string()])),
+                &log,
+                &mut cursors,
+                &mut Vec::new(),
+                &mut SyncStats::default(),
+            )
+            .unwrap();
         };
         ingest(&mut store);
-        store.conn().execute("UPDATE sessions SET thread_id = 'side' WHERE session_id = ?1", [id]).unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE sessions SET thread_id = 'side' WHERE session_id = ?1",
+                [id],
+            )
+            .unwrap();
         let writes = store.conn().total_changes();
         ingest(&mut store);
         assert_eq!(store.conn().total_changes(), writes);
         let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
-        writeln!(file, "{}", serde_json::json!({"type":"response_item","payload":{
-            "type":"message","role":"user","content":"First turn"}})).unwrap();
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({"type":"response_item","payload":{
+            "type":"message","role":"user","content":"First turn"}})
+        )
+        .unwrap();
         ingest(&mut store);
-        let page = store.read_thread("side", 0, Some(5), crate::db::ReadOptions::capped(4096), &[]).unwrap();
+        let page = store
+            .read_thread(
+                "side",
+                0,
+                Some(5),
+                crate::db::ReadOptions::capped(4096),
+                &[],
+            )
+            .unwrap();
         assert_eq!(page.events[0].seq, 0);
         assert_eq!(page.events[0].content, "First turn");
         let _ = fs::remove_dir_all(&base);
@@ -1507,7 +1680,10 @@ mod tests {
         let db_path = base.join("rem.db");
         let parent_log = base.join("parent.jsonl");
         let sub_log = base.join("agent-abc.jsonl");
-        let base_str = fs::canonicalize(&base).unwrap().to_string_lossy().to_string();
+        let base_str = fs::canonicalize(&base)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
 
         fs::write(
             &parent_log,
@@ -1524,8 +1700,20 @@ mod tests {
         assert_eq!(ingest_local_claude(&mut store, &parent_log), 1);
         assert_eq!(ingest_local_claude(&mut store, &sub_log), 1);
 
-        let parent_evs = store.read_session("p1", 0, Some(5), crate::db::ReadOptions::capped(4096), &[]).unwrap().events;
-        let sub_evs = store.read_session("p1:subagent:abc", 0, Some(5), crate::db::ReadOptions::capped(4096), &[]).unwrap().events;
+        let parent_evs = store
+            .read_session("p1", 0, Some(5), crate::db::ReadOptions::capped(4096), &[])
+            .unwrap()
+            .events;
+        let sub_evs = store
+            .read_session(
+                "p1:subagent:abc",
+                0,
+                Some(5),
+                crate::db::ReadOptions::capped(4096),
+                &[],
+            )
+            .unwrap()
+            .events;
         assert_eq!(parent_evs.len(), 1);
         assert_eq!(sub_evs.len(), 1);
 
@@ -1555,11 +1743,18 @@ mod tests {
     fn replay_headers_and_empty_prompts() {
         let header = "[Historical user; user_message; thread=p; run=r; item=1; provider-thread=a; status=completed]";
         assert!(is_codex_replay(header, "user"));
-        assert!(is_codex_replay(&format!("{header}\r\nold question"), "user"));
+        assert!(is_codex_replay(
+            &format!("{header}\r\nold question"),
+            "user"
+        ));
         assert!(!is_codex_replay(header, "assistant"));
-        assert!(!is_codex_replay("[Historical user; notes]\nreal question", "user"));
+        assert!(!is_codex_replay(
+            "[Historical user; notes]\nreal question",
+            "user"
+        ));
 
-        let from = "Context handoff (manual_context):\r\nFrom thread t-2, runs 1-2.\r\nThread: quoted.";
+        let from =
+            "Context handoff (manual_context):\r\nFrom thread t-2, runs 1-2.\r\nThread: quoted.";
         assert_eq!(clean_user_prompt(from), (String::new(), Some("t-2".into())));
         let side = "You are in a side chat beside the main thread.\n\nUser message:\n";
         let blocks = serde_json::json!([{"type":"text","text":side}, {"type":"image"}]);
@@ -1586,13 +1781,22 @@ mod tests {
 
         // Same-provider side chat: no handoff, only the side-chat preamble.
         let side = "You are in a side chat beside the main thread.\nMain thread activity: ...\n\nUser message:\ncan we train on a mac";
-        assert_eq!(clean_user_prompt(side), ("can we train on a mac".to_string(), None));
+        assert_eq!(
+            clean_user_prompt(side),
+            ("can we train on a mac".to_string(), None)
+        );
 
         // Codex gets the handoff header alone (replay follows as separate items): keep only the id.
         let header = "Context handoff (full_thread_summary):\nProvider context handoff. Thread: t-1. Covered app runs: 1-2.";
-        assert_eq!(clean_user_prompt(header), (String::new(), Some("t-1".to_string())));
+        assert_eq!(
+            clean_user_prompt(header),
+            (String::new(), Some("t-1".to_string()))
+        );
 
-        for ordinary in ["You are in a side chat. Summarize the logs.", "Context handoff (draft)"] {
+        for ordinary in [
+            "You are in a side chat. Summarize the logs.",
+            "Context handoff (draft)",
+        ] {
             assert_eq!(clean_user_prompt(ordinary), (ordinary.to_string(), None));
         }
     }
@@ -1603,7 +1807,10 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
         let db_path = base.join("rem.db");
         let log_path = base.join("sess.jsonl");
-        let base_str = fs::canonicalize(&base).unwrap().to_string_lossy().to_string();
+        let base_str = fs::canonicalize(&base)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
 
         let lines = [
             format!(r#"{{"type":"user","cwd":"{base_str}","sessionId":"s-br","gitBranch":"main","sentAtMs":1000,"message":{{"role":"user","content":"Start on main"}}}}"#),
@@ -1647,7 +1854,15 @@ mod tests {
         let mut stats = SyncStats::default();
         let ctx = ProjectContext::resolve(Some(&proj)).unwrap();
         let mut matcher = ProjectMatcher::new(&ctx);
-        sync_codex(&mut store, &mut matcher, &HashSet::new(), &base, &mut cursors, &mut stats).unwrap();
+        sync_codex(
+            &mut store,
+            &mut matcher,
+            &HashSet::new(),
+            &base,
+            &mut cursors,
+            &mut stats,
+        )
+        .unwrap();
         assert_eq!(stats.events_added, 1);
 
         let _ = fs::set_permissions(&bad_file, fs::Permissions::from_mode(0o644));
@@ -1657,32 +1872,64 @@ mod tests {
     #[test]
     fn attachment_marker_formats_claude_and_codex_shapes() {
         let claude_img = serde_json::json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw=="}});
-        assert_eq!(attachment_marker(&claude_img).as_deref(), Some("[image: image/png, 4 B]"));
+        assert_eq!(
+            attachment_marker(&claude_img).as_deref(),
+            Some("[image: image/png, 4 B]")
+        );
 
         let big = "A".repeat(4 * 16_384); // 49_152 decoded bytes
         let claude_jpeg = serde_json::json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":big}});
-        assert_eq!(attachment_marker(&claude_jpeg).as_deref(), Some("[image: image/jpeg, 48 KB]"));
+        assert_eq!(
+            attachment_marker(&claude_jpeg).as_deref(),
+            Some("[image: image/jpeg, 48 KB]")
+        );
 
         let claude_url = serde_json::json!({"type":"image","source":{"type":"url","url":"https://x.test/a.png"}});
-        assert_eq!(attachment_marker(&claude_url).as_deref(), Some("[image: https://x.test/a.png]"));
+        assert_eq!(
+            attachment_marker(&claude_url).as_deref(),
+            Some("[image: https://x.test/a.png]")
+        );
 
         let pdf = serde_json::json!({"type":"document","title":"spec.pdf","source":{"type":"base64","media_type":"application/pdf","data":"AAAA"}});
-        assert_eq!(attachment_marker(&pdf).as_deref(), Some("[document: application/pdf, 3 B, \"spec.pdf\"]"));
+        assert_eq!(
+            attachment_marker(&pdf).as_deref(),
+            Some("[document: application/pdf, 3 B, \"spec.pdf\"]")
+        );
 
-        let codex_data = serde_json::json!({"type":"input_image","image_url":"data:image/png;base64,AAAAAAAA"});
-        assert_eq!(attachment_marker(&codex_data).as_deref(), Some("[image: image/png, 6 B]"));
+        let codex_data =
+            serde_json::json!({"type":"input_image","image_url":"data:image/png;base64,AAAAAAAA"});
+        assert_eq!(
+            attachment_marker(&codex_data).as_deref(),
+            Some("[image: image/png, 6 B]")
+        );
 
-        let codex_remote = serde_json::json!({"type":"input_image","image_url":"https://x.test/b.jpg"});
-        assert_eq!(attachment_marker(&codex_remote).as_deref(), Some("[image: https://x.test/b.jpg]"));
+        let codex_remote =
+            serde_json::json!({"type":"input_image","image_url":"https://x.test/b.jpg"});
+        assert_eq!(
+            attachment_marker(&codex_remote).as_deref(),
+            Some("[image: https://x.test/b.jpg]")
+        );
 
         let codex_file = serde_json::json!({"type":"input_file","filename":"notes.pdf","file_data":"data:application/pdf;base64,AAAA"});
-        assert_eq!(attachment_marker(&codex_file).as_deref(), Some("[file: application/pdf, 3 B, \"notes.pdf\"]"));
+        assert_eq!(
+            attachment_marker(&codex_file).as_deref(),
+            Some("[file: application/pdf, 3 B, \"notes.pdf\"]")
+        );
 
         let mcp_img = serde_json::json!({"type":"image","data":"AAAA","mimeType":"image/webp"});
-        assert_eq!(attachment_marker(&mcp_img).as_deref(), Some("[image: image/webp, 3 B]"));
+        assert_eq!(
+            attachment_marker(&mcp_img).as_deref(),
+            Some("[image: image/webp, 3 B]")
+        );
 
-        assert_eq!(attachment_marker(&serde_json::json!({"type":"text","text":"hi"})), None);
-        assert_eq!(attachment_marker(&serde_json::json!({"type":"image"})).as_deref(), Some("[image]"));
+        assert_eq!(
+            attachment_marker(&serde_json::json!({"type":"text","text":"hi"})),
+            None
+        );
+        assert_eq!(
+            attachment_marker(&serde_json::json!({"type":"image"})).as_deref(),
+            Some("[image]")
+        );
     }
 
     #[test]
@@ -1691,22 +1938,40 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
         let db_path = base.join("rem.db");
         let log = base.join("s.jsonl");
-        let base_str = fs::canonicalize(&base).unwrap().to_string_lossy().to_string();
+        let base_str = fs::canonicalize(&base)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
         let payload = "QUJD".repeat(1000); // 3000 decoded bytes, never stored
         let lines = [
             // Image + prompt: marker trails the prompt so the session title stays the prompt.
-            format!(r#"{{"type":"user","cwd":"{base_str}","sessionId":"img","sentAtMs":1000,"message":{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{payload}"}}}},{{"type":"text","text":"why is this orange?"}}]}}}}"#),
+            format!(
+                r#"{{"type":"user","cwd":"{base_str}","sessionId":"img","sentAtMs":1000,"message":{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{payload}"}}}},{{"type":"text","text":"why is this orange?"}}]}}}}"#
+            ),
             // Image-only message still yields an event.
-            format!(r#"{{"type":"user","sessionId":"img","sentAtMs":1001,"message":{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/jpeg","data":"{payload}"}}}}]}}}}"#),
+            format!(
+                r#"{{"type":"user","sessionId":"img","sentAtMs":1001,"message":{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/jpeg","data":"{payload}"}}}}]}}}}"#
+            ),
             // Tool result with screenshot keeps text + marker in order.
-            format!(r#"{{"type":"user","sessionId":"img","sentAtMs":1002,"message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":[{{"type":"text","text":"captured"}},{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{payload}"}}}}]}}]}}}}"#),
+            format!(
+                r#"{{"type":"user","sessionId":"img","sentAtMs":1002,"message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":[{{"type":"text","text":"captured"}},{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{payload}"}}}}]}}]}}}}"#
+            ),
         ];
         fs::write(&log, format!("{}\n", lines.join("\n"))).unwrap();
 
         let mut store = Store::open(&db_path).unwrap();
         assert_eq!(ingest_local_claude(&mut store, &log), 3);
 
-        let evs = store.read_session("img", 0, Some(10), crate::db::ReadOptions::capped(4096), &[]).unwrap().events;
+        let evs = store
+            .read_session(
+                "img",
+                0,
+                Some(10),
+                crate::db::ReadOptions::capped(4096),
+                &[],
+            )
+            .unwrap()
+            .events;
         let contents: Vec<&str> = evs.iter().map(|e| e.content.as_str()).collect();
         assert_eq!(
             contents,
@@ -1719,10 +1984,14 @@ mod tests {
         assert_eq!(evs[2].role, "tool_result");
         assert!(contents.iter().all(|c| !c.contains("QUJD")));
 
-        let sessions = store.list_sessions(None, Some("claude-code"), None, None, 10).unwrap();
+        let sessions = store
+            .list_sessions(None, Some("claude-code"), None, None, 10)
+            .unwrap();
         assert_eq!(sessions[0].title.as_deref(), Some("why is this orange?"));
 
-        let hits = store.search("png", None, None, None, None, None, 10).unwrap();
+        let hits = store
+            .search("png", None, None, None, None, None, 10)
+            .unwrap();
         assert_eq!(hits.len(), 2);
 
         let _ = fs::remove_dir_all(&base);
@@ -1749,11 +2018,29 @@ mod tests {
         let mut stats = SyncStats::default();
         let ctx = ProjectContext::resolve(Some(&base)).unwrap();
         let mut matcher = ProjectMatcher::new(&ctx);
-        ingest_codex_file(&mut store, &mut matcher, &CodexScan::new(&HashSet::new()), &log_path, &mut cursors, &mut skipped, &mut stats).unwrap();
+        ingest_codex_file(
+            &mut store,
+            &mut matcher,
+            &CodexScan::new(&HashSet::new()),
+            &log_path,
+            &mut cursors,
+            &mut skipped,
+            &mut stats,
+        )
+        .unwrap();
 
         // Previously the image-only message and image-only tool output were dropped (1 event).
         assert_eq!(stats.events_added, 3);
-        let evs = store.read_session("codex-img", 0, Some(10), crate::db::ReadOptions::capped(4096), &[]).unwrap().events;
+        let evs = store
+            .read_session(
+                "codex-img",
+                0,
+                Some(10),
+                crate::db::ReadOptions::capped(4096),
+                &[],
+            )
+            .unwrap()
+            .events;
         let contents: Vec<&str> = evs.iter().map(|e| e.content.as_str()).collect();
         assert_eq!(
             contents,
@@ -1763,7 +2050,9 @@ mod tests {
                 "[image: image/png, 6 B]",
             ]
         );
-        let sessions = store.list_sessions(None, Some("codex"), None, None, 10).unwrap();
+        let sessions = store
+            .list_sessions(None, Some("codex"), None, None, 10)
+            .unwrap();
         assert_eq!(sessions[0].title.as_deref(), Some("Remove export button"));
 
         let _ = fs::remove_dir_all(&base);
@@ -1773,19 +2062,28 @@ mod tests {
     fn attachment_marker_edge_cases() {
         // Raw base64 file_data (no data: prefix) is sized, never stored as a location.
         let raw = serde_json::json!({"type":"input_file","filename":"a.pdf","file_data":"QUJD".repeat(1000)});
-        assert_eq!(attachment_marker(&raw).as_deref(), Some("[file: 3 KB, \"a.pdf\"]"));
+        assert_eq!(
+            attachment_marker(&raw).as_deref(),
+            Some("[file: 3 KB, \"a.pdf\"]")
+        );
         // Malformed data: URI never leaks.
         let bad = serde_json::json!({"type":"input_image","image_url":"data:image/png;base64AAAA"});
         assert_eq!(attachment_marker(&bad).as_deref(), Some("[image]"));
         // Non-base64 data URI uses raw length.
         let svg = serde_json::json!({"type":"input_image","image_url":"data:image/svg+xml,<svg/>"});
-        assert_eq!(attachment_marker(&svg).as_deref(), Some("[image: image/svg+xml, 6 B]"));
+        assert_eq!(
+            attachment_marker(&svg).as_deref(),
+            Some("[image: image/svg+xml, 6 B]")
+        );
         // Empty fields are ignored instead of producing "[image: , ...]".
         let empty = serde_json::json!({"type":"image","source":{"type":"base64","media_type":"","data":"AAAA"}});
         assert_eq!(attachment_marker(&empty).as_deref(), Some("[image: 3 B]"));
         // Plain-text document source is sized by raw length.
         let txt = serde_json::json!({"type":"document","source":{"type":"text","media_type":"text/plain","data":"hello"}});
-        assert_eq!(attachment_marker(&txt).as_deref(), Some("[document: text/plain, 5 B]"));
+        assert_eq!(
+            attachment_marker(&txt).as_deref(),
+            Some("[document: text/plain, 5 B]")
+        );
         assert_eq!(human_bytes(1024 * 1024 - 100), "1.0 MB");
     }
 
@@ -1807,7 +2105,12 @@ mod tests {
         assert_eq!(evs[0].2, format!("fix this\n{m}"));
 
         // Empty/system-only text doesn't swallow the marker.
-        let (evs, _) = run(vec![img.clone(), text("  "), text("# AGENTS.md instructions for /x"), text("real")]);
+        let (evs, _) = run(vec![
+            img.clone(),
+            text("  "),
+            text("# AGENTS.md instructions for /x"),
+            text("real"),
+        ]);
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].2, format!("real\n{m}"));
 
@@ -1878,7 +2181,14 @@ mod tests {
         let ctx = ProjectContext::resolve(Some(&ours)).unwrap();
         let mut store = Store::open(&home.join("rem.db")).unwrap();
         let (mtime, len) = file_mtime_and_len(&legacy).unwrap();
-        Cursor { offset: len, mtime, seq: 5, ..Cursor::default() }.save(store.conn(), &legacy.to_string_lossy()).unwrap();
+        Cursor {
+            offset: len,
+            mtime,
+            seq: 5,
+            ..Cursor::default()
+        }
+        .save(store.conn(), &legacy.to_string_lossy())
+        .unwrap();
         let sync = |store: &mut Store, ids| {
             let mut cursors = store.load_all_cursors().unwrap();
             let adopted = crate::t3::Adopted {
@@ -1974,7 +2284,11 @@ mod tests {
     }
 
     fn codex_msg(role: &str, text: &str) -> String {
-        let kind = if role == "user" { "input_text" } else { "output_text" };
+        let kind = if role == "user" {
+            "input_text"
+        } else {
+            "output_text"
+        };
         serde_json::json!({
             "type": "response_item",
             "payload": {"type": "message", "role": role, "content": [{"type": kind, "text": text}]}
@@ -1989,8 +2303,13 @@ mod tests {
     }
 
     fn contents(store: &Store, sid: &str) -> Vec<String> {
-        store.read_session(sid, 0, None, crate::db::ReadOptions::capped(4096), &[]).unwrap().events
-            .into_iter().map(|e| e.content).collect()
+        store
+            .read_session(sid, 0, None, crate::db::ReadOptions::capped(4096), &[])
+            .unwrap()
+            .events
+            .into_iter()
+            .map(|e| e.content)
+            .collect()
     }
 
     fn sync_rollouts(store: &mut Store, home: &Path, ids: &[&str]) -> usize {
@@ -1998,7 +2317,15 @@ mod tests {
         let mut stats = SyncStats::default();
         let adopted = ids.iter().map(|id| id.to_string()).collect();
         let ctx = ProjectContext::resolve(Some(home)).unwrap();
-        sync_codex(store, &mut ProjectMatcher::new(&ctx), &adopted, home, &mut cursors, &mut stats).unwrap();
+        sync_codex(
+            store,
+            &mut ProjectMatcher::new(&ctx),
+            &adopted,
+            home,
+            &mut cursors,
+            &mut stats,
+        )
+        .unwrap();
         stats.events_added
     }
 
@@ -2011,7 +2338,10 @@ mod tests {
         fs::write(&log, format!("{}\n{msg}\n", codex_meta("local", &home))).unwrap();
         assert_eq!(sync_rollouts(&mut store, &home, &[]), 1);
         let saved = store.load_all_cursors().unwrap();
-        for header in [codex_meta("foreign", Path::new("/elsewhere")), "not-json".into()] {
+        for header in [
+            codex_meta("foreign", Path::new("/elsewhere")),
+            "not-json".into(),
+        ] {
             fs::write(&log, format!("{header}\n{msg}\n{msg}\n")).unwrap();
             assert_eq!(sync_rollouts(&mut store, &home, &[]), 0);
             assert_eq!(store.load_all_cursors().unwrap(), saved);
@@ -2022,20 +2352,30 @@ mod tests {
 
     #[test]
     fn stale_skip_cannot_overwrite_ingested_cursor() {
-        let base = env::temp_dir().join(format!("rem-stale-skip-{}-{}", std::process::id(), now_ms()));
+        let base = env::temp_dir().join(format!(
+            "rem-stale-skip-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
         fs::create_dir_all(&base).unwrap();
         let db = base.join("rem.db");
         let s1 = Store::open(&db).unwrap();
         let s2 = Store::open(&db).unwrap();
 
         let cursor = |offset, seq| Cursor {
-            offset, seq, codex_id_hash: Some(hints::hash("codex")), ..Cursor::default()
+            offset,
+            seq,
+            codex_id_hash: Some(hints::hash("codex")),
+            ..Cursor::default()
         };
         for (key, seq) in [("pos", 3), ("empty", EMPTY_INGESTED), ("skip", 0)] {
             cursor(100, seq).save(s1.conn(), key).unwrap();
             assert_eq!(cursor(200, 0).save(s2.conn(), key).unwrap(), seq == 0);
             let saved = &s1.load_all_cursors().unwrap()[key];
-            assert_eq!((saved.offset, saved.seq), (if seq == 0 { 200 } else { 100 }, seq));
+            assert_eq!(
+                (saved.offset, saved.seq),
+                (if seq == 0 { 200 } else { 100 }, seq)
+            );
         }
         assert!(cursor(80, 0).save(s2.conn(), "fresh").unwrap());
         let _ = fs::remove_dir_all(&base);
@@ -2050,14 +2390,23 @@ mod tests {
             ("arbitrary", codex_meta("adopted", other)),
             ("spoof", codex_meta("rem~t~spoof", &home)),
             ("rollout-adopted", codex_meta("different-id", other)),
-            ("legacy-name", r#"{"type":"session_meta","payload":{"session_id":"legacy"}}"#.into()),
-            ("rollout-idless", r#"{"type":"session_meta","payload":{}}"#.into()),
+            (
+                "legacy-name",
+                r#"{"type":"session_meta","payload":{"session_id":"legacy"}}"#.into(),
+            ),
+            (
+                "rollout-idless",
+                r#"{"type":"session_meta","payload":{}}"#.into(),
+            ),
         ] {
             let path = home.join(format!(".codex/sessions/{name}.jsonl"));
             fs::write(path, format!("{meta}\n{}\n", codex_msg("user", name))).unwrap();
         }
         assert_eq!(sync_rollouts(&mut store, &home, &[]), 0);
-        assert_eq!(sync_rollouts(&mut store, &home, &["adopted", "legacy", "idless"]), 3);
+        assert_eq!(
+            sync_rollouts(&mut store, &home, &["adopted", "legacy", "idless"]),
+            3
+        );
         assert_eq!(contents(&store, "rollout-idless"), ["rollout-idless"]);
         assert_eq!(contents(&store, "adopted"), ["arbitrary"]);
         assert_eq!(contents(&store, "legacy"), ["legacy-name"]);
@@ -2074,7 +2423,13 @@ mod tests {
         let key = log.to_str().unwrap();
         let meta = codex_meta("private-session", &home);
         fs::write(&log, format!("{meta}\n{}\n", codex_msg("user", "first"))).unwrap();
-        sync_at(&mut store, &ProjectContext::resolve(Some(&home)).unwrap(), &home, &home.join("absent")).unwrap();
+        sync_at(
+            &mut store,
+            &ProjectContext::resolve(Some(&home)).unwrap(),
+            &home,
+            &home.join("absent"),
+        )
+        .unwrap();
         drop(store);
 
         let store = Store::open(&db).unwrap();
@@ -2086,7 +2441,11 @@ mod tests {
         };
         let rows = restored();
         let next = codex_msg("user", "next");
-        writeln!(fs::OpenOptions::new().append(true).open(&log).unwrap(), "{next}").unwrap();
+        writeln!(
+            fs::OpenOptions::new().append(true).open(&log).unwrap(),
+            "{next}"
+        )
+        .unwrap();
         let mut input = Jsonl::open(&log, &rows, |_| false).unwrap();
         input.cursor.codex_id_hash = Some(hints::hash("private-session"));
         input.resume(&rows[key]).unwrap();
@@ -2101,7 +2460,10 @@ mod tests {
         fs::write(&path, bytes).unwrap();
         assert_eq!(restored(), store.load_all_cursors().unwrap());
         hints::save(store.conn(), 0, &rows).unwrap();
-        store.conn().execute("UPDATE ingest_cursors SET next_seq = 2", []).unwrap();
+        store
+            .conn()
+            .execute("UPDATE ingest_cursors SET next_seq = 2", [])
+            .unwrap();
         assert_eq!(restored(), store.load_all_cursors().unwrap());
         fs::remove_dir_all(home).unwrap();
     }
@@ -2119,10 +2481,14 @@ mod tests {
             let mut store = Store::open(&db).unwrap();
             let sync = |s: &mut Store, root: &Path| {
                 let ctx = ProjectContext::resolve(Some(root)).unwrap();
-                sync_at(s, &ctx, &home, &home.join("absent")).unwrap().events_added
+                sync_at(s, &ctx, &home, &home.join("absent"))
+                    .unwrap()
+                    .events_added
             };
             assert_eq!(sync(&mut store, &repo), 0);
-            if cold { store = Store::open(&db).unwrap(); }
+            if cold {
+                store = Store::open(&db).unwrap();
+            }
             assert_eq!(sync(&mut store, &home), 1);
             assert_eq!(contents(&store, "session"), ["Worktree"]);
         }
@@ -2130,7 +2496,8 @@ mod tests {
     }
 
     fn claude_msg(home: &Path, id: &str, text: &str) -> String {
-        serde_json::json!({"type":"user","cwd":home,"sessionId":id,"message":{"content":text}}).to_string()
+        serde_json::json!({"type":"user","cwd":home,"sessionId":id,"message":{"content":text}})
+            .to_string()
     }
 
     #[test]
@@ -2138,19 +2505,34 @@ mod tests {
         let home = test_home("parts");
         let mut store = Store::in_memory();
         let log = home.join("claude.jsonl");
-        let turn = |id, ts| json!({"type":"assistant","cwd":home,"sessionId":id,"sentAtMs":ts,
-            "message":{"content":[{"type":"text","text":"same"},{"type":"text","text":"same"}]}});
+        let turn = |id, ts| {
+            json!({"type":"assistant","cwd":home,"sessionId":id,"sentAtMs":ts,
+            "message":{"content":[{"type":"text","text":"same"},{"type":"text","text":"same"}]}})
+        };
         for (ts, added) in [(10, 2), (10, 0), (20, 2), (20, 0)] {
-            fs::write(&log, format!("{}\n{}\n", turn("one", ts), turn("rem~s~one", ts))).unwrap();
-            store.conn().execute("DELETE FROM ingest_cursors", []).unwrap();
+            fs::write(
+                &log,
+                format!("{}\n{}\n", turn("one", ts), turn("rem~s~one", ts)),
+            )
+            .unwrap();
+            store
+                .conn()
+                .execute("DELETE FROM ingest_cursors", [])
+                .unwrap();
             assert_eq!(ingest_local_claude(&mut store, &log), added);
         }
         let mut stmt = store.conn().prepare(
             "SELECT ts,position,part,ordinal FROM transcript_events JOIN events ON event_id=id ORDER BY seq"
         ).unwrap();
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap()
-            .collect::<rusqlite::Result<Vec<(i64,i64,i64,i64)>>>().unwrap();
-        assert_eq!(rows, [(10,0,0,0),(10,0,1,1),(20,0,0,0),(20,0,1,1)]);
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<(i64, i64, i64, i64)>>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [(10, 0, 0, 0), (10, 0, 1, 1), (20, 0, 0, 0), (20, 0, 1, 1)]
+        );
         assert_eq!(store.stats().unwrap().sessions, 1);
         fs::remove_dir_all(home).unwrap();
     }
@@ -2161,12 +2543,17 @@ mod tests {
         let mut store = Store::in_memory();
         let ctx = ProjectContext::resolve(Some(&home)).unwrap();
         let sync = |s: &mut Store| sync_at(s, &ctx, &home, &home.join("absent")).unwrap();
-        let dir = home.join(".claude/projects").join(encode_claude_project_dir(&home));
+        let dir = home
+            .join(".claude/projects")
+            .join(encode_claude_project_dir(&home));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("claude.jsonl");
         let mut mtime = UNIX_EPOCH;
         let mut write = |store: &mut Store, id: &str, turns: &[&str]| {
-            let lines: String = turns.iter().map(|text| claude_msg(&home, id, text) + "\n").collect();
+            let lines: String = turns
+                .iter()
+                .map(|text| claude_msg(&home, id, text) + "\n")
+                .collect();
             fs::write(&path, lines).unwrap();
             mtime += std::time::Duration::from_secs(1);
             File::open(&path).unwrap().set_modified(mtime).unwrap();
@@ -2200,7 +2587,10 @@ mod tests {
             fs::write(&path, data).unwrap();
             assert_eq!(sync(&mut store).events_added, expected);
         }
-        assert_eq!(contents(&store, "x1"), ["t0", "t1", "t0-shifted", "t1-shifted", "t2"]);
+        assert_eq!(
+            contents(&store, "x1"),
+            ["t0", "t1", "t0-shifted", "t1-shifted", "t2"]
+        );
         fs::remove_dir_all(home).unwrap();
     }
 
@@ -2208,12 +2598,20 @@ mod tests {
     fn jsonl_invalid_utf8_and_partial_tail() {
         let home = test_home("utf8");
         let mut store = Store::in_memory();
-        let dir = home.join(".claude/projects").join(encode_claude_project_dir(&home));
+        let dir = home
+            .join(".claude/projects")
+            .join(encode_claude_project_dir(&home));
         fs::create_dir_all(&dir).unwrap();
         let claude = dir.join("claude.jsonl");
         let codex = home.join(".codex/sessions/codex.jsonl");
         for (id, path) in [("claude", &claude), ("codex", &codex)] {
-            let msg = |text| if id == "codex" { codex_msg("user", text) } else { claude_msg(&home, id, text) };
+            let msg = |text| {
+                if id == "codex" {
+                    codex_msg("user", text)
+                } else {
+                    claude_msg(&home, id, text)
+                }
+            };
             let mut f = File::create(path).unwrap();
             if id == "codex" {
                 writeln!(f, "{}", codex_meta(id, &home)).unwrap();
@@ -2222,10 +2620,23 @@ mod tests {
             f.write_all(b"\xff\xfe\n{not-json}\n").unwrap();
             write!(f, "{}\n{}", msg("two"), msg("three")).unwrap();
         }
-        let sync = |s: &mut Store| sync_at(s, &ProjectContext::resolve(Some(&home)).unwrap(), &home, &home.join("absent")).unwrap();
+        let sync = |s: &mut Store| {
+            sync_at(
+                s,
+                &ProjectContext::resolve(Some(&home)).unwrap(),
+                &home,
+                &home.join("absent"),
+            )
+            .unwrap()
+        };
         assert_eq!(sync(&mut store).events_added, 4);
         for path in [&claude, &codex] {
-            fs::OpenOptions::new().append(true).open(path).unwrap().write_all(b"\n").unwrap();
+            fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .unwrap()
+                .write_all(b"\n")
+                .unwrap();
         }
         assert_eq!(sync(&mut store).events_added, 2);
         for id in ["claude", "codex"] {
@@ -2243,13 +2654,19 @@ mod tests {
             }
         }
         let mut reader = BufReader::new(b"first\npart".as_slice().chain(Failure));
-        let mut cursor = Cursor { mtime: 123, ..Cursor::default() };
+        let mut cursor = Cursor {
+            mtime: 123,
+            ..Cursor::default()
+        };
         let mut buf = Vec::new();
         assert_eq!(next_line(&mut reader, &mut buf, &mut cursor), Some("first"));
         assert_eq!(next_line(&mut reader, &mut buf, &mut cursor), None);
         assert_eq!((cursor.offset, cursor.mtime), (6, 0));
         let mut retry = &b"first\npartial\n"[cursor.offset as usize..];
-        assert_eq!(next_line(&mut retry, &mut buf, &mut cursor), Some("partial"));
+        assert_eq!(
+            next_line(&mut retry, &mut buf, &mut cursor),
+            Some("partial")
+        );
     }
 
     #[test]
@@ -2258,7 +2675,13 @@ mod tests {
         let codex_dir = base.join(".codex/sessions");
         let mut store = Store::in_memory();
         let state = base.join("statev2.sqlite");
-        store.conn().execute("INSERT INTO adopted_threads(thread_id,origin_root) VALUES ('side', '/elsewhere')", []).unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO adopted_threads(thread_id,origin_root) VALUES ('side', '/elsewhere')",
+                [],
+            )
+            .unwrap();
         rusqlite::Connection::open(&state).unwrap().execute_batch(r#"
             CREATE TABLE projection_projects (project_id, workspace_root);
             CREATE TABLE orchestration_v2_projection_threads (thread_id, project_id, payload_json);
@@ -2268,12 +2691,27 @@ mod tests {
                 ('side', '{"nativeThreadRef":{"nativeId":"two"}}'),
                 ('side', '{"nativeThreadRef":{"nativeId":"late"}}');
         "#).unwrap();
-        fs::File::open(&state).unwrap().set_modified(UNIX_EPOCH).unwrap();
-        for (id, root) in [("one", &*base), ("two", Path::new("/elsewhere")), ("other", Path::new("/other"))] {
+        fs::File::open(&state)
+            .unwrap()
+            .set_modified(UNIX_EPOCH)
+            .unwrap();
+        for (id, root) in [
+            ("one", &*base),
+            ("two", Path::new("/elsewhere")),
+            ("other", Path::new("/other")),
+        ] {
             let text = format!("{}\n{}\n", codex_meta(id, root), codex_msg("user", id));
             fs::write(codex_dir.join(format!("rollout-{id}.jsonl")), text).unwrap();
         }
-        let run = |s: &mut Store| sync_at(s, &ProjectContext::resolve(Some(&base)).unwrap(), &base, &state).unwrap();
+        let run = |s: &mut Store| {
+            sync_at(
+                s,
+                &ProjectContext::resolve(Some(&base)).unwrap(),
+                &base,
+                &state,
+            )
+            .unwrap()
+        };
         assert_eq!(run(&mut store).events_added, 2);
         let writes = store.conn().total_changes();
         assert_eq!(run(&mut store).events_added, 0);

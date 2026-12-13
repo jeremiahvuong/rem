@@ -173,9 +173,12 @@ fn shared_transcript_keeps_each_writers_next_turn_in_both_arrival_orders() {
         for p in [&a, &b] {
             let db = Connection::open(p.0.join("rem.db")).unwrap();
             // A restart without a usable hint must find both shared and forked source links.
-            db.execute("UPDATE ingest_cursors SET mtime_ms = 0", []).unwrap();
+            db.execute("UPDATE ingest_cursors SET mtime_ms = 0", [])
+                .unwrap();
             sync(p);
-            let links: i64 = db.query_row("SELECT count(*) FROM transcript_events", [], |r| r.get(0)).unwrap();
+            let links: i64 = db
+                .query_row("SELECT count(*) FROM transcript_events", [], |r| r.get(0))
+                .unwrap();
             assert_eq!(links, 2);
             let turns: String = db.query_row(
                 "SELECT group_concat(content, '|') FROM (SELECT content FROM events ORDER BY content)",
@@ -196,23 +199,38 @@ fn rewritten_fork_does_not_block_other_files_providers_or_publication() {
          VALUES ('s', 'peer', 'claude-code', 1, 1);
          INSERT INTO events(session_id, seq, ts, role, content, is_remote)
          VALUES ('s', 0, 1, 'user', 'peer', 1);",
-    ).unwrap();
+    )
+    .unwrap();
     let root = p.0.canonicalize().unwrap();
-    let encoded = root.to_string_lossy().replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+    let encoded = root
+        .to_string_lossy()
+        .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
     let dir = p.0.join(".claude/projects").join(encoded);
     fs::create_dir_all(&dir).unwrap();
-    let turn = |text: &str| format!("{}\n", json!({"type":"user", "cwd":root,
-        "message":{"role":"user","content":text}}));
+    let turn = |text: &str| {
+        format!(
+            "{}\n",
+            json!({"type":"user", "cwd":root,
+        "message":{"role":"user","content":text}})
+        )
+    };
     let log = dir.join("s.jsonl");
-    let first = format!("{}\n", json!({"type":"user","sessionId":"other","cwd":root,
-        "message":{"role":"user","content":"previous"}}));
+    let first = format!(
+        "{}\n",
+        json!({"type":"user","sessionId":"other","cwd":root,
+        "message":{"role":"user","content":"previous"}})
+    );
     let original = first.clone() + &turn("local history before a rewrite");
     fs::write(&log, &original).unwrap();
     assert!(p.rem("sync").output().unwrap().status.success());
-    let cursor = || db.query_row(
-        "SELECT byte_offset, next_seq FROM ingest_cursors WHERE file_path LIKE '%/s.jsonl'",
-        [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-    ).unwrap();
+    let cursor = || {
+        db.query_row(
+            "SELECT byte_offset, next_seq FROM ingest_cursors WHERE file_path LIKE '%/s.jsonl'",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
     let before = cursor();
     fs::write(dir.join("z.jsonl"), turn("other Claude turn")).unwrap();
     let codex = p.0.join(".codex/sessions");
@@ -223,7 +241,10 @@ fn rewritten_fork_does_not_block_other_files_providers_or_publication() {
     fs::write(codex.join("rollout-cx.jsonl"), format!("{meta}\n{item}\n")).unwrap();
     // First insert a changed turn, then move the original turn. Both the
     // insert and the link update must roll back when the local fork conflicts.
-    for prefix in [first.replace("previous", "transient"), format!("{{}}\n{first}")] {
+    for prefix in [
+        first.replace("previous", "transient"),
+        format!("{{}}\n{first}"),
+    ] {
         fs::write(&log, prefix + &turn("shorter")).unwrap();
         let output = p.rem("sync").output().unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -234,42 +255,79 @@ fn rewritten_fork_does_not_block_other_files_providers_or_publication() {
             [], |r| r.get(0),
         ).unwrap();
         assert_eq!(position, 0);
-        let published: i64 = db.query_row("SELECT export_seq FROM remote_state", [], |r| r.get(0)).unwrap();
+        let published: i64 = db
+            .query_row("SELECT export_seq FROM remote_state", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(published, 4);
-        let links: i64 = db.query_row("SELECT count(*) FROM transcript_events", [], |r| r.get(0)).unwrap();
+        let links: i64 = db
+            .query_row("SELECT count(*) FROM transcript_events", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(links, 4);
-        let hits: i64 = db.query_row("SELECT count(*) FROM events_fts WHERE events_fts MATCH 'transient'", [], |r| r.get(0)).unwrap();
+        let hits: i64 = db
+            .query_row(
+                "SELECT count(*) FROM events_fts WHERE events_fts MATCH 'transient'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!(hits, 0);
     }
-    let texts: String = db.query_row(
-        "SELECT group_concat(content, '|') FROM (SELECT content FROM events ORDER BY content)",
-        [], |r| r.get(0),
-    ).unwrap();
-    assert_eq!(texts, "Codex turn|local history before a rewrite|other Claude turn|peer|previous");
+    let texts: String = db
+        .query_row(
+            "SELECT group_concat(content, '|') FROM (SELECT content FROM events ORDER BY content)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        texts,
+        "Codex turn|local history before a rewrite|other Claude turn|peer|previous"
+    );
     let peer = Project::new("rewrite-peer");
     for _ in 0..2 {
-        assert!(peer.rem("sync").env("REM_REMOTE", p.0.join("memory.git")).output().unwrap().status.success());
+        assert!(peer
+            .rem("sync")
+            .env("REM_REMOTE", p.0.join("memory.git"))
+            .output()
+            .unwrap()
+            .status
+            .success());
     }
     let reader = Connection::open(peer.0.join("rem.db")).unwrap();
-    let received: String = reader.query_row(
-        "SELECT group_concat(content, '|') FROM (SELECT content FROM events ORDER BY content)",
-        [], |r| r.get(0),
-    ).unwrap();
-    assert_eq!(received, "Codex turn|local history before a rewrite|other Claude turn|previous");
+    let received: String = reader
+        .query_row(
+            "SELECT group_concat(content, '|') FROM (SELECT content FROM events ORDER BY content)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        received,
+        "Codex turn|local history before a rewrite|other Claude turn|previous"
+    );
     fs::write(&log, original + &turn("resumed")).unwrap();
     assert!(p.rem("sync").output().unwrap().status.success());
     assert_eq!(cursor().1, 3);
 
     // A storage failure writing a link after the event must still fail the sync.
-    db.execute_batch("CREATE TRIGGER fail_insert BEFORE INSERT ON transcript_events
-                      BEGIN SELECT RAISE(ABORT, 'write failure'); END;").unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_insert BEFORE INSERT ON transcript_events
+                      BEGIN SELECT RAISE(ABORT, 'write failure'); END;",
+    )
+    .unwrap();
     fs::write(dir.join("next.jsonl"), turn("storage check")).unwrap();
     let output = p.rem("sync").output().unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("write failure"));
-    let retry = || db.query_row("SELECT (SELECT count(*) FROM events WHERE content = 'storage check'),
+    let retry = || {
+        db.query_row(
+            "SELECT (SELECT count(*) FROM events WHERE content = 'storage check'),
         (SELECT count(*) FROM ingest_cursors WHERE file_path LIKE '%/next.jsonl')",
-        [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap();
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
     assert_eq!(retry(), (0, 0));
     db.execute_batch("DROP TRIGGER fail_insert").unwrap();
     assert!(p.rem("sync").output().unwrap().status.success());

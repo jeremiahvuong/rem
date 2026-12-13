@@ -171,7 +171,11 @@ impl ProjectRemotes {
 
 fn project_key(norm: &str) -> Option<String> {
     let tail = norm.rsplit('/').next().filter(|t| !t.is_empty())?;
-    Some(format!("{}-{:016x}", sanitize_slug(tail, "repo"), fnv1a_64(norm.as_bytes())))
+    Some(format!(
+        "{}-{:016x}",
+        sanitize_slug(tail, "repo"),
+        fnv1a_64(norm.as_bytes())
+    ))
 }
 
 /// Canonicalize `path` if it exists; otherwise canonicalize its nearest existing ancestor
@@ -513,10 +517,19 @@ pub(crate) fn git_for_dir(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("--git-dir").arg(dir);
     for var in [
-        "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE",
-        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE",
-        "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE", "GIT_NAMESPACE",
-        "GIT_QUARANTINE_PATH", "GIT_PREFIX",
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_INDEX_FILE",
+        "GIT_SHALLOW_FILE",
+        "GIT_GRAFT_FILE",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_NAMESPACE",
+        "GIT_QUARANTINE_PATH",
+        "GIT_PREFIX",
     ] {
         cmd.env_remove(var);
     }
@@ -526,8 +539,16 @@ pub(crate) fn git_for_dir(dir: &Path) -> Command {
 fn read_remotes(common_dir: &Path, root: &Path) -> Option<ProjectRemotes> {
     // Only the remote sync path needs this. Let Git handle quoted values, comments and includes.
     let out = git_for_dir(common_dir)
-        .args(["config", "--local", "--includes", "--null", "--get-regexp", r"^remote\..*\.(url|pushurl)$"])
-        .output().ok()?;
+        .args([
+            "config",
+            "--local",
+            "--includes",
+            "--null",
+            "--get-regexp",
+            r"^remote\..*\.(url|pushurl)$",
+        ])
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -565,7 +586,11 @@ pub(crate) fn percent_decode(s: &str, plus_as_space: bool) -> String {
                 }
             }
         }
-        out.push(if plus_as_space && bytes[i] == b'+' { b' ' } else { bytes[i] });
+        out.push(if plus_as_space && bytes[i] == b'+' {
+            b' '
+        } else {
+            bytes[i]
+        });
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
@@ -589,7 +614,11 @@ fn normalize_git_url(raw: &str, root: &Path) -> String {
     } else {
         rest.split_once('/').unwrap_or((rest, ""))
     };
-    let mut host = authority.rsplit('@').next().unwrap_or_default().to_ascii_lowercase();
+    let mut host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     let default_port = match scheme.as_str() {
         "ssh" => ":22",
         "https" => ":443",
@@ -606,9 +635,16 @@ fn normalize_git_url(raw: &str, root: &Path) -> String {
         } else {
             root.join(path)
         };
-        fs::canonicalize(&path).unwrap_or(path).to_string_lossy().into_owned()
+        fs::canonicalize(&path)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned()
     } else {
-        let path = path.trim_start_matches('/').split(['?', '#']).next().unwrap_or_default();
+        let path = path
+            .trim_start_matches('/')
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default();
         let mut name = format!("{host}/{path}");
         if host == "github.com" {
             name.make_ascii_lowercase();
@@ -616,7 +652,10 @@ fn normalize_git_url(raw: &str, root: &Path) -> String {
         name
     };
     norm.truncate(norm.trim_end_matches('/').len());
-    norm.strip_suffix(".git").unwrap_or(&norm).trim_end_matches('/').to_owned()
+    norm.strip_suffix(".git")
+        .unwrap_or(&norm)
+        .trim_end_matches('/')
+        .to_owned()
 }
 
 fn sanitize_slug(raw: &str, fallback: &str) -> String {
@@ -1031,9 +1070,15 @@ pub(crate) mod tests {
     fn project_identity_handles_scp_names_and_distinct_servers() {
         let norm = |s| normalize_git_url(s, Path::new(""));
         assert_eq!(norm("git@host:/123/app.git"), norm("https://host/123/app"));
-        assert_eq!(norm("git@host:@team/app.git"), norm("ssh://git@host:22/@team/app"));
+        assert_eq!(
+            norm("git@host:@team/app.git"),
+            norm("ssh://git@host:22/@team/app")
+        );
         assert_eq!(norm("git@[::1]:org/app"), norm("https://[::1]/org/app.git"));
-        assert_eq!(norm("file://localhost/a%20b+c/repo.git"), norm("/a b+c/repo.git"));
+        assert_eq!(
+            norm("file://localhost/a%20b+c/repo.git"),
+            norm("/a b+c/repo.git")
+        );
         assert_ne!(norm("git@host:123/app"), norm("git@host:456/app"));
         assert_ne!(norm("https://host:8000/app"), norm("https://host:9000/app"));
         assert_ne!(norm("https://host/Repo"), norm("https://host/repo"));
@@ -1043,17 +1088,32 @@ pub(crate) mod tests {
     fn project_remotes_prefer_origin_and_check_push_urls() {
         let root = env::temp_dir().join(format!("rem-urls-{}", std::process::id()));
         fs::create_dir_all(root.join("mirror")).unwrap();
-        assert!(Command::new("git").args(["init", "-q"]).current_dir(&root).status().unwrap().success());
-        let mut config = fs::OpenOptions::new().append(true).open(root.join(".git/config")).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+        let mut config = fs::OpenOptions::new()
+            .append(true)
+            .open(root.join(".git/config"))
+            .unwrap();
         use std::io::Write;
-        writeln!(config, r#"
+        writeln!(
+            config,
+            r#"
 [remote "other"]
     url = https://host/org/other
 [Remote "origin"] # the primary repo
     URL = "git@host:org/app.git" # trailing comment
     pushurl = ./mirror
-"#).unwrap();
-        let remotes = ProjectContext::resolve(Some(&root)).unwrap().remotes().unwrap();
+"#
+        )
+        .unwrap();
+        let remotes = ProjectContext::resolve(Some(&root))
+            .unwrap()
+            .remotes()
+            .unwrap();
         assert_eq!(remotes.key, project_key("host/org/app").unwrap());
         assert!(remotes.contains("https://host/org/app"));
         assert!(remotes.contains("git@host:org/other.git"));
@@ -1072,12 +1132,19 @@ pub(crate) mod tests {
             "https://token@github.com/jeremiahvuong/rem",
         ];
         for u in urls {
-            assert_eq!(normalize_git_url(u, Path::new("")), "github.com/jeremiahvuong/rem", "url={u}");
+            assert_eq!(
+                normalize_git_url(u, Path::new("")),
+                "github.com/jeremiahvuong/rem",
+                "url={u}"
+            );
         }
         // Without a git remote there is nothing to match across machines, so it never syncs.
         let dir = env::temp_dir().join(format!("rem-nokey-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        assert!(ProjectContext::resolve(Some(&dir)).unwrap().remotes().is_none());
+        assert!(ProjectContext::resolve(Some(&dir))
+            .unwrap()
+            .remotes()
+            .is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

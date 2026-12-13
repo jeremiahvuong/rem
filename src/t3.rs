@@ -68,7 +68,6 @@ const PROVIDER_OWNERS: &str = "
     GROUP BY n
     HAVING count(DISTINCT t) = 1";
 
-/// Sessions of adopted threads: their rem `session_id`s and the folders they ran in.
 #[derive(Default)]
 pub(crate) struct Adopted {
     pub ids: HashSet<String>,
@@ -349,7 +348,6 @@ fn reachable_threads(
     Some(new)
 }
 
-/// Run a two-parameter write for each pair in one transaction; returns rows changed.
 fn write_pairs(
     store: &mut Store,
     sql: &str,
@@ -496,7 +494,6 @@ mod tests {
         // A side chat ingested under its parent because it replays the parent's handoff.
         store.seed_session("side", Some("from-handoff"), "codex", 1);
 
-        // Missing file and foreign schema both fail open.
         assert!(open_foreign(&base.join("absent.sqlite")).is_none());
         let foreign = base.join("other.sqlite");
         Connection::open(&foreign)
@@ -506,7 +503,6 @@ mod tests {
         let foreign_conn = open_foreign(&foreign).unwrap();
         assert!(resolve_provider_owners(&foreign_conn).is_none());
 
-        // Synthetic T3 state: two sessions on one thread, T3 overriding `side`, pending, invalid JSON.
         let state = base.join("statev2.sqlite");
         Connection::open(&state)
             .unwrap()
@@ -530,7 +526,6 @@ mod tests {
         assert_eq!(thread_id(&store, "side").as_deref(), Some("thread-side"));
         assert_eq!(thread_id(&store, "cli-only"), None);
 
-        // Idempotent second pass.
         assert_eq!(try_fill(&mut store, &owners).unwrap(), 0);
         // Imported first, then ingested locally under the same native ID.
         store.conn().execute("UPDATE sessions SET machine_id='peer', thread_id='peer-thread' WHERE session_id='s1'", []).unwrap();
@@ -576,9 +571,6 @@ mod tests {
         // A new local fork still carries its foreign parent's ID until T3 maps its native ID.
         store.seed_session("pending", Some("other"), "codex", 1);
 
-        // Threads elsewhere: started by us (adopt), chained from `launched`,
-        // typed by the user then messaged by us, started by someone else, one inside our repo, and a
-        // side chat forked from `parent` whose first message has no sender.
         let state = base.join("statev2.sqlite");
         projection_db(&state)
             .execute_batch(&format!(
@@ -642,17 +634,10 @@ mod tests {
 
     fn test_db() -> Connection {
         let db = projection_db(":memory:");
-        db.execute_batch(
-            "INSERT INTO projection_projects VALUES ('proj', '/project'), ('other', '/elsewhere');",
-        )
-        .unwrap();
+        let canonical_root = ProjectContext::resolve(None).unwrap().canonical_root;
         db.execute(
-            "UPDATE projection_projects SET workspace_root = ?1 WHERE project_id = 'proj'",
-            [ProjectContext::resolve(None)
-                .unwrap()
-                .canonical_root
-                .to_str()
-                .unwrap()],
+            "INSERT INTO projection_projects VALUES ('proj', ?1), ('other', '/elsewhere')",
+            [canonical_root.to_str().unwrap()],
         )
         .unwrap();
         db
@@ -918,7 +903,6 @@ mod tests {
         "#,
         )
         .unwrap();
-        // All 4 foreign hops settle in one pass; local-mid propagates without entering adopted_threads; cycles excluded.
         assert_eq!(try_adopt(&mut store, &t3, &ctx).unwrap(), Some(4));
         assert_eq!(try_adopt(&mut store, &t3, &ctx).unwrap(), Some(0));
         assert_eq!(

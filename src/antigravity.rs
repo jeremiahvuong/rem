@@ -101,16 +101,8 @@ fn list_conversations(summaries: &Connection) -> rusqlite::Result<Vec<(String, S
         if id.trim().is_empty() {
             continue;
         }
-        let title = row
-            .get::<_, Option<String>>(1)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let uris = row
-            .get::<_, Option<String>>(2)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let title = row.get::<_, String>(1).unwrap_or_default();
+        let uris = row.get::<_, String>(2).unwrap_or_default();
         out.push((id, title, uris));
     }
     Ok(out)
@@ -386,7 +378,7 @@ impl<'a> Pb<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::now_ms;
+    use crate::db::{now_ms, ReadOptions};
     use rusqlite::params;
     use std::env;
 
@@ -488,7 +480,6 @@ mod tests {
         assert_eq!(t[0].1.as_deref(), Some("ViewFile"));
         assert_eq!(t[0].2, "fn parse() {}");
 
-        // Garbage never panics.
         assert!(step_events_and_ts(STEP_MODEL, &[0xff, 0xff, 0x07, 0x12, 0x80]).is_err());
 
         // Repeated top-level fields must not produce duplicate user/assistant/tool_result events.
@@ -561,13 +552,7 @@ mod tests {
         assert_eq!(stats.events_added, 1);
 
         let evs = store
-            .read_session(
-                "conv-in",
-                0,
-                Some(10),
-                crate::db::ReadOptions::capped(4096),
-                &[],
-            )
+            .read_session("conv-in", 0, Some(10), ReadOptions::capped(4096), &[])
             .unwrap()
             .events;
         let texts: Vec<_> = evs

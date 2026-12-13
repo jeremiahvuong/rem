@@ -11,7 +11,7 @@ use db::{open_existing_verified, open_or_init_verified};
 use project::ProjectContext;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Duration;
 use sync::sync_project_transcripts;
@@ -101,8 +101,7 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_sync(args: &[String]) -> Result<(), String> {
-    let dir = args.first().map(PathBuf::from);
-    let mut ctx = ProjectContext::resolve(dir.as_deref())?;
+    let mut ctx = ProjectContext::resolve(args.first().map(Path::new))?;
     let mut store = open_existing_verified(&ctx)?;
     let stats = sync_project_transcripts(&mut store, &mut ctx)?;
     println!(
@@ -163,8 +162,7 @@ fn cmd_remote(args: &[String]) -> Result<(), String> {
 
 fn cmd_search(args: &[String]) -> Result<(), String> {
     let query = args.first().ok_or("usage: rem search <query> [dir]")?;
-    let dir = args.get(1).map(PathBuf::from);
-    let mut ctx = ProjectContext::resolve(dir.as_deref())?;
+    let mut ctx = ProjectContext::resolve(args.get(1).map(Path::new))?;
     let mut store = open_existing_verified(&ctx)?;
     let _ = sync_project_transcripts(&mut store, &mut ctx);
     let hits = store.search(query, None, None, None, None, None, 15)?;
@@ -176,8 +174,7 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_status(args: &[String]) -> Result<(), String> {
-    let dir = args.first().map(PathBuf::from);
-    let ctx = ProjectContext::resolve(dir.as_deref())?;
+    let ctx = ProjectContext::resolve(args.first().map(Path::new))?;
     if !ctx.db_path.exists() {
         println!("initialized  : false");
         println!("project_root : {}", ctx.canonical_root.display());

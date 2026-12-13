@@ -176,7 +176,7 @@ impl TrackedRemote {
         if !pull && !push {
             return;
         }
-        let Some(remote) = remote::Remote::configured(ctx, BG_NET_TIMEOUT) else {
+        let Some(url) = remote::target() else {
             self.store = None;
             self.last_pull = Some(Instant::now());
             return;
@@ -193,18 +193,40 @@ impl TrackedRemote {
         };
         #[cfg(not(unix))]
         let identity = meta.created().ok();
-        if identity.is_none()
-            || self
+        let reuse = identity.is_some()
+            && self
                 .store
                 .as_ref()
-                .is_none_or(|(stamp, _)| *stamp != identity)
-        {
+                .is_some_and(|(stamp, _)| *stamp == identity);
+        let scanned = reuse && !pull;
+        if scanned {
+            let store = &mut self.store.as_mut().unwrap().1;
+            match sync_project_transcripts(store, ctx)
+                .and_then(|_| remote::has_pending_push(store, &ctx.db_path, &url))
+            {
+                Ok(false) => {
+                    self.failures = 0;
+                    return;
+                }
+                Err(_) => return self.backoff(),
+                Ok(true) => {}
+            }
+        }
+        let Some(remote) = remote::Remote::configured(ctx, BG_NET_TIMEOUT) else {
+            self.store = None;
+            self.last_pull = Some(Instant::now());
+            return;
+        };
+        if !reuse {
             self.store = open_existing_verified(ctx).ok().map(|s| (identity, s));
         }
         let Some((_, store)) = &mut self.store else {
             return;
         };
-        match sync_project_transcripts(store, ctx).and_then(|_| remote.sync(store, pull)) {
+        if !scanned && sync_project_transcripts(store, ctx).is_err() {
+            return self.backoff();
+        }
+        match remote.sync(store, pull) {
             Ok(stats) if stats.busy => {
                 self.retry_at = Some(Instant::now() + Duration::from_millis(500));
             }
@@ -214,12 +236,14 @@ impl TrackedRemote {
                     self.last_pull = Some(Instant::now());
                 }
             }
-            Err(_) => {
-                let secs = (30u64 << self.failures.min(4)).min(300);
-                self.failures = self.failures.saturating_add(1);
-                self.retry_at = Some(Instant::now() + Duration::from_secs(secs));
-            }
+            Err(_) => self.backoff(),
         }
+    }
+
+    fn backoff(&mut self) {
+        let secs = (30u64 << self.failures.min(4)).min(300);
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = Some(Instant::now() + Duration::from_secs(secs));
     }
 }
 
@@ -895,6 +919,51 @@ fn dispatch_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_tick_and_shutdown_skip_git_and_lock() {
+        use crate::project::tests::{git, temp_dir};
+        use std::{env, fs, process::Command};
+        let Some(root) = env::var_os("REM_TEST_WORKER") else {
+            let root = temp_dir("idle-worker");
+            let status = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "mcp::tests::idle_tick_and_shutdown_skip_git_and_lock",
+                ])
+                .env("REM_TEST_WORKER", &root)
+                .env("HOME", &root)
+                .env("T3CODE_HOME", root.join("t3"))
+                .env("REM_REMOTE", root.join("memory.git"))
+                .env("REM_DATA_DIR", root.join("data"))
+                .env_remove("REM_DB_PATH")
+                .env("GIT_TRACE2_EVENT", root.join("trace"))
+                .status()
+                .unwrap();
+            fs::remove_dir_all(root).unwrap();
+            assert!(status.success());
+            return;
+        };
+        let root = PathBuf::from(root);
+        let repo = root.join("project");
+        git(&root.join("memory.git"), &["init", "--bare", "-q"]);
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["remote", "add", "origin", "git@host:org/app"]);
+        let mut ctx = ProjectContext::resolve(Some(&repo)).unwrap();
+        drop(Store::open(&ctx.db_path).unwrap());
+        let mut worker = TrackedRemote::default();
+        worker.run(&mut ctx, true, false);
+        assert!(worker.store.is_some() && worker.failures == 0);
+        let trace = root.join("trace");
+        assert!(trace.metadata().unwrap().len() > 0);
+        fs::write(&trace, "").unwrap();
+        let lock = fs::File::open(ctx.db_path.with_extension("sync.lock")).unwrap();
+        lock.lock().unwrap();
+        worker.run(&mut ctx, true, false);
+        worker.run(&mut ctx, false, true);
+        assert!(worker.retry_at.is_none());
+        assert_eq!(trace.metadata().unwrap().len(), 0);
+    }
 
     #[test]
     fn codex_metadata_identifies_each_caller_on_a_shared_server() {

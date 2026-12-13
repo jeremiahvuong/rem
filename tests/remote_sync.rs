@@ -371,6 +371,12 @@ fn git_rewrites_cannot_publish_to_a_project_remote() {
             .output()
             .unwrap()
     };
+    // The remote's worktrees and their Git directories share one set of refs.
+    git(&[
+        "-C", "code.git", "worktree", "add", "-q", "--orphan", "-b", "topic", "../topic",
+    ]);
+    let topic = dir.join("topic");
+    let admin = format!("file://{}/worktrees/topic", code.display());
     let code_url = code.to_str().unwrap();
     for (origin, target) in [
         ("short:code.git", code_url),
@@ -378,6 +384,10 @@ fn git_rewrites_cannot_publish_to_a_project_remote() {
         (code_url, "short:code.git"),
         (code_url, "publish:code.git"),
         (code_url, "short:code"),
+        (code_url, topic.to_str().unwrap()),
+        (topic.to_str().unwrap(), code_url),
+        (code_url, admin.as_str()),
+        (admin.as_str(), code_url),
     ] {
         git(&["remote", "set-url", "origin", origin]);
         let out = sync(target);
@@ -393,6 +403,14 @@ fn git_rewrites_cannot_publish_to_a_project_remote() {
     git(&[
         "worktree", "add", "-q", "--orphan", "-b", "linked", "linked",
     ]);
+    for checkout in [&dir, &dir.join("linked")] {
+        let out = sync(checkout.to_str().unwrap());
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("project's own remote"),
+            "{checkout:?}: {out:?}"
+        );
+    }
     let rewrite = format!("url.{}/.pushInsteadOf", dir.display());
     for (key, value) in [("remote.publish.url", code_url), (&rewrite, "team:")] {
         git(&["-C", "linked", "config", "--worktree", key, value]);

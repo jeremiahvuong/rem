@@ -179,7 +179,7 @@ impl ProjectRemotes {
     /// remote lets Git apply both insteadOf and pushInsteadOf without saving
     /// the URL or making a network request.
     pub fn check_destination(&self, cache: &Path, target: &str) -> Result<(), String> {
-        const SAME: &str = "Choose a separate private Git repository for memory sync. This target is the project's own remote.";
+        const SAME: &str = "Choose a separate private Git repository for memory sync. This target is the project's own remote or checkout.";
         const UNKNOWN: &str = "Could not verify Git sync destination";
         if self.contains(target) {
             return Err(SAME.into());
@@ -604,7 +604,7 @@ fn read_remotes(repo: &GitRepo) -> Option<ProjectRemotes> {
             _ => main = root,
         }
     }
-    let mut urls = Vec::new();
+    let mut urls = vec![format!("file://{}", repo.common_dir.display())];
     let mut key = None;
     for (dir, root) in std::iter::once((repo.common_dir.clone(), main)).chain(linked) {
         let git = |args: &[&str]| {
@@ -736,9 +736,10 @@ fn normalize_git_url(raw: &str, root: &Path) -> String {
         };
         // Git tries a .git suffix when the exact path isn't a repository.
         // Two existing bare repositories named app and app.git are distinct.
+        // Linked checkouts publish to the same refs as their common directory.
         let local = |p: &Path| match repo_at(p) {
-            RepoAt::Checkout(dir) => Some(dir),
-            RepoAt::Admin => fs::canonicalize(p).ok(),
+            RepoAt::Checkout(dir) => common_dir(&dir),
+            RepoAt::Admin => common_dir(&fs::canonicalize(p).ok()?),
             _ => None,
         };
         let dir = local(&path)

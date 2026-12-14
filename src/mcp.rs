@@ -57,62 +57,21 @@ const MAX_PROJECTS: usize = 8;
 struct Cached<T> {
     path: PathBuf,
     identity: Option<DbIdentity>,
-    wal: Option<DbIdentity>,
-    is_override: bool,
     value: T,
 }
 
-fn wal_path(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push("-wal");
-    name.into()
-}
-
-impl<T> Cached<T> {
-    fn new(ctx: &ProjectContext, identity: Option<DbIdentity>, value: T) -> Self {
-        Self {
-            path: ctx.db_path.clone(),
-            identity,
-            wal: db_identity(&wal_path(&ctx.db_path)),
-            is_override: ctx.db_is_override,
-            value,
-        }
-    }
-
-    fn reusable(&self, ctx: &ProjectContext, identity: Option<DbIdentity>) -> Result<bool, String> {
-        if identity.is_some() && self.identity == identity {
-            return Ok(self.is_override == ctx.db_is_override);
-        }
-        // Reopening just the main file can replay the old WAL into its replacement.
-        if identity.is_some() && self.wal.is_some() {
-            let wal = wal_path(&self.path);
-            if db_identity(&wal) == self.wal && wal.metadata().is_ok_and(|m| m.len() > 0) {
-                return Err(format!(
-                    "{} was replaced with its old WAL still present",
-                    self.path.display()
-                ));
-            }
-        }
-        Ok(false)
-    }
-}
-
-fn cached<'a, T, U>(
+fn cached<'a, T>(
     entries: &'a mut Vec<Cached<T>>,
-    other: &[Cached<U>],
     ctx: &ProjectContext,
     open: impl FnOnce(&ProjectContext) -> Result<T, String>,
 ) -> Result<&'a mut T, String> {
     let identity = db_identity(&ctx.db_path);
     let index = entries.iter().position(|e| e.path == ctx.db_path);
     if let Some(i) = index {
-        if entries[i].reusable(ctx, identity)? {
+        if identity.is_some() && entries[i].identity == identity {
             entries[i..].rotate_left(1);
             return Ok(&mut entries.last_mut().unwrap().value);
         }
-    }
-    if let Some(entry) = other.iter().find(|e| e.path == ctx.db_path) {
-        entry.reusable(ctx, identity)?;
     }
     let value = open(ctx)?;
     if let Some(i) = index {
@@ -120,7 +79,11 @@ fn cached<'a, T, U>(
     } else if entries.len() == MAX_PROJECTS {
         entries.remove(0);
     }
-    entries.push(Cached::new(ctx, identity, value));
+    entries.push(Cached {
+        path: ctx.db_path.clone(),
+        identity,
+        value,
+    });
     Ok(&mut entries.last_mut().unwrap().value)
 }
 
@@ -166,7 +129,7 @@ impl McpServer {
         ctx: &mut ProjectContext,
         sync_mode: SyncMode,
     ) -> Result<&mut Store, String> {
-        let (store, last_sync) = cached(&mut self.writers, &self.readers, ctx, |ctx| {
+        let (store, last_sync) = cached(&mut self.writers, ctx, |ctx| {
             Ok((open_existing_verified(ctx)?, None))
         })?;
         let should_sync = match sync_mode {
@@ -228,21 +191,20 @@ impl TrackedRemote {
             return;
         }
         let identity = db_identity(&ctx.db_path);
-        if let Some(entry) = &self.store {
-            match entry.reusable(ctx, identity) {
-                Ok(true) => {}
-                Ok(false) if identity.is_some() || ctx.db_path.is_file() => {
-                    *self = Self {
-                        pull: self.pull,
-                        push: self.push,
-                        ..Self::default()
-                    };
-                }
-                _ => {
-                    self.retry_at = None;
-                    return;
-                }
-            }
+        if self
+            .store
+            .as_ref()
+            .is_some_and(|entry| identity.is_none() || entry.identity != identity)
+        {
+            *self = Self {
+                pull: self.pull,
+                push: self.push,
+                ..Self::default()
+            };
+        }
+        if identity.is_none() && !ctx.db_path.is_file() {
+            self.retry_at = None;
+            return;
         }
         if self.retry_at.is_some_and(|until| until > Instant::now()) {
             return;
@@ -284,7 +246,11 @@ impl TrackedRemote {
             let Ok(store) = open_existing_verified(ctx) else {
                 return;
             };
-            self.store = Some(Cached::new(ctx, identity, store));
+            self.store = Some(Cached {
+                path: ctx.db_path.clone(),
+                identity,
+                value: store,
+            });
         }
         let store = &mut self.store.as_mut().unwrap().value;
         if !scanned && sync_project_transcripts(store, ctx).is_err() {
@@ -312,13 +278,13 @@ impl TrackedRemote {
 }
 
 struct RemoteWorker {
-    tx: mpsc::SyncSender<WorkerMsg>,
+    tx: mpsc::Sender<WorkerMsg>,
     done: mpsc::Receiver<()>,
 }
 
 impl RemoteWorker {
     fn start() -> Self {
-        let (tx, rx) = mpsc::sync_channel(64);
+        let (tx, rx) = mpsc::channel();
         let (finished, done) = mpsc::channel();
         thread::spawn(move || {
             run_remote_worker(rx);
@@ -332,7 +298,7 @@ impl Drop for RemoteWorker {
     fn drop(&mut self) {
         // One budget for queued work, any in-flight Git command and the final flush.
         let _ = remote::SHUTDOWN_DEADLINE.set(Instant::now() + BG_SHUTDOWN_TIMEOUT);
-        let _ = self.tx.try_send(None);
+        let _ = self.tx.send(None);
         let _ = self.done.recv_timeout(BG_SHUTDOWN_TIMEOUT);
     }
 }
@@ -355,8 +321,7 @@ fn run_remote_worker(rx: mpsc::Receiver<WorkerMsg>) {
         if matches!(msg, Err(RecvTimeoutError::Disconnected)) {
             return;
         }
-        // A batch fits in the cache, so every wake runs before it can be evicted.
-        for msg in msg.into_iter().chain(rx.try_iter()).take(MAX_PROJECTS) {
+        for msg in msg.into_iter().chain(rx.try_iter()) {
             let Some((ctx, action)) = msg else {
                 closing = true;
                 break;
@@ -371,7 +336,8 @@ fn run_remote_worker(rx: mpsc::Receiver<WorkerMsg>) {
                 Action::Push => task.push = true,
             }
             if tasks.len() == MAX_PROJECTS {
-                tasks.remove(0);
+                let victim = tasks.iter().position(|(_, t)| !t.push).unwrap_or(0);
+                tasks.remove(victim);
             }
             tasks.push((ctx, task));
         }
@@ -470,13 +436,13 @@ pub fn run_mcp_server() -> Result<(), String> {
                         .then(|| resolve_caller(&params))
                         .unwrap_or_default();
                     let payload = dispatch_tool(s, &mut ctx, name, &args, &caller)?;
-                    if name != "memory_query" && args.get("sync") != Some(&Value::Bool(false)) {
-                        let action = if name == "memory_append" {
-                            Action::Push
-                        } else {
-                            Action::Pull
-                        };
-                        s.wake(ctx, action);
+                    match name {
+                        "memory_query" => {}
+                        "memory_append" => s.wake(ctx, Action::Push),
+                        _ if args.get("sync") != Some(&Value::Bool(false)) => {
+                            s.wake(ctx, Action::Pull)
+                        }
+                        _ => {}
                     }
                     Ok(payload)
                 });
@@ -909,12 +875,7 @@ fn dispatch_tool(
                 .and_then(Value::as_str)
                 .ok_or("missing required argument: sql")?;
             let max_rows = args.get("max_rows").and_then(Value::as_u64).unwrap_or(100) as usize;
-            let conn = cached(
-                &mut server.readers,
-                &server.writers,
-                ctx,
-                open_read_only_verified,
-            )?;
+            let conn = cached(&mut server.readers, ctx, open_read_only_verified)?;
             let res = exec_read_only_query(conn, sql, max_rows)
                 .map_err(|e| format!("{e}. {SCHEMA_SUMMARY}"))?;
             let mut out = json!({"row_count": res.rows.len()});
@@ -1495,7 +1456,10 @@ mod tests {
                 wt.to_str().unwrap(),
             ],
         );
-        assert_eq!(server.target(&args).unwrap().db_path, server.launch.db_path);
+        let mut wt_ctx = server.target(&args).unwrap();
+        assert_eq!(wt_ctx.db_path, server.launch.db_path);
+        wt_ctx.refresh_git_head();
+        assert_eq!(wt_ctx.branch.as_deref(), Some("linked"));
         git(
             &repo,
             &["worktree", "remove", "--force", wt.to_str().unwrap()],
@@ -1504,6 +1468,21 @@ mod tests {
         assert_eq!(
             server.target(&args).unwrap().db_path,
             wt.join(".git/rem.db")
+        );
+
+        let plain = base.join("plain");
+        let sub = plain.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut plain_ctx = ProjectContext::resolve(Some(&plain)).unwrap();
+        plain_ctx.db_path = base.join("plain-override.db");
+        plain_ctx.db_is_override = true;
+        let mut plain_server = McpServer::new(plain_ctx);
+        assert_eq!(
+            plain_server
+                .target(&json!({"project_dir":sub}))
+                .unwrap()
+                .db_path,
+            plain_server.launch.db_path
         );
         std::fs::remove_dir_all(base).unwrap();
     }
@@ -1530,13 +1509,9 @@ mod tests {
         let mut replacement = project.server.launch.clone();
         replacement.db_path = path.with_extension("new");
         crate::db::open_or_init_verified(&replacement).unwrap();
+        let _ = fs::remove_file(project.dir.join("rem.db-wal"));
+        let _ = fs::remove_file(project.dir.join("rem.db-shm"));
         fs::rename(replacement.db_path, &path).unwrap();
-        assert!(project
-            .raw("memory_query", query.clone(), None)
-            .unwrap_err()
-            .contains("old WAL"));
-        fs::remove_file(wal_path(&path)).unwrap();
-        fs::remove_file(project.dir.join("rem.db-shm")).unwrap();
         assert_eq!(
             project.call("memory_query", query.clone())["rows"][0]["n"],
             0

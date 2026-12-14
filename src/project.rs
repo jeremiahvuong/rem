@@ -56,20 +56,22 @@ impl ProjectContext {
             })?;
         // Git environment variables describe the launch checkout only.
         let git = discover_on_disk(&base);
-        let same = match (&self.git, &git) {
-            (Some(a), Some(b)) => a.common_dir == b.common_dir,
-            (None, None) => self.canonical_root == base,
-            // An explicitly configured worktree can lack a .git marker.
-            (Some(_), None) => {
-                self.refresh_worktrees();
-                self.owns(&base)
+        match (&self.git, git) {
+            (Some(a), Some(b)) if a.common_dir == b.common_dir => {
+                let mut target = self.clone();
+                target.git = Some(b);
+                Ok(target)
             }
-            _ => false,
-        };
-        if same {
-            return Ok(self.clone());
+            (_, None) => {
+                self.refresh_worktrees();
+                if self.owns(&base) {
+                    Ok(self.clone())
+                } else {
+                    Self::from_parts(base, None, None)
+                }
+            }
+            (_, git) => Self::from_parts(base, git, None),
         }
-        Self::from_parts(base, git, None)
     }
 
     fn from_parts(

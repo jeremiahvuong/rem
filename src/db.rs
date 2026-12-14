@@ -304,7 +304,7 @@ pub struct DbStats {
 macro_rules! parent_and_origin {
     () => {
         " LEFT JOIN sessions p ON p.session_id = substr(s.session_id, 1, NULLIF(instr(s.session_id, ':subagent:'), 0) - 1)
-             AND s.session_id GLOB '*:subagent:*' AND p.machine_id IS s.machine_id
+             AND p.machine_id IS s.machine_id
              AND instr(s.session_id, ':peer:') = 0 AND instr(s.session_id, ':local:') = 0
           LEFT JOIN adopted_threads a ON a.thread_id = COALESCE(s.thread_id, p.thread_id) "
     };
@@ -331,31 +331,56 @@ macro_rules! fts_matches {
 
 const HAS_MATCH: &str = concat!("SELECT EXISTS(SELECT 1", fts_matches!(), ")");
 
-// Rank from the index alone. Drive the second MATCH by the winning rowids so
-// snippet() and the session joins only touch the limited page.
-const SEARCH: &str = concat!(
-    "WITH top AS MATERIALIZED (
-        SELECT e.id, e.ts, bm25(events_fts, 1.0, 1.5) * CASE
-            WHEN e.role IN ('decision', 'handoff', 'note') THEN 3.0
-            WHEN e.role IN ('user', 'assistant') THEN 1.3
-            ELSE 0.65 END AS score",
-    fts_matches!(),
-    "AND (?6 IS NULL OR e.session_id IN (
-        SELECT s.session_id FROM sessions s",
-    parent_and_origin!(),
-    "WHERE s.branch = ?6 AND a.origin_root IS NULL
-    ))
-    ORDER BY score, e.ts DESC, e.id DESC LIMIT ?7
-    )
-    SELECT e.session_id, s.thread_id, e.seq, e.ts, s.agent, s.branch, e.role, e.tool_name, e.files_touched,
-           snippet(events_fts, 0, '[', ']', '...', 28), top.score, a.origin_root, COALESCE(s.title, p.title)
-    FROM top CROSS JOIN events_fts ON events_fts.rowid = top.id
-    JOIN events e ON e.id = top.id
-    JOIN sessions s ON s.session_id = e.session_id",
-    parent_and_origin!(),
-    "WHERE events_fts MATCH ?1
-    ORDER BY top.score, top.ts DESC, top.id DESC"
+macro_rules! ranked_search {
+    ($top:literal, $snippet:literal, $join:literal) => {
+        concat!(
+            $top,
+            " bm25(events_fts, 1.0, 1.5) * CASE
+                WHEN e.role IN ('decision', 'handoff', 'note') THEN 3.0
+                WHEN e.role IN ('user', 'assistant') THEN 1.3
+                ELSE 0.65 END AS score",
+            fts_matches!(),
+            "AND (?6 IS NULL OR e.session_id IN (
+                SELECT s.session_id FROM sessions s",
+            parent_and_origin!(),
+            "WHERE s.branch = ?6 AND a.origin_root IS NULL
+            ))
+            ORDER BY score, e.ts DESC, e.id DESC LIMIT ?7
+            )
+            SELECT e.session_id, s.thread_id, e.seq, e.ts, s.agent, s.branch, e.role, e.tool_name, e.files_touched, ",
+            $snippet,
+            ", top.score, a.origin_root, COALESCE(s.title, p.title) FROM top ",
+            $join,
+            " JOIN events e ON e.id = top.id
+              JOIN sessions s ON s.session_id = e.session_id",
+            parent_and_origin!(),
+            "ORDER BY top.score, e.ts DESC, top.id DESC"
+        )
+    };
+}
+
+// Rank from the index alone, then fetch snippets by winning rowid.
+const SEARCH: &str = ranked_search!(
+    "WITH top AS MATERIALIZED (SELECT e.id,",
+    "snippet(events_fts, 0, '[', ']', '...', 28)",
+    "CROSS JOIN events_fts ON events_fts.rowid = top.id AND events_fts MATCH ?1"
 );
+
+// A second MATCH would re-expand the prefix vocabulary for every winner.
+// Let SQLite run top as a coroutine so LIMIT can reject rows before snippet().
+const PREFIX_SEARCH: &str = ranked_search!(
+    "WITH top AS (SELECT e.id, snippet(events_fts, 0, '[', ']', '...', 28) AS snip,",
+    "top.snip",
+    ""
+);
+
+fn search_sql(query: &str) -> &'static str {
+    if query.split('"').step_by(2).any(|s| s.contains('*')) {
+        PREFIX_SEARCH
+    } else {
+        SEARCH
+    }
+}
 
 const READ_THREAD: &str = "SELECT e.id, e.session_id, e.seq, e.ts
     FROM events e
@@ -488,6 +513,7 @@ impl Store {
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
+                CREATE INDEX IF NOT EXISTS idx_events_role ON events(role);
                 CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at DESC);
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
@@ -601,6 +627,7 @@ impl Store {
         let args = "substr(content, length('call_mcp_tool:') + 1)";
         let prefix = r#"replace(replace(replace(replace(substr(content, 1, 160),
                             '\', ''), '"', ''), ' ', ''), char(10), '')"#;
+        // Changing this expression requires a schema bump, dropping idx_events_rank and recreating is_echo.
         let echo = format!(
             "INTEGER GENERATED ALWAYS AS (CASE role
                 WHEN 'tool_call' THEN CASE WHEN tool_name = 'call_mcp_tool' THEN
@@ -662,7 +689,6 @@ impl Store {
         }
         tx.execute_batch(&format!(
             "DROP INDEX IF EXISTS idx_events_session_seq;
-             DROP INDEX IF EXISTS idx_events_role;
              CREATE INDEX IF NOT EXISTS idx_events_rank ON events(id, role, ts, session_id, is_echo, files_touched);
              CREATE INDEX IF NOT EXISTS idx_events_thread ON events(session_id, ts, seq, role);
              CREATE INDEX IF NOT EXISTS idx_sessions_thread ON sessions(thread_id);
@@ -1122,11 +1148,8 @@ impl Store {
     ) -> Result<Vec<SearchHit>, String> {
         let limit = limit.clamp(1, 100);
         let file = file.map(|f| format!("%{f}%"));
-        let mut stmt = self
-            .conn
-            .prepare_cached(SEARCH)
-            .map_err(|e| format!("search prepare failed: {e}"))?;
         run_fts_query(query, Vec::is_empty, |q| {
+            let mut stmt = self.conn.prepare_cached(search_sql(q))?;
             let rows = stmt.query_map(
                 params![q, role, file, since_ms, exclude_session, branch, limit],
                 |r| {
@@ -1542,17 +1565,16 @@ fn run_fts_query<T: Default>(
     if query.trim().is_empty() {
         return Ok(T::default());
     }
-    let hits = run(query)
+    let mut result = run(query)
         .or_else(|_| run(&escape_fts_query(query, true)))
-        .or_else(|_| run(&escape_fts_query(query, false)))
-        .map_err(|e| format!("search query failed: {e}"))?;
+        .or_else(|_| run(&escape_fts_query(query, false)));
     // Retry implicit AND as OR only when the stricter query found nothing.
-    if empty(&hits) {
+    if result.as_ref().is_ok_and(empty) {
         if let Some(relaxed) = relaxed_or_query(query) {
-            return run(&relaxed).map_err(|e| format!("search query failed: {e}"));
+            result = run(&relaxed);
         }
     }
-    Ok(hits)
+    result.map_err(|e| format!("search query failed: {e}"))
 }
 
 fn escape_fts_query(raw: &str, keep_ops: bool) -> String {
@@ -1792,12 +1814,19 @@ mod tests {
     fn v8_upgrade_indexes_existing_echoes_and_preserves_parent_boundaries() {
         let store = Store::in_memory();
         let db = store.conn();
+        let check_role_index = || {
+            let plan: String = db.query_row(
+                "EXPLAIN QUERY PLAN SELECT * FROM events WHERE role = 'decision' ORDER BY ts DESC LIMIT 5",
+                [], |r| r.get(3),
+            ).unwrap();
+            assert!(plan.contains("idx_events_role (role=?)"), "{plan}");
+        };
+        check_role_index();
         db.execute_batch(
             r#"DROP INDEX idx_events_rank;
                DROP INDEX idx_events_thread;
                ALTER TABLE events DROP COLUMN is_echo;
                CREATE INDEX idx_events_session_seq ON events(session_id, seq);
-               CREATE INDEX idx_events_role ON events(role);
                INSERT INTO sessions(session_id, thread_id, agent, branch, started_at, updated_at, machine_id, title)
                VALUES ('s', 't', 'codex', 'main', 1, 1, NULL, 'parent'),
                       ('s:subagent:a', NULL, 'codex', 'main', 1, 1, NULL, NULL),
@@ -1812,9 +1841,13 @@ mod tests {
                    ('s:subagent:b', 0, 4, 'user', NULL, 'needle'),
                    ('s:subagent:c:peer:x', 0, 4, 'user', NULL, 'needle');"#,
         ).unwrap();
-        for _ in 0..2 {
+        for missing_index in [false, true] {
+            if missing_index {
+                db.execute_batch("DROP INDEX idx_events_role").unwrap();
+            }
             db.pragma_update(None, "user_version", 8).unwrap();
             store.init_schema().unwrap();
+            check_role_index();
             assert_eq!(
                 db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                     .unwrap(),
@@ -1824,7 +1857,7 @@ mod tests {
         assert_eq!(
             db.query_row(
                 "SELECT count(*) FROM pragma_index_list('events')
-                 WHERE name IN ('idx_events_session_seq', 'idx_events_role')",
+                 WHERE name = 'idx_events_session_seq'",
                 [],
                 |r| r.get::<_, i64>(0)
             )
@@ -1848,21 +1881,72 @@ mod tests {
     }
 
     #[test]
+    fn prefix_and_exact_search_return_the_same_filtered_page() {
+        let store = Store::in_memory();
+        store.conn().execute_batch(
+            "INSERT INTO sessions(session_id, agent, branch, started_at, updated_at, title) VALUES
+                ('', 'codex', 'main', 1, 1, 'parent'),
+                (':subagent:a', 'codex', 'main', 1, 1, NULL),
+                ('plain', 'codex', 'main', 1, 1, NULL),
+                ('other', 'codex', 'dev', 1, 1, NULL);
+             INSERT INTO events(session_id, seq, ts, role, content, files_touched) VALUES
+                (':subagent:a', 0, 2, 'user', 'foobar', 'src/db.rs'),
+                ('plain', 0, 2, 'user', 'foobar', 'src/db.rs'),
+                ('plain', 1, 1, 'user', 'foobar', 'src/db.rs'),
+                ('plain', 2, 3, 'decision', 'foobar', 'src/db.rs'),
+                ('plain', 3, 3, 'user', 'foobar', 'other.rs'),
+                ('other', 0, 3, 'user', 'foobar', 'src/db.rs'),
+                ('', 0, 3, 'user', 'foobar', 'src/db.rs');",
+        ).unwrap();
+        let search = |q| {
+            store
+                .search(
+                    q,
+                    Some("main"),
+                    Some("user"),
+                    Some("db.rs"),
+                    Some(2),
+                    Some(""),
+                    10,
+                )
+                .unwrap()
+        };
+        let hits = search("foo*");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].session_id, "plain");
+        assert_eq!(hits[0].title, None);
+        assert_eq!(hits[1].title.as_deref(), Some("parent"));
+        assert_eq!(
+            serde_json::to_vec(&hits).unwrap(),
+            serde_json::to_vec(&search("foobar")).unwrap()
+        );
+    }
+
+    #[test]
     fn search_and_thread_plans_defer_event_bodies_until_after_ranking() {
         let store = Store::in_memory();
-        let plan = |sql| {
+        let explain = |mode: &str, sql: &str, column: usize| {
             store
                 .conn()
-                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .prepare(&format!("EXPLAIN {mode} {sql}"))
                 .unwrap()
                 .raw_query()
-                .mapped(|r| r.get::<_, String>(3))
+                .mapped(|r| r.get::<_, String>(column))
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap()
                 .join("\n")
         };
-        let search = plan(SEARCH);
-        for sql in [&search, &plan(HAS_MATCH)] {
+        let plan = |sql| explain("QUERY PLAN", sql, 3);
+        let search = plan(search_sql("foo"));
+        assert!(search.contains("MATERIALIZE top"), "{search}");
+        assert_eq!(search_sql(r#""foo*""#), SEARCH);
+        assert_eq!(search_sql(&escape_fts_query("foo*:", true)), SEARCH);
+        assert_eq!(search_sql(r#""a""b*" foo*"#), PREFIX_SEARCH);
+        let prefix = search_sql("foo*");
+        assert_eq!(explain("", prefix, 1).matches("VFilter").count(), 1);
+        let prefix = plan(prefix);
+        assert!(prefix.contains("CO-ROUTINE top"), "{prefix}");
+        for sql in [&search, &prefix, &plan(HAS_MATCH)] {
             assert!(sql.contains("idx_events_rank (id=?)"), "{sql}");
         }
         let (_, outer) = search.split_once("SCAN top").unwrap();

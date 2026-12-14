@@ -1051,23 +1051,25 @@ mod tests {
         assert!(self_only.get("hint").is_none());
 
         // The hint must follow the same escaping, relaxed OR and filters as search.
-        for args in [
-            json!({"query":"OOM: missing", "role":"decision"}),
-            json!({"query":"OOM", "role":"user"}),
-            json!({"query":"OOM", "file":"missing.rs"}),
-            json!({"query":"OOM", "since_hours":1}),
-            json!({"query":"OOM AND"}),
-            json!({"query":"echoed"}),
-            json!({"query":"echoed", "role":"tool_result"}),
+        for (args, expected) in [
+            (json!({"query":"OOM: missing", "role":"decision"}), true),
+            (json!({"query":"OOM", "role":"user"}), false),
+            (json!({"query":"OOM", "file":"missing.rs"}), false),
+            (json!({"query":"OOM", "since_hours":1}), false),
+            (json!({"query":"OOM AND"}), false),
+            (json!({"query":"echoed"}), false),
+            (json!({"query":"echoed", "role":"tool_result"}), true),
         ] {
             let hits = project.call("memory_search", args.clone());
             let mut filtered = args;
             filtered["branch"] = json!("main");
             let miss = project.call("memory_search", filtered);
             assert_eq!(
-                miss.get("hint").is_some(),
-                !hits["hits"].as_array().unwrap().is_empty()
+                !hits["hits"].as_array().unwrap().is_empty(),
+                expected,
+                "{hits}"
             );
+            assert_eq!(miss.get("hint").is_some(), expected, "{miss}");
         }
 
         // Thread offsets apply after filtering, so 0..=0 finds the decision.

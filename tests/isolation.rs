@@ -173,6 +173,64 @@ fn mcp_routes_by_project_and_keeps_overrides_bound() {
     let query = mcp(&mut shared(&b), "memory_query", json!({"sql":"SELECT 1"}));
     assert_eq!(query["isError"], true);
     run(shared(&a).arg("sync"));
+
+    // Markerless GIT_WORK_TREE inside another repo stays on the launch override.
+    let markerless = b.join("markerless");
+    fs::create_dir(&markerless).unwrap();
+    assert_eq!(
+        payload(list(
+            shared(&a)
+                .env("GIT_DIR", a.join(".git"))
+                .env("GIT_WORK_TREE", &markerless),
+            &markerless
+        ))["db_path"],
+        json!(db)
+    );
+
+    // Non-git parents route initialized children to their own DBs, keeping plain subdirs local.
+    let plain = home.join("plain");
+    let plain_sub = plain.join("sub");
+    let plain_child = plain.join("child");
+    fs::create_dir_all(&plain_sub).unwrap();
+    fs::create_dir_all(&plain_child).unwrap();
+    run(rem(&home, &plain).arg("init"));
+    run(rem(&home, &plain_child).arg("init"));
+    let plain_db = payload(list(&mut rem(&home, &plain), &plain_sub))["db_path"].clone();
+    let child_db = payload(list(&mut rem(&home, &plain), &plain_child))["db_path"].clone();
+    assert_ne!(plain_db, child_db);
+    assert_eq!(
+        payload(list(&mut rem(&home, &plain), &plain))["db_path"],
+        plain_db
+    );
+
+    // Caching a routed default DB must not bypass REM_DB_PATH owner checks in the same process.
+    let mut child_proc = rem(&home, &a)
+        .env("REM_DB_PATH", child_db.as_str().unwrap())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child_proc.stdin.take().unwrap();
+    for (id, args) in [
+        (1, json!({"project_dir":plain_child,"content":"child note"})),
+        (2, json!({"content":"foreign override leak"})),
+    ] {
+        let req = json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                         "params":{"name":"memory_append","arguments":args}});
+        writeln!(stdin, "{req}").unwrap();
+    }
+    drop(stdin);
+    let out = child_proc.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_ne!(lines[0]["result"]["isError"], true, "{lines:?}");
+    assert_eq!(lines[1]["result"]["isError"], true, "{lines:?}");
+
     fs::remove_dir_all(home).unwrap();
 }
 

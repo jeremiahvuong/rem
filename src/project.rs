@@ -56,22 +56,35 @@ impl ProjectContext {
             })?;
         // Git environment variables describe the launch checkout only.
         let git = discover_on_disk(&base);
-        match (&self.git, git) {
-            (Some(a), Some(b)) if a.common_dir == b.common_dir => {
+        if let (Some(a), Some(b)) = (&self.git, &git) {
+            if a.common_dir == b.common_dir {
                 let mut target = self.clone();
-                target.git = Some(b);
-                Ok(target)
+                target.git = Some(GitRepo {
+                    git_dir: b.git_dir.clone(),
+                    ..a.clone()
+                });
+                return Ok(target);
             }
-            (_, None) => {
+        }
+        if self.git.is_some() {
+            self.refresh_worktrees();
+            if self.owns(&base) {
+                return Ok(self.clone());
+            }
+        } else if git.is_none() {
+            if base == self.canonical_root {
+                return Ok(self.clone());
+            }
+            let child = Self::from_parts(base.clone(), None, None)?;
+            if !child.db_path.exists() {
                 self.refresh_worktrees();
                 if self.owns(&base) {
-                    Ok(self.clone())
-                } else {
-                    Self::from_parts(base, None, None)
+                    return Ok(self.clone());
                 }
             }
-            (_, git) => Self::from_parts(base, git, None),
+            return Ok(child);
         }
+        Self::from_parts(base, git, None)
     }
 
     fn from_parts(

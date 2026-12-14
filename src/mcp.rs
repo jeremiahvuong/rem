@@ -57,6 +57,7 @@ const MAX_PROJECTS: usize = 8;
 struct Cached<T> {
     path: PathBuf,
     identity: Option<DbIdentity>,
+    is_override: bool,
     value: T,
 }
 
@@ -66,7 +67,9 @@ fn cached<'a, T>(
     open: impl FnOnce(&ProjectContext) -> Result<T, String>,
 ) -> Result<&'a mut T, String> {
     let identity = db_identity(&ctx.db_path);
-    let index = entries.iter().position(|e| e.path == ctx.db_path);
+    let index = entries
+        .iter()
+        .position(|e| e.path == ctx.db_path && e.is_override == ctx.db_is_override);
     if let Some(i) = index {
         if identity.is_some() && entries[i].identity == identity {
             entries[i..].rotate_left(1);
@@ -82,6 +85,7 @@ fn cached<'a, T>(
     entries.push(Cached {
         path: ctx.db_path.clone(),
         identity,
+        is_override: ctx.db_is_override,
         value,
     });
     Ok(&mut entries.last_mut().unwrap().value)
@@ -177,7 +181,7 @@ fn db_identity(path: &Path) -> Option<DbIdentity> {
 
 #[derive(Default)]
 struct TrackedRemote {
-    store: Option<Cached<Store>>,
+    store: Option<(Option<DbIdentity>, Store)>,
     last_pull: Option<Instant>,
     retry_at: Option<Instant>,
     failures: u32,
@@ -194,7 +198,7 @@ impl TrackedRemote {
         if self
             .store
             .as_ref()
-            .is_some_and(|entry| identity.is_none() || entry.identity != identity)
+            .is_some_and(|(stamp, _)| identity.is_none() || *stamp != identity)
         {
             *self = Self {
                 pull: self.pull,
@@ -225,7 +229,7 @@ impl TrackedRemote {
         };
         let scanned = self.store.is_some() && !pull;
         if scanned {
-            let store = &mut self.store.as_mut().unwrap().value;
+            let store = &mut self.store.as_mut().unwrap().1;
             match sync_project_transcripts(store, ctx)
                 .and_then(|_| remote::has_pending_push(store, &ctx.db_path, &url))
             {
@@ -246,13 +250,9 @@ impl TrackedRemote {
             let Ok(store) = open_existing_verified(ctx) else {
                 return;
             };
-            self.store = Some(Cached {
-                path: ctx.db_path.clone(),
-                identity,
-                value: store,
-            });
+            self.store = Some((identity, store));
         }
-        let store = &mut self.store.as_mut().unwrap().value;
+        let store = &mut self.store.as_mut().unwrap().1;
         if !scanned && sync_project_transcripts(store, ctx).is_err() {
             return self.backoff();
         }
@@ -335,10 +335,6 @@ fn run_remote_worker(rx: mpsc::Receiver<WorkerMsg>) {
                 Action::Pull => task.pull = true,
                 Action::Push => task.push = true,
             }
-            if tasks.len() == MAX_PROJECTS {
-                let victim = tasks.iter().position(|(_, t)| !t.push).unwrap_or(0);
-                tasks.remove(victim);
-            }
             tasks.push((ctx, task));
         }
         let tick = Instant::now() >= next_tick;
@@ -350,6 +346,14 @@ fn run_remote_worker(rx: mpsc::Receiver<WorkerMsg>) {
                 return;
             }
             task.run(ctx, tick, closing);
+        }
+        while tasks.len() > MAX_PROJECTS {
+            let victim = tasks
+                .iter()
+                .position(|(_, t)| !t.push && !t.pull && t.retry_at.is_none())
+                .or_else(|| tasks.iter().position(|(_, t)| !t.push))
+                .unwrap_or(0);
+            tasks.remove(victim);
         }
     }
 }

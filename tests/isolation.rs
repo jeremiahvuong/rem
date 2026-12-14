@@ -52,7 +52,7 @@ fn mcp(cmd: &mut Command, name: &str, args: Value) -> Value {
 }
 
 #[test]
-fn launch_directory_and_overrides_pin_cli_and_mcp_to_one_project() {
+fn mcp_routes_by_project_and_keeps_overrides_bound() {
     let home = home("scope");
     let a = home.join("a");
     let b = home.join("b");
@@ -68,16 +68,29 @@ fn launch_directory_and_overrides_pin_cli_and_mcp_to_one_project() {
             json!({"project_dir":dir,"sync":false}),
         )
     };
-    assert_eq!(list(&mut rem(&home, &a), &b)["isError"], true);
+    let payload = |result: Value| -> Value {
+        assert_ne!(result["isError"], true, "{result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let b_db = b.join(".git/rem.db");
+    assert_eq!(
+        payload(list(&mut rem(&home, &home), Path::new("b")))["db_path"],
+        json!(b_db)
+    );
     let pinned = || {
         let mut cmd = rem(&home, &b);
         cmd.env("REM_PROJECT_DIR", &a);
         cmd
     };
-    let ok = list(&mut pinned(), &a);
-    let data: Value = serde_json::from_str(ok["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(data["canonical_root"], json!(a));
-    assert_eq!(list(&mut pinned(), &b)["isError"], true);
+    assert_eq!(
+        payload(mcp(
+            &mut pinned(),
+            "memory_list_sessions",
+            json!({"sync":false})
+        ))["canonical_root"],
+        json!(a)
+    );
+    assert_eq!(payload(list(&mut pinned(), &b))["canonical_root"], json!(b));
 
     let db = home.join("shared.db");
     let shared = |cwd: &Path| {
@@ -89,6 +102,52 @@ fn launch_directory_and_overrides_pin_cli_and_mcp_to_one_project() {
     let default = a.join(".git/rem.db");
     fs::copy(&default, &db).unwrap();
     run(shared(&a).arg("sync"));
+    assert_eq!(payload(list(&mut shared(&a), &a))["db_path"], json!(db));
+
+    rollout(&home, &a, "froma");
+    rollout(&home, &b, "fromb");
+    let routed = |name, mut args: Value| {
+        args["project_dir"] = json!("../b");
+        payload(mcp(
+            shared(&a)
+                .env("GIT_DIR", a.join(".git"))
+                .env("GIT_WORK_TREE", &a),
+            name,
+            args,
+        ))
+    };
+    let hits = routed("memory_search", json!({"query":"fromb"}));
+    assert_eq!(hits["hits"][0]["session_id"], "fromb");
+    let note = routed("memory_append", json!({"content":"note for b"}));
+    assert_eq!(note["db_path"], json!(b_db));
+    let read = routed(
+        "memory_read",
+        json!({"session_id":note["session_id"],"sync":false}),
+    );
+    assert_eq!(read["events"][0]["content"], "note for b");
+    let query = routed(
+        "memory_query",
+        json!({"sql":"SELECT count(*) AS n FROM events"}),
+    );
+    assert_eq!(query["rows"][0]["n"], 2);
+    run(shared(&a).arg("sync"));
+    assert_eq!(events(&db), ["froma"]);
+    assert_eq!(events(&default), Vec::<String>::new());
+    assert_eq!(events(&b_db), ["fromb", "note for b"]);
+
+    let empty = home.join("empty");
+    run(Command::new("git").args(["init", "-q"]).arg(&empty));
+    let err = mcp(
+        &mut shared(&a),
+        "memory_append",
+        json!({"project_dir":empty,"content":"no"}),
+    );
+    assert!(err["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("rem is not initialized"));
+    assert!(!empty.join(".git/rem.db").exists());
+
     // Even a legacy DB with no owner row belongs to the Git directory containing it.
     Connection::open(&default)
         .unwrap()

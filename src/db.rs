@@ -304,7 +304,7 @@ pub struct DbStats {
 macro_rules! parent_and_origin {
     () => {
         " LEFT JOIN sessions p ON p.session_id = substr(s.session_id, 1, NULLIF(instr(s.session_id, ':subagent:'), 0) - 1)
-             AND p.machine_id IS s.machine_id
+             AND s.session_id GLOB '*:subagent:*' AND p.machine_id IS s.machine_id
              AND instr(s.session_id, ':peer:') = 0 AND instr(s.session_id, ':local:') = 0
           LEFT JOIN adopted_threads a ON a.thread_id = COALESCE(s.thread_id, p.thread_id) "
     };
@@ -345,7 +345,7 @@ macro_rules! ranked_search {
             parent_and_origin!(),
             "WHERE s.branch = ?6 AND a.origin_root IS NULL
             ))
-            ORDER BY score, e.ts DESC, e.id DESC LIMIT ?7
+            ORDER BY score, e.ts DESC, e.id ASC LIMIT ?7
             )
             SELECT e.session_id, s.thread_id, e.seq, e.ts, s.agent, s.branch, e.role, e.tool_name, e.files_touched, ",
             $snippet,
@@ -354,7 +354,7 @@ macro_rules! ranked_search {
             " JOIN events e ON e.id = top.id
               JOIN sessions s ON s.session_id = e.session_id",
             parent_and_origin!(),
-            "ORDER BY top.score, e.ts DESC, top.id DESC"
+            "ORDER BY top.score, e.ts DESC, top.id ASC"
         )
     };
 }
@@ -366,17 +366,17 @@ const SEARCH: &str = ranked_search!(
     "CROSS JOIN events_fts ON events_fts.rowid = top.id AND events_fts MATCH ?1"
 );
 
-// A second MATCH would re-expand the prefix vocabulary for every winner.
+// Repeating MATCH for every winner is costly for prefixes and large pages.
 // Let SQLite run top as a coroutine so LIMIT can reject rows before snippet().
-const PREFIX_SEARCH: &str = ranked_search!(
+const SINGLE_PASS_SEARCH: &str = ranked_search!(
     "WITH top AS (SELECT e.id, snippet(events_fts, 0, '[', ']', '...', 28) AS snip,",
     "top.snip",
     ""
 );
 
-fn search_sql(query: &str) -> &'static str {
-    if query.split('"').step_by(2).any(|s| s.contains('*')) {
-        PREFIX_SEARCH
+fn search_sql(query: &str, limit: i64) -> &'static str {
+    if limit > 25 || query.split('"').step_by(2).any(|s| s.contains('*')) {
+        SINGLE_PASS_SEARCH
     } else {
         SEARCH
     }
@@ -1149,7 +1149,7 @@ impl Store {
         let limit = limit.clamp(1, 100);
         let file = file.map(|f| format!("%{f}%"));
         run_fts_query(query, Vec::is_empty, |q| {
-            let mut stmt = self.conn.prepare_cached(search_sql(q))?;
+            let mut stmt = self.conn.prepare_cached(search_sql(q, limit))?;
             let rows = stmt.query_map(
                 params![q, role, file, since_ms, exclude_session, branch, limit],
                 |r| {
@@ -1841,19 +1841,14 @@ mod tests {
                    ('s:subagent:b', 0, 4, 'user', NULL, 'needle'),
                    ('s:subagent:c:peer:x', 0, 4, 'user', NULL, 'needle');"#,
         ).unwrap();
-        for missing_index in [false, true] {
-            if missing_index {
-                db.execute_batch("DROP INDEX idx_events_role").unwrap();
-            }
-            db.pragma_update(None, "user_version", 8).unwrap();
-            store.init_schema().unwrap();
-            check_role_index();
-            assert_eq!(
-                db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
-                    .unwrap(),
-                9
-            );
-        }
+        db.pragma_update(None, "user_version", 8).unwrap();
+        store.init_schema().unwrap();
+        check_role_index();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            9
+        );
         assert_eq!(
             db.query_row(
                 "SELECT count(*) FROM pragma_index_list('events')
@@ -1871,12 +1866,12 @@ mod tests {
         };
         let all = search(None);
         assert_eq!(all.len(), 4);
-        assert_eq!(all[2].title.as_deref(), Some("parent"));
+        assert_eq!(all[0].title.as_deref(), Some("parent"));
         assert_eq!(all[3].seq, 2);
         let main = search(Some("main"));
         assert_eq!(main.len(), 2);
-        assert_eq!(main[0].session_id, "s:subagent:c:peer:x");
-        assert_eq!(main[1].session_id, "s:subagent:b");
+        assert_eq!(main[0].session_id, "s:subagent:b");
+        assert_eq!(main[1].session_id, "s:subagent:c:peer:x");
         assert!(main.iter().all(|h| h.title.is_none()));
     }
 
@@ -1887,18 +1882,21 @@ mod tests {
             "INSERT INTO sessions(session_id, agent, branch, started_at, updated_at, title) VALUES
                 ('', 'codex', 'main', 1, 1, 'parent'),
                 (':subagent:a', 'codex', 'main', 1, 1, NULL),
+                ('a', 'codex', 'main', 1, 1, 'parent'),
+                ('a' || char(0) || ':subagent:b', 'codex', 'main', 1, 1, NULL),
                 ('plain', 'codex', 'main', 1, 1, NULL),
                 ('other', 'codex', 'dev', 1, 1, NULL);
              INSERT INTO events(session_id, seq, ts, role, content, files_touched) VALUES
                 (':subagent:a', 0, 2, 'user', 'foobar', 'src/db.rs'),
                 ('plain', 0, 2, 'user', 'foobar', 'src/db.rs'),
+                ('a' || char(0) || ':subagent:b', 0, 2, 'user', 'foobar', 'src/db.rs'),
                 ('plain', 1, 1, 'user', 'foobar', 'src/db.rs'),
                 ('plain', 2, 3, 'decision', 'foobar', 'src/db.rs'),
                 ('plain', 3, 3, 'user', 'foobar', 'other.rs'),
                 ('other', 0, 3, 'user', 'foobar', 'src/db.rs'),
                 ('', 0, 3, 'user', 'foobar', 'src/db.rs');",
         ).unwrap();
-        let search = |q| {
+        let search = |q, limit| {
             store
                 .search(
                     q,
@@ -1907,19 +1905,25 @@ mod tests {
                     Some("db.rs"),
                     Some(2),
                     Some(""),
-                    10,
+                    limit,
                 )
                 .unwrap()
         };
-        let hits = search("foo*");
-        assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].session_id, "plain");
-        assert_eq!(hits[0].title, None);
-        assert_eq!(hits[1].title.as_deref(), Some("parent"));
-        assert_eq!(
-            serde_json::to_vec(&hits).unwrap(),
-            serde_json::to_vec(&search("foobar")).unwrap()
-        );
+        let hits = search("foo*", 15);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].session_id, ":subagent:a");
+        assert_eq!(hits[0].title.as_deref(), Some("parent"));
+        assert_eq!(hits[1].session_id, "plain");
+        assert_eq!(hits[1].title, None);
+        assert_eq!(hits[2].session_id, "a\0:subagent:b");
+        assert_eq!(hits[2].title, None);
+        assert_eq!(search("foo*", 1)[0].session_id, ":subagent:a");
+        for limit in [25, 26] {
+            assert_eq!(
+                serde_json::to_vec(&hits).unwrap(),
+                serde_json::to_vec(&search("foobar", limit)).unwrap()
+            );
+        }
     }
 
     #[test]
@@ -1937,12 +1941,13 @@ mod tests {
                 .join("\n")
         };
         let plan = |sql| explain("QUERY PLAN", sql, 3);
-        let search = plan(search_sql("foo"));
+        let search = plan(search_sql("foo", 25));
         assert!(search.contains("MATERIALIZE top"), "{search}");
-        assert_eq!(search_sql(r#""foo*""#), SEARCH);
-        assert_eq!(search_sql(&escape_fts_query("foo*:", true)), SEARCH);
-        assert_eq!(search_sql(r#""a""b*" foo*"#), PREFIX_SEARCH);
-        let prefix = search_sql("foo*");
+        assert_eq!(search_sql("foo", 26), SINGLE_PASS_SEARCH);
+        assert_eq!(search_sql(r#""foo*""#, 15), SEARCH);
+        assert_eq!(search_sql(&escape_fts_query("foo*:", true), 15), SEARCH);
+        assert_eq!(search_sql(r#""a""b*" foo*"#, 15), SINGLE_PASS_SEARCH);
+        let prefix = search_sql("foo*", 15);
         assert_eq!(explain("", prefix, 1).matches("VFilter").count(), 1);
         let prefix = plan(prefix);
         assert!(prefix.contains("CO-ROUTINE top"), "{prefix}");

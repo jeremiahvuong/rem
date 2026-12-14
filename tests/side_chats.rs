@@ -238,7 +238,7 @@ fn v6_cursors_are_snapshotted_once() {
     drop(sync(&home, "sync"));
     drop(sync(&home, "sync"));
     assert_eq!(contents(&db), ["first"]);
-    assert_eq!(scalar("PRAGMA user_version"), 8);
+    assert_eq!(scalar("PRAGMA user_version"), 9);
     assert_eq!(
         scalar(
             "SELECT count(*) FROM remote_state WHERE replica_id='0123456789abcdef'
@@ -857,7 +857,7 @@ fn cold_append_preserves_cursor_layout_and_events() {
     let db = sync(&home, "init");
     let snapshot = |db: &Connection| {
         let number = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
-        assert_eq!(number("PRAGMA user_version"), 8);
+        assert_eq!(number("PRAGMA user_version"), 9);
         assert_eq!(
             number("SELECT count(*) FROM pragma_table_info('ingest_cursors')"),
             4

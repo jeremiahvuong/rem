@@ -2158,7 +2158,7 @@ mod tests {
         .unwrap();
         a.store = Store::open(&a.ctx.db_path).unwrap();
         let state = load_state(&a.store).unwrap();
-        assert_eq!(count(&a.store, "PRAGMA user_version"), 8);
+        assert_eq!(count(&a.store, "PRAGMA user_version"), 9);
         assert_eq!(state.last_error.as_deref(), Some("offline"));
         assert_eq!(state.published_oid, old.published_oid);
         assert_eq!((state.meta_gen, state.exported_meta_gen), (1, 0));

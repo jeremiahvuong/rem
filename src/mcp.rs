@@ -761,9 +761,7 @@ fn dispatch_tool(
             // Antigravity and adopted sessions have no local branch, so `branch` silently hides them.
             let branch_hid_matches = hits.is_empty()
                 && branch.is_some()
-                && !store
-                    .search(query, None, role, file, since_ms, caller, 1)?
-                    .is_empty();
+                && store.has_match(query, role, file, since_ms, caller)?;
             let mut out = json!({
                 "db_path": ctx.db_path,
                 "query": query,
@@ -1029,7 +1027,7 @@ mod tests {
         let store = project.store();
         store.seed_session("ag-1", Some("t-1"), "antigravity", 1000);
         for (seq, role, text) in [
-            (0, "tool_result", "raw tool output"),
+            (0, "tool_result", r#"{"end_seq":0,"content":"echoed"}"#),
             (1, "decision", "OOM fix uses streaming."),
         ] {
             store
@@ -1051,6 +1049,28 @@ mod tests {
         assert!(self_only["hits"].as_array().unwrap().is_empty());
         assert_eq!(self_only["excluded_session"], "ag-1");
         assert!(self_only.get("hint").is_none());
+
+        // The hint must follow the same escaping, relaxed OR and filters as search.
+        for (args, expected) in [
+            (json!({"query":"OOM: missing", "role":"decision"}), true),
+            (json!({"query":"OOM", "role":"user"}), false),
+            (json!({"query":"OOM", "file":"missing.rs"}), false),
+            (json!({"query":"OOM", "since_hours":1}), false),
+            (json!({"query":"OOM AND"}), false),
+            (json!({"query":"echoed"}), false),
+            (json!({"query":"echoed", "role":"tool_result"}), true),
+        ] {
+            let hits = project.call("memory_search", args.clone());
+            let mut filtered = args;
+            filtered["branch"] = json!("main");
+            let miss = project.call("memory_search", filtered);
+            assert_eq!(
+                !hits["hits"].as_array().unwrap().is_empty(),
+                expected,
+                "{hits}"
+            );
+            assert_eq!(miss.get("hint").is_some(), expected, "{miss}");
+        }
 
         // Thread offsets apply after filtering, so 0..=0 finds the decision.
         let read = project.call(
@@ -1340,6 +1360,8 @@ mod tests {
             .search("row_count", None, None, None, None, None, 10)
             .unwrap()
             .is_empty());
+        let events = project.call("memory_query", json!({"sql":"SELECT * FROM events"}));
+        assert_eq!(events["rows"][0]["is_echo"], 1);
 
         // SQLite echoes the entire computed invalid path. Keep the schema hint after clipping it.
         let sql = "SELECT json_extract('{}', replace(printf('%.*c', 100000, 'x'), 'x', '🦀'))";

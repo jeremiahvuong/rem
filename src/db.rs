@@ -22,7 +22,7 @@ pub const RESPONSE_BUDGET: usize = 256 * 1024;
 pub const RESPONSE_RESERVE: usize = 64;
 const DEFAULT_READ_EVENTS: i64 = 21;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 pub(crate) fn native_session_id(id: &str) -> &str {
     id.rsplit_once(":local:")
@@ -301,6 +301,95 @@ pub struct DbStats {
     pub cursors: i64,
 }
 
+macro_rules! parent_and_origin {
+    () => {
+        " LEFT JOIN sessions p ON p.session_id = substr(s.session_id, 1, NULLIF(instr(s.session_id, ':subagent:'), 0) - 1)
+             AND s.session_id GLOB '*:subagent:*' AND p.machine_id IS s.machine_id
+             AND instr(s.session_id, ':peer:') = 0 AND instr(s.session_id, ':local:') = 0
+          LEFT JOIN adopted_threads a ON a.thread_id = COALESCE(s.thread_id, p.thread_id) "
+    };
+}
+
+macro_rules! fts_matches {
+    () => {
+        " FROM events_fts
+          JOIN events e INDEXED BY idx_events_rank ON e.id = events_fts.rowid
+          WHERE events_fts MATCH ?1
+            AND (?2 IS NULL OR e.role = ?2)
+            AND (?2 IS NOT NULL OR NOT e.is_echo)
+            AND (?3 IS NULL OR COALESCE(e.files_touched, '') LIKE ?3)
+            AND (?4 IS NULL OR e.ts >= ?4)
+            AND (?5 IS NULL OR (e.session_id <> ?5 AND e.session_id NOT IN (
+                SELECT session_id FROM sessions
+                WHERE machine_id IS NULL
+                  AND session_id BETWEEN ?5 || ':local:00000000' AND ?5 || ':local:ffffffff'
+                  AND length(session_id) = length(?5) + length(':local:00000000')
+                  AND substr(session_id, -8) NOT GLOB '*[^0-9a-fA-F]*'
+            ))) "
+    };
+}
+
+const HAS_MATCH: &str = concat!("SELECT EXISTS(SELECT 1", fts_matches!(), ")");
+
+macro_rules! ranked_search {
+    ($top:literal, $snippet:literal, $join:literal) => {
+        concat!(
+            $top,
+            " bm25(events_fts, 1.0, 1.5) * CASE
+                WHEN e.role IN ('decision', 'handoff', 'note') THEN 3.0
+                WHEN e.role IN ('user', 'assistant') THEN 1.3
+                ELSE 0.65 END AS score",
+            fts_matches!(),
+            "AND (?6 IS NULL OR EXISTS (
+                SELECT 1 FROM sessions s",
+            parent_and_origin!(),
+            "WHERE s.session_id = e.session_id AND s.branch = ?6 AND a.origin_root IS NULL
+            ))
+            ORDER BY score, e.ts DESC, e.id ASC LIMIT ?7
+            )
+            SELECT e.session_id, s.thread_id, e.seq, e.ts, s.agent, s.branch, e.role, e.tool_name, e.files_touched, ",
+            $snippet,
+            ", top.score, a.origin_root, COALESCE(s.title, p.title) FROM top ",
+            $join,
+            " JOIN events e ON e.id = top.id
+              JOIN sessions s ON s.session_id = e.session_id",
+            parent_and_origin!(),
+            "ORDER BY top.score, e.ts DESC, top.id ASC"
+        )
+    };
+}
+
+// Rank from the index alone, then fetch snippets by winning rowid.
+const SEARCH: &str = ranked_search!(
+    "WITH top AS MATERIALIZED (SELECT e.id,",
+    "snippet(events_fts, 0, '[', ']', '...', 28)",
+    "CROSS JOIN events_fts ON events_fts.rowid = top.id AND events_fts MATCH ?1"
+);
+
+// Repeating MATCH for every winner is costly for prefixes and large pages.
+// Let SQLite run top as a coroutine so LIMIT can reject rows before snippet().
+const SINGLE_PASS_SEARCH: &str = ranked_search!(
+    "WITH top AS (SELECT e.id, snippet(events_fts, 0, '[', ']', '...', 28) AS snip,",
+    "top.snip",
+    ""
+);
+
+fn search_sql(query: &str, limit: i64) -> &'static str {
+    if limit > 25 || query.split('"').step_by(2).any(|s| s.contains('*')) {
+        SINGLE_PASS_SEARCH
+    } else {
+        SEARCH
+    }
+}
+
+const READ_THREAD: &str = "SELECT e.id, e.session_id, e.seq, e.ts
+    FROM events e
+    JOIN sessions s ON s.session_id = e.session_id
+    WHERE s.thread_id = ?1
+      AND (?4 IS NULL OR instr(?4, ',' || e.role || ',') > 0)
+    ORDER BY e.ts ASC, e.session_id ASC, e.seq ASC
+    LIMIT ?2 OFFSET ?3";
+
 impl Store {
     #[cfg(test)]
     pub(crate) fn in_memory() -> Self {
@@ -423,7 +512,6 @@ impl Store {
                     UNIQUE(session_id, seq)
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq);
                 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
                 CREATE INDEX IF NOT EXISTS idx_events_role ON events(role);
                 CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at DESC);
@@ -534,6 +622,26 @@ impl Store {
         )
         .map_err(|e| format!("failed to initialize schema: {e}"))?;
 
+        // Antigravity arguments may be truncated. Codex wraps calls in exec and escapes
+        // results, so match the first sorted JSON key after stripping wrapper punctuation.
+        let args = "substr(content, length('call_mcp_tool:') + 1)";
+        let prefix = r#"replace(replace(replace(replace(substr(content, 1, 160),
+                            '\', ''), '"', ''), ' ', ''), char(10), '')"#;
+        // Changing this expression requires a schema bump, dropping idx_events_rank and recreating is_echo.
+        let echo = format!(
+            "INTEGER GENERATED ALWAYS AS (CASE role
+                WHEN 'tool_call' THEN CASE WHEN tool_name = 'call_mcp_tool' THEN
+                    CASE WHEN json_valid({args}) THEN
+                        json_extract({args}, '$.ServerName') IS 'rem'
+                        AND COALESCE(json_extract({args}, '$.ToolName'), '') GLOB 'memory_*'
+                    ELSE 0 END
+                ELSE (COALESCE(tool_name, '') || ' ' || substr(content, 1, 200))
+                    GLOB '*mcp_*rem_*memory_*' END
+                WHEN 'tool_result' THEN
+                    {prefix} GLOB '*{{canonical_root:*' OR {prefix} GLOB '*{{db_path:*'
+                    OR {prefix} GLOB '*{{end_seq:*' OR {prefix} GLOB '*{{row_count:*'
+                ELSE 0 END) VIRTUAL"
+        );
         // The initial v4 schema had no replica_id. Check columns inside the migration
         // transaction so simultaneous opens and interrupted upgrades are safe.
         for (table, column, ty) in [
@@ -542,6 +650,7 @@ impl Store {
             ("sessions", "title_custom", "INTEGER NOT NULL DEFAULT 0"),
             ("transcript_events", "ordinal", "INTEGER"),
             ("events", "is_remote", "INTEGER NOT NULL DEFAULT 0"),
+            ("events", "is_echo", echo.as_str()),
             ("adopted_threads", "is_remote", "INTEGER NOT NULL DEFAULT 0"),
             ("remote_state", "replica_id", "TEXT"),
             ("remote_state", "legacy_suffix", "TEXT"),
@@ -556,7 +665,7 @@ impl Store {
             ("remote_state", "exported_label", "TEXT"),
         ] {
             let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2 COLLATE NOCASE)",
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo(?1) WHERE name = ?2 COLLATE NOCASE)",
                 [table, column], |r| r.get(0),
             ).map_err(|e| e.to_string())?;
             if !exists {
@@ -579,7 +688,10 @@ impl Store {
             ).map_err(|e| format!("failed to migrate remote state: {e}"))?;
         }
         tx.execute_batch(&format!(
-            "CREATE INDEX IF NOT EXISTS idx_sessions_thread ON sessions(thread_id);
+            "DROP INDEX IF EXISTS idx_events_session_seq;
+             CREATE INDEX IF NOT EXISTS idx_events_rank ON events(id, role, ts, session_id, is_echo, files_touched);
+             CREATE INDEX IF NOT EXISTS idx_events_thread ON events(session_id, ts, seq, role);
+             CREATE INDEX IF NOT EXISTS idx_sessions_thread ON sessions(thread_id);
              {POSITION_INDEX};
              CREATE INDEX IF NOT EXISTS idx_transcript_ordinal ON transcript_events(file_id, ordinal, part);"
         )).map_err(|e| e.to_string())?;
@@ -982,25 +1094,23 @@ impl Store {
         let limit = limit.clamp(1, 200);
         let mut stmt = self
             .conn
-            .prepare_cached(
+            .prepare_cached(concat!(
                 "SELECT s.session_id, s.thread_id, s.agent, s.branch, s.git_sha, s.started_at, s.updated_at, s.title,
                         (SELECT COUNT(*) FROM events e WHERE e.session_id = s.session_id) AS event_count,
                         a.origin_root,
                         COALESCE(rp.label, s.machine_id)
-                 FROM sessions s
-                 LEFT JOIN sessions p ON p.session_id = substr(s.session_id, 1, instr(s.session_id, ':subagent:') - 1)
-                      AND s.session_id GLOB '*:subagent:*' AND p.machine_id IS s.machine_id
-                      AND instr(s.session_id, ':peer:') = 0 AND instr(s.session_id, ':local:') = 0
-                 LEFT JOIN adopted_threads a ON a.thread_id = COALESCE(s.thread_id, p.thread_id)
-                 LEFT JOIN remote_peers rp ON rp.machine_id = s.machine_id
+                 FROM sessions s",
+                parent_and_origin!(),
+                "LEFT JOIN remote_peers rp ON rp.machine_id = s.machine_id
                  WHERE (?1 IS NULL OR (s.branch = ?1 AND a.origin_root IS NULL))
                    AND (?2 IS NULL OR s.agent = ?2)
                    AND (?3 IS NULL OR s.thread_id = ?3)
                    AND (?4 IS NULL OR s.updated_at >= ?4)
-                   AND (s.session_id NOT GLOB '*:local:????????' OR event_count > 0)
+                   AND (s.session_id NOT GLOB '*:local:????????'
+                        OR EXISTS (SELECT 1 FROM events WHERE session_id = s.session_id))
                  ORDER BY s.updated_at DESC
-                 LIMIT ?5",
-            )
+                 LIMIT ?5"
+            ))
             .map_err(|e| format!("list_sessions prepare failed: {e}"))?;
 
         let rows = stmt
@@ -1036,113 +1146,12 @@ impl Store {
         exclude_session: Option<&str>,
         limit: i64,
     ) -> Result<Vec<SearchHit>, String> {
-        if query.trim().is_empty() {
-            return Ok(Vec::new());
-        }
         let limit = limit.clamp(1, 100);
-        let file_like = file.map(|f| format!("%{f}%"));
-        let run = |q: &str| {
-            self.run_fts_query(
-                q,
-                branch,
-                role,
-                file_like.as_deref(),
-                since_ms,
-                exclude_session,
-                limit,
-            )
-        };
-
-        let hits = run(query)
-            .or_else(|_| run(&escape_fts_query(query, true)))
-            .or_else(|_| run(&escape_fts_query(query, false)))?;
-        // Implicit AND found nothing: retry as OR so natural-language queries still rank partial matches.
-        if hits.is_empty() {
-            if let Some(relaxed) = relaxed_or_query(query) {
-                return run(&relaxed);
-            }
-        }
-        Ok(hits)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_fts_query(
-        &self,
-        fts_query: &str,
-        branch: Option<&str>,
-        role: Option<&str>,
-        file_like: Option<&str>,
-        since_ms: Option<i64>,
-        exclude_session: Option<&str>,
-        limit: i64,
-    ) -> Result<Vec<SearchHit>, String> {
-        let mut stmt = self
-            .conn
-            .prepare_cached(
-                "SELECT e.session_id, s.thread_id, e.seq, e.ts, s.agent, s.branch, e.role, e.tool_name, e.files_touched,
-                        snippet(events_fts, 0, '[', ']', '...', 28) AS snip,
-                        bm25(events_fts, 1.0, 1.5) * CASE
-                            WHEN e.role IN ('decision', 'handoff', 'note') THEN 3.0
-                            WHEN e.role IN ('user', 'assistant') THEN 1.3
-                            ELSE 0.65
-                        END AS score,
-                        a.origin_root,
-                        COALESCE(s.title, p.title)
-                 FROM events_fts
-                 JOIN events e ON e.id = events_fts.rowid
-                 JOIN sessions s ON s.session_id = e.session_id
-                 LEFT JOIN sessions p ON p.session_id = substr(s.session_id, 1, instr(s.session_id, ':subagent:') - 1)
-                      AND s.session_id GLOB '*:subagent:*' AND p.machine_id IS s.machine_id
-                      AND instr(s.session_id, ':peer:') = 0 AND instr(s.session_id, ':local:') = 0
-                 LEFT JOIN adopted_threads a ON a.thread_id = COALESCE(s.thread_id, p.thread_id)
-                 WHERE events_fts MATCH ?1
-                   AND (?2 IS NULL OR (s.branch = ?2 AND a.origin_root IS NULL))
-                   AND (?3 IS NULL OR e.role = ?3)
-                   -- Hide rem's own tool calls/results (echoes of earlier searches) unless a role is requested.
-                   -- Codex calls MCP tools from inside an `exec` script, so calls are matched on name or content.
-                   -- Results are matched on rem's first (sorted) JSON key near the start, ignoring the quoting,
-                   -- escaping and indentation that Codex and Antigravity wrap them in.
-                   AND (?3 IS NOT NULL OR NOT (
-                       (e.role = 'tool_call' AND CASE WHEN e.tool_name = 'call_mcp_tool' THEN (
-                           -- Antigravity puts the server and tool after potentially long arguments.
-                           -- A capped event may end mid-JSON. Keep it searchable if we can't tell.
-                           SELECT CASE WHEN json_valid(args) THEN
-                               json_extract(args, '$.ServerName') IS 'rem'
-                               AND COALESCE(json_extract(args, '$.ToolName'), '') GLOB 'memory_*'
-                           ELSE 0 END
-                           FROM (SELECT substr(e.content, length('call_mcp_tool:') + 1) AS args)
-                       ) ELSE (COALESCE(e.tool_name, '') || ' ' || substr(e.content, 1, 200))
-                           GLOB '*mcp_*rem_*memory_*' END)
-                       OR (e.role = 'tool_result' AND (
-                           SELECT n GLOB '*{canonical_root:*' OR n GLOB '*{db_path:*'
-                               OR n GLOB '*{end_seq:*' OR n GLOB '*{row_count:*'
-                           FROM (SELECT replace(replace(replace(replace(substr(e.content, 1, 160),
-                               '\\', ''), '\"', ''), ' ', ''), char(10), '') AS n)
-                       ))
-                   ))
-                   AND (?4 IS NULL OR COALESCE(e.files_touched, '') LIKE ?4)
-                   AND (?5 IS NULL OR e.ts >= ?5)
-                   -- The caller may also own a local fork. Keep other copies and subagents.
-                   AND (?7 IS NULL OR (e.session_id <> ?7 AND (s.machine_id IS NOT NULL
-                        OR e.session_id NOT GLOB '*:local:????????'
-                        OR substr(e.session_id, -8) GLOB '*[^0-9a-fA-F]*'
-                        OR substr(e.session_id, 1, length(e.session_id) - length(':local:00000000')) <> ?7)))
-                 ORDER BY score ASC, e.ts DESC
-                 LIMIT ?6",
-            )
-            .map_err(|e| format!("search prepare failed: {e}"))?;
-
-        let rows = stmt
-            .query_map(
-                params![
-                    fts_query,
-                    branch,
-                    role,
-                    file_like,
-                    since_ms,
-                    limit,
-                    exclude_session
-                ],
+        let file = file.map(|f| format!("%{f}%"));
+        run_fts_query(query, Vec::is_empty, |q| {
+            let mut stmt = self.conn.prepare_cached(search_sql(q, limit))?;
+            let rows = stmt.query_map(
+                params![q, role, file, since_ms, exclude_session, branch, limit],
                 |r| {
                     Ok(SearchHit {
                         session_id: r.get(0)?,
@@ -1160,11 +1169,33 @@ impl Store {
                         title: r.get(12)?,
                     })
                 },
-            )
-            .map_err(|e| format!("search query failed: {e}"))?;
+            )?;
+            rows.collect()
+        })
+    }
 
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| format!("search row error: {e}"))
+    pub fn has_match(
+        &self,
+        query: &str,
+        role: Option<&str>,
+        file: Option<&str>,
+        since_ms: Option<i64>,
+        exclude_session: Option<&str>,
+    ) -> Result<bool, String> {
+        let file = file.map(|f| format!("%{f}%"));
+        let mut stmt = self
+            .conn
+            .prepare_cached(HAS_MATCH)
+            .map_err(|e| format!("search prepare failed: {e}"))?;
+        run_fts_query(
+            query,
+            |found| !found,
+            |q| {
+                stmt.query_row(params![q, role, file, since_ms, exclude_session], |r| {
+                    r.get(0)
+                })
+            },
+        )
     }
 
     /// Events of one session from `start_seq`, filtered by `roles` before the limit is applied.
@@ -1217,15 +1248,7 @@ impl Store {
         // Keep large event bodies out of the thread sort. Fetch them only as the page fills.
         let mut stmt = self
             .conn
-            .prepare_cached(
-                "SELECT e.id, e.session_id, e.seq, e.ts
-                 FROM events e
-                 JOIN sessions s ON s.session_id = e.session_id
-                 WHERE s.thread_id = ?1
-                   AND (?4 IS NULL OR instr(?4, ',' || e.role || ',') > 0)
-                 ORDER BY e.ts ASC, e.session_id ASC, e.seq ASC
-                 LIMIT ?2 OFFSET ?3",
-            )
+            .prepare_cached(READ_THREAD)
             .map_err(|e| format!("read_thread prepare failed: {e}"))?;
         let body = self
             .conn
@@ -1434,7 +1457,8 @@ fn open_read_only_conn(db_path: &Path) -> Result<Connection, String> {
         "PRAGMA query_only = ON;
          PRAGMA busy_timeout = 500;
          PRAGMA temp_store = MEMORY;
-         PRAGMA mmap_size = 268435456;",
+         PRAGMA mmap_size = 268435456;
+         PRAGMA cache_size = -16000;",
     )
     .map_err(|e| format!("failed to set read-only pragma: {e}"))?;
 
@@ -1531,6 +1555,26 @@ fn collect_query_rows(conn: &Connection, sql: &str, cap: usize) -> Result<QueryR
         result.rows.push(value);
     }
     Ok(result)
+}
+
+fn run_fts_query<T: Default>(
+    query: &str,
+    empty: impl Fn(&T) -> bool,
+    mut run: impl FnMut(&str) -> rusqlite::Result<T>,
+) -> Result<T, String> {
+    if query.trim().is_empty() {
+        return Ok(T::default());
+    }
+    let mut result = run(query)
+        .or_else(|_| run(&escape_fts_query(query, true)))
+        .or_else(|_| run(&escape_fts_query(query, false)));
+    // Retry implicit AND as OR only when the stricter query found nothing.
+    if result.as_ref().is_ok_and(empty) {
+        if let Some(relaxed) = relaxed_or_query(query) {
+            result = run(&relaxed);
+        }
+    }
+    result.map_err(|e| format!("search query failed: {e}"))
 }
 
 fn escape_fts_query(raw: &str, keep_ops: bool) -> String {
@@ -1765,6 +1809,166 @@ pub fn redact_secrets_cow(input: &str) -> Cow<'_, str> {
 mod tests {
     use super::*;
     use std::env;
+
+    #[test]
+    fn v8_upgrade_indexes_existing_echoes_and_preserves_parent_boundaries() {
+        let store = Store::in_memory();
+        let db = store.conn();
+        let check_role_index = || {
+            let plan: String = db.query_row(
+                "EXPLAIN QUERY PLAN SELECT * FROM events WHERE role = 'decision' ORDER BY ts DESC LIMIT 5",
+                [], |r| r.get(3),
+            ).unwrap();
+            assert!(plan.contains("idx_events_role (role=?)"), "{plan}");
+        };
+        check_role_index();
+        db.execute_batch(
+            r#"DROP INDEX idx_events_rank;
+               DROP INDEX idx_events_thread;
+               ALTER TABLE events DROP COLUMN is_echo;
+               CREATE INDEX idx_events_session_seq ON events(session_id, seq);
+               INSERT INTO sessions(session_id, thread_id, agent, branch, started_at, updated_at, machine_id, title)
+               VALUES ('s', 't', 'codex', 'main', 1, 1, NULL, 'parent'),
+                      ('s:subagent:a', NULL, 'codex', 'main', 1, 1, NULL, NULL),
+                      ('s:subagent:b', NULL, 'codex', 'main', 1, 1, 'peer', NULL),
+                      ('s:subagent:c:peer:x', NULL, 'codex', 'main', 1, 1, NULL, NULL);
+               INSERT INTO adopted_threads(thread_id, origin_root) VALUES ('t', '/other');
+               INSERT INTO events(session_id, seq, ts, role, tool_name, content) VALUES
+                   ('s', 0, 1, 'tool_call', NULL, 'mcp__rem__memory_search needle'),
+                   ('s', 1, 2, 'tool_result', NULL, '{"row_count":1,"rows":["needle"]}'),
+                   ('s', 2, 3, 'tool_call', 'call_mcp_tool', 'call_mcp_tool: {"query":"needle'),
+                   ('s:subagent:a', 0, 4, 'user', NULL, 'needle'),
+                   ('s:subagent:b', 0, 4, 'user', NULL, 'needle'),
+                   ('s:subagent:c:peer:x', 0, 4, 'user', NULL, 'needle');"#,
+        ).unwrap();
+        db.pragma_update(None, "user_version", 8).unwrap();
+        store.init_schema().unwrap();
+        check_role_index();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            9
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM pragma_index_list('events')
+                 WHERE name = 'idx_events_session_seq'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        let search = |branch| {
+            store
+                .search("needle", branch, None, None, None, None, 10)
+                .unwrap()
+        };
+        let all = search(None);
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].title.as_deref(), Some("parent"));
+        assert_eq!(all[3].seq, 2);
+        let main = search(Some("main"));
+        assert_eq!(main.len(), 2);
+        assert_eq!(main[0].session_id, "s:subagent:b");
+        assert_eq!(main[1].session_id, "s:subagent:c:peer:x");
+        assert!(main.iter().all(|h| h.title.is_none()));
+    }
+
+    #[test]
+    fn prefix_and_exact_search_return_the_same_filtered_page() {
+        let store = Store::in_memory();
+        store.conn().execute_batch(
+            "INSERT INTO sessions(session_id, agent, branch, started_at, updated_at, title) VALUES
+                ('', 'codex', 'main', 1, 1, 'parent'),
+                (':subagent:a', 'codex', 'main', 1, 1, NULL),
+                ('a', 'codex', 'main', 1, 1, 'parent'),
+                ('a' || char(0) || ':subagent:b', 'codex', 'main', 1, 1, NULL),
+                ('plain', 'codex', 'main', 1, 1, NULL),
+                ('other', 'codex', 'dev', 1, 1, NULL);
+             INSERT INTO events(session_id, seq, ts, role, content, files_touched) VALUES
+                (':subagent:a', 0, 2, 'user', 'foobar', 'src/db.rs'),
+                ('plain', 0, 2, 'user', 'foobar', 'src/db.rs'),
+                ('a' || char(0) || ':subagent:b', 0, 2, 'user', 'foobar', 'src/db.rs'),
+                ('plain', 1, 1, 'user', 'foobar', 'src/db.rs'),
+                ('plain', 2, 3, 'decision', 'foobar', 'src/db.rs'),
+                ('plain', 3, 3, 'user', 'foobar', 'other.rs'),
+                ('other', 0, 3, 'user', 'foobar', 'src/db.rs'),
+                ('', 0, 3, 'user', 'foobar', 'src/db.rs');",
+        ).unwrap();
+        let search = |q, limit| {
+            store
+                .search(
+                    q,
+                    Some("main"),
+                    Some("user"),
+                    Some("db.rs"),
+                    Some(2),
+                    Some(""),
+                    limit,
+                )
+                .unwrap()
+        };
+        let hits = search("foo*", 15);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].session_id, ":subagent:a");
+        assert_eq!(hits[0].title.as_deref(), Some("parent"));
+        assert_eq!(hits[1].session_id, "plain");
+        assert_eq!(hits[1].title, None);
+        assert_eq!(hits[2].session_id, "a\0:subagent:b");
+        assert_eq!(hits[2].title, None);
+        assert_eq!(search("foo*", 1)[0].session_id, ":subagent:a");
+        for limit in [25, 26] {
+            assert_eq!(
+                serde_json::to_vec(&hits).unwrap(),
+                serde_json::to_vec(&search("foobar", limit)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn search_and_thread_plans_defer_event_bodies_until_after_ranking() {
+        let store = Store::in_memory();
+        let explain = |mode: &str, sql: &str, column: usize| {
+            store
+                .conn()
+                .prepare(&format!("EXPLAIN {mode} {sql}"))
+                .unwrap()
+                .raw_query()
+                .mapped(|r| r.get::<_, String>(column))
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join("\n")
+        };
+        let plan = |sql| explain("QUERY PLAN", sql, 3);
+        let search = plan(search_sql("foo", 25));
+        assert!(search.contains("MATERIALIZE top"), "{search}");
+        assert_eq!(search_sql("foo", 26), SINGLE_PASS_SEARCH);
+        assert_eq!(search_sql(r#""foo*""#, 15), SEARCH);
+        assert_eq!(search_sql(&escape_fts_query("foo*:", true), 15), SEARCH);
+        assert_eq!(search_sql(r#""a""b*" foo*"#, 15), SINGLE_PASS_SEARCH);
+        let prefix = search_sql("foo*", 15);
+        assert_eq!(explain("", prefix, 1).matches("VFilter").count(), 1);
+        let prefix = plan(prefix);
+        assert!(prefix.contains("CO-ROUTINE top"), "{prefix}");
+        for sql in [&search, &prefix, &plan(HAS_MATCH)] {
+            assert!(sql.contains("idx_events_rank (id=?)"), "{sql}");
+        }
+        for sql in [&search, &prefix] {
+            assert!(!sql.contains("SCAN s\n"), "{sql}");
+        }
+        let (_, outer) = search.split_once("SCAN top").unwrap();
+        assert!(
+            outer.contains("events_fts VIRTUAL TABLE INDEX 0:=M2"),
+            "{search}"
+        );
+        assert!(!search.contains("BLOOM FILTER"), "{search}");
+        let thread = plan(READ_THREAD);
+        assert!(
+            thread.contains("COVERING INDEX idx_events_thread"),
+            "{thread}"
+        );
+    }
 
     #[test]
     fn legacy_sync_state_gets_a_stable_replica_id_and_drops_sensitive_errors() {

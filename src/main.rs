@@ -20,9 +20,7 @@ const CLI_REMOTE_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let cmd = args.first().map(String::as_str).unwrap_or("mcp");
-
-    let res = match cmd {
+    let res = match args.first().map(String::as_str).unwrap_or("mcp") {
         "mcp" | "serve" => mcp::run_mcp_server(),
         "init" => cmd_init(&args[1..]),
         "sync" => cmd_sync(&args[1..]),
@@ -30,19 +28,10 @@ fn main() {
         "search" => cmd_search(&args[1..]),
         "status" => cmd_status(&args[1..]),
         "explorer" | "ui" => explorer::cmd_explorer(&args[1..]),
-        "-h" | "--help" | "help" => {
-            print_help();
-            Ok(())
-        }
-        "-v" | "--version" => {
-            println!("rem {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
-        }
-        other => Err(format!(
-            "unknown command: {other}\nRun `rem --help` for usage."
-        )),
+        "-h" | "--help" | "help" => { print_help(); Ok(()) }
+        "-v" | "--version" => { println!("rem {}", env!("CARGO_PKG_VERSION")); Ok(()) }
+        other => Err(format!("unknown command: {other}\nRun `rem --help` for usage.")),
     };
-
     if let Err(e) = res {
         eprintln!("rem error: {e}");
         process::exit(1);
@@ -72,31 +61,22 @@ ENV:
 
 fn cmd_init(args: &[String]) -> Result<(), String> {
     let dir = args.iter().find(|a| !a.starts_with('-')).map(PathBuf::from);
-
     let mut ctx = ProjectContext::resolve(dir.as_deref())?;
     let mut store = open_or_init_verified(&ctx)?;
     let sync_stats = sync_project_transcripts(&mut store, &mut ctx)?;
     let remote_res = remote::sync_remote(&store, &ctx, CLI_REMOTE_TIMEOUT);
     let db_stats = store.stats()?;
-
-    println!("Initialized rem memory pool:");
-    println!("  project_root : {}", ctx.canonical_root.display());
-    println!("  db_path      : {}", ctx.db_path.display());
-    println!("  worktrees    : {}", ctx.worktree_roots.len());
     println!(
-        "  synced       : {} files ingested, {} new events (total: {} sessions, {} events)",
+        "Initialized rem memory pool:\n  project_root : {}\n  db_path      : {}\n  worktrees    : {}\n  synced       : {} files ingested, {} new events (total: {} sessions, {} events)",
+        ctx.canonical_root.display(), ctx.db_path.display(), ctx.worktree_roots.len(),
         sync_stats.files_ingested, sync_stats.events_added, db_stats.sessions, db_stats.events
     );
     match remote_res {
         Ok(Some(rs)) if rs.busy => println!("  remote       : another sync is in progress"),
-        Ok(Some(rs)) => println!(
-            "  remote       : imported {} events ({} peers), exported {} events",
-            rs.imported_events, rs.peers_synced, rs.exported_events
-        ),
+        Ok(Some(rs)) => println!("  remote       : imported {} events ({} peers), exported {} events", rs.imported_events, rs.peers_synced, rs.exported_events),
         Err(e) => eprintln!("rem remote warning: {e}"),
         Ok(None) => {}
     }
-
     Ok(())
 }
 
@@ -106,10 +86,7 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
     let stats = sync_project_transcripts(&mut store, &mut ctx)?;
     println!(
         "Synced {}: scanned {} files, ingested {} files, added {} events",
-        ctx.db_path.display(),
-        stats.files_scanned,
-        stats.files_ingested,
-        stats.events_added
+        ctx.db_path.display(), stats.files_scanned, stats.files_ingested, stats.events_added
     );
     if let Some(rs) = remote::sync_remote(&store, &ctx, CLI_REMOTE_TIMEOUT)? {
         if rs.busy {
@@ -117,10 +94,7 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
         }
         println!(
             "Remote synced: imported {} events ({} peers), exported {} events{}",
-            rs.imported_events,
-            rs.peers_synced,
-            rs.exported_events,
-            if rs.pushed { " [pushed]" } else { "" }
+            rs.imported_events, rs.peers_synced, rs.exported_events, if rs.pushed { " [pushed]" } else { "" }
         );
     }
     Ok(())
@@ -128,34 +102,19 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
 
 fn cmd_remote(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
-        None => println!(
-            "remote: {}",
-            remote::target()
-                .as_deref()
-                .map(remote::display_target)
-                .as_deref()
-                .unwrap_or("(not configured)")
-        ),
+        None => println!("remote: {}", remote::target().as_deref().map(remote::display_target).as_deref().unwrap_or("(not configured)")),
         Some("--off") => {
             remote::set_target(None)?;
             println!("Disabled cross-machine sync.");
         }
         Some(url) if !url.starts_with('-') => {
-            if ProjectContext::resolve(None)
-                .ok()
-                .and_then(|ctx| ctx.remotes())
-                .is_some_and(|r| r.contains(url))
-            {
+            if ProjectContext::resolve(None).ok().and_then(|c| c.remotes()).is_some_and(|r| r.contains(url)) {
                 eprintln!("Warning: this matches a Git remote of the current project. Rem will refuse to sync this project there.");
             }
             remote::set_target(Some(url))?;
             println!("Cross-machine sync repo: {}", remote::display_target(url));
         }
-        Some(other) => {
-            return Err(format!(
-                "unknown remote argument: {other}\nUsage: rem remote [<git-url>|--off]"
-            ))
-        }
+        Some(other) => return Err(format!("unknown remote argument: {other}\nUsage: rem remote [<git-url>|--off]")),
     }
     Ok(())
 }
@@ -166,35 +125,26 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
     let mut store = open_existing_verified(&ctx)?;
     let _ = sync_project_transcripts(&mut store, &mut ctx);
     let hits = store.search(query, None, None, None, None, None, 15)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())?
-    );
+    println!("{}", serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())?);
     Ok(())
 }
 
 fn cmd_status(args: &[String]) -> Result<(), String> {
     let ctx = ProjectContext::resolve(args.first().map(Path::new))?;
     if !ctx.db_path.exists() {
-        println!("initialized  : false");
-        println!("project_root : {}", ctx.canonical_root.display());
         println!(
-            "db_path      : {} (run `rem init` to create)",
-            ctx.db_path.display()
+            "initialized  : false\nproject_root : {}\ndb_path      : {} (run `rem init` to create)",
+            ctx.canonical_root.display(), ctx.db_path.display()
         );
         return Ok(());
     }
     let store = open_existing_verified(&ctx)?;
     let stats = store.stats()?;
-    let size_bytes = fs::metadata(&ctx.db_path).map(|m| m.len()).unwrap_or(0);
-    println!("initialized  : true");
-    println!("db_path      : {}", ctx.db_path.display());
-    println!("project_root : {}", ctx.canonical_root.display());
-    println!("is_git       : {}", ctx.is_git());
-    println!("branch       : {}", ctx.branch.as_deref().unwrap_or("-"));
-    println!("size_bytes   : {size_bytes}");
-    println!("sessions     : {}", stats.sessions);
-    println!("events       : {}", stats.events);
-    println!("cursors      : {}", stats.cursors);
+    let size = fs::metadata(&ctx.db_path).map_or(0, |m| m.len());
+    println!(
+        "initialized  : true\ndb_path      : {}\nproject_root : {}\nis_git       : {}\nbranch       : {}\nsize_bytes   : {size}\nsessions     : {}\nevents       : {}\ncursors      : {}",
+        ctx.db_path.display(), ctx.canonical_root.display(), ctx.is_git(),
+        ctx.branch.as_deref().unwrap_or("-"), stats.sessions, stats.events, stats.cursors
+    );
     remote::print_status(&store, &ctx)
 }

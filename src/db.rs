@@ -407,7 +407,11 @@ impl Store {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create db dir {}: {e}", parent.display()))?;
         }
-        let conn = Connection::open(db_path)
+        Self::open_with_flags(db_path, OpenFlags::default())
+    }
+
+    fn open_with_flags(db_path: &Path, flags: OpenFlags) -> Result<Self, String> {
+        let conn = Connection::open_with_flags(db_path, flags)
             .map_err(|e| format!("failed to open sqlite db {}: {e}", db_path.display()))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -1434,7 +1438,10 @@ pub fn open_existing_verified(ctx: &ProjectContext) -> Result<Store, String> {
     } else {
         require_initialized(ctx)?;
     }
-    Store::open(&ctx.db_path)
+    Store::open_with_flags(
+        &ctx.db_path,
+        OpenFlags::default() & !OpenFlags::SQLITE_OPEN_CREATE,
+    )
 }
 
 pub fn open_read_only_verified(ctx: &ProjectContext) -> Result<Connection, String> {

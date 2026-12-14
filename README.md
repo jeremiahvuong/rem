@@ -28,6 +28,10 @@ Specifically made in mind for [T3 Code](https://t3.codes/), however works with v
 - `memory_query` — read-only SQLite `SELECT`/`WITH` escape hatch (~2s timeout, 256 KiB result budget)
 - `memory_append` — append an explicit `handoff`, `decision`, or `note`
 
+All five tools accept `project_dir` to read sessions or append notes in any project where you have run `rem init`. For example, use `memory_search(query: "migration", project_dir: "../api")` and pass the same `project_dir` to `memory_read`. Paths can be absolute or relative to the server's working directory. The server can start in an uninitialized folder.
+
+Omit `project_dir` to use the launch project (`REM_PROJECT_DIR` or the working directory). Its worktrees share the same database, including any `REM_DB_PATH` override. Other projects use their own default databases. Listing, searching and reading sync only the selected project's transcripts. Pass `sync: false` to skip sync or `sync: true` to force it. `memory_query` never syncs.
+
 `memory_append` returns a dedicated manual session ID. Read that ID to see the notes alone, or use `memory_read(thread_id)` for notes alongside the transcript. Notes that inherit their provider's thread follow later T3 corrections. An explicit `thread_id` or a caller's `T3CODE_THREAD_ID` used to assign the owner pins the note session. Older databases did not record how an owner was chosen, so existing assignments stay in place.
 
 On upgrade, rem keeps existing events and cursors. Replaying a transcript can recover a previously skipped turn by appending it at the end of the session. Existing sequence numbers stay valid. The upgrade does not force a full history scan.

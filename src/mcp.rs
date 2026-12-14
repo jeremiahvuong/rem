@@ -1,7 +1,7 @@
 use crate::db::{
     escape_manual_component, exec_read_only_query, now_ms, open_existing_verified,
     open_read_only_verified, serialized_json_len, truncate_utf8, unescape_manual_component,
-    EventRecord, QueryResult, ReadOptions, Store, RESPONSE_BUDGET, RESPONSE_RESERVE,
+    EventRecord, ReadOptions, Store, RESPONSE_BUDGET, RESPONSE_RESERVE,
 };
 use crate::project::ProjectContext;
 use crate::remote;
@@ -46,91 +46,106 @@ const SCHEMA_SUMMARY: &str = "Tables: sessions(session_id, thread_id, agent, bra
 const SERVER_INSTRUCTIONS: &str = "\
 Full-text recall over this project's past sessions: Claude Code, Codex, Antigravity, git worktrees, and T3 threads it launched in other folders. \
 Use it when context from another session isn't in the current code: many past sessions, content buried mid-conversation, another agent's work, or a cross-project thread. Skip otherwise to avoid bloating context. \
+Pass `project_dir` on any tool to read sessions or append notes in another initialized project. Omit it for the launch project. \
 Start with `memory_search`; hits carry session_id, thread_id, seq, and title, and when known your current session is left out (`excluded_session`). \
 Then `memory_read(thread_id, roles: [\"user\", \"assistant\"])` reads a thread from the start, or `memory_read(session_id, start_seq: <hit seq>)` reads from a hit; pass `next_start` back as `start_seq` for more. \
 `memory_query` runs read-only SQL for structured lookups, e.g. every user turn in a thread or sessions that touched a file. \
 Omit `branch` unless narrowing to local Claude/Codex sessions (`branch` is NULL for Antigravity and excludes adopted cross-project threads).";
 
+const MAX_PROJECTS: usize = 8;
+
+struct Cached<T> {
+    path: PathBuf,
+    identity: Option<DbIdentity>,
+    is_override: bool,
+    value: T,
+}
+
+fn cached<'a, T>(
+    entries: &'a mut Vec<Cached<T>>,
+    ctx: &ProjectContext,
+    open: impl FnOnce(&ProjectContext) -> Result<T, String>,
+) -> Result<&'a mut T, String> {
+    let identity = db_identity(&ctx.db_path);
+    let index = entries
+        .iter()
+        .position(|e| e.path == ctx.db_path && e.is_override == ctx.db_is_override);
+    if let Some(i) = index {
+        if identity.is_some() && entries[i].identity == identity {
+            entries[i..].rotate_left(1);
+            return Ok(&mut entries.last_mut().unwrap().value);
+        }
+    }
+    let value = open(ctx)?;
+    if let Some(i) = index {
+        entries.remove(i);
+    } else if entries.len() == MAX_PROJECTS {
+        entries.remove(0);
+    }
+    entries.push(Cached {
+        path: ctx.db_path.clone(),
+        identity,
+        is_override: ctx.db_is_override,
+        value,
+    });
+    Ok(&mut entries.last_mut().unwrap().value)
+}
+
 struct McpServer {
-    ctx: ProjectContext,
-    store: Option<Store>,
-    ro_conn: Option<Connection>,
-    last_sync: Option<Instant>,
+    launch: ProjectContext,
+    writers: Vec<Cached<(Store, Option<Instant>)>>,
+    // SQL calls must never evict a writer and trigger a WAL checkpoint.
+    readers: Vec<Cached<Connection>>,
     worker: Option<RemoteWorker>,
 }
 
 impl McpServer {
-    fn new(ctx: ProjectContext) -> Self {
+    fn new(launch: ProjectContext) -> Self {
         Self {
-            ctx,
-            store: None,
-            ro_conn: None,
-            last_sync: None,
+            launch,
+            writers: Vec::new(),
+            readers: Vec::new(),
             worker: None,
         }
     }
 
-    fn wake(&mut self, msg: WorkerMsg) {
-        if self.ctx.is_git() && (self.worker.is_some() || remote::target().is_some()) {
-            let worker = self
-                .worker
-                .get_or_insert_with(|| RemoteWorker::start(self.ctx.clone()));
-            let _ = worker.tx.send(msg);
-        }
+    fn target(&mut self, args: &Value) -> Result<ProjectContext, String> {
+        let Some(val) = args.get("project_dir") else {
+            return Ok(self.launch.clone());
+        };
+        let raw = val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("invalid project_dir: expected a non-empty path")?;
+        self.launch.mcp_target(Path::new(raw))
     }
 
-    fn validate_project_dir(&mut self, args: &Value) -> Result<(), String> {
-        let ctx = &mut self.ctx;
-        let Some(val) = args.get("project_dir") else {
-            return Ok(());
-        };
-        let Some(raw) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-            return Err(
-                "invalid project_dir: expected a non-empty path within this project".to_string(),
-            );
-        };
-        ctx.refresh_worktrees();
-        if ctx.accepts_mcp_dir(Path::new(raw)) {
-            Ok(())
-        } else {
-            Err(format!(
-                "project_dir {} is outside the server project ({})",
-                raw,
-                ctx.canonical_root.display()
-            ))
+    fn wake(&mut self, ctx: ProjectContext, action: Action) {
+        if ctx.is_git() && (self.worker.is_some() || remote::target().is_some()) {
+            let worker = self.worker.get_or_insert_with(RemoteWorker::start);
+            let _ = worker.tx.send(Some((ctx, action)));
         }
     }
 
     fn open_store(
         &mut self,
+        ctx: &mut ProjectContext,
         sync_mode: SyncMode,
-    ) -> Result<(&mut Store, &mut ProjectContext), String> {
-        let ctx = &mut self.ctx;
-        if self.store.is_none() {
-            self.store = Some(open_existing_verified(ctx)?);
-        }
-        let store = self.store.as_mut().unwrap();
+    ) -> Result<&mut Store, String> {
+        let (store, last_sync) = cached(&mut self.writers, ctx, |ctx| {
+            Ok((open_existing_verified(ctx)?, None))
+        })?;
         let should_sync = match sync_mode {
             SyncMode::Skip => false,
             SyncMode::Force => true,
-            SyncMode::Debounced => self
-                .last_sync
-                .map(|t| t.elapsed() >= SYNC_DEBOUNCE)
-                .unwrap_or(true),
+            SyncMode::Debounced => last_sync.is_none_or(|t| t.elapsed() >= SYNC_DEBOUNCE),
         };
         if should_sync {
             sync_project_transcripts(store, ctx)?;
-            self.last_sync = Some(Instant::now());
+            *last_sync = Some(Instant::now());
         }
-        Ok((store, ctx))
-    }
-
-    fn run_read_only_query(&mut self, sql: &str, max_rows: usize) -> Result<QueryResult, String> {
-        let conn = match &self.ro_conn {
-            Some(conn) => conn,
-            None => self.ro_conn.insert(open_read_only_verified(&self.ctx)?),
-        };
-        exec_read_only_query(conn, sql, max_rows)
+        Ok(store)
     }
 }
 
@@ -141,16 +156,28 @@ enum SyncMode {
     Force,
 }
 
-enum WorkerMsg {
+enum Action {
     Pull,
     Push,
-    Shutdown,
 }
+
+type WorkerMsg = Option<(ProjectContext, Action)>;
 
 #[cfg(unix)]
 type DbIdentity = (u64, u64);
 #[cfg(not(unix))]
 type DbIdentity = std::time::SystemTime;
+
+fn db_identity(path: &Path) -> Option<DbIdentity> {
+    let meta = path.metadata().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    meta.created().ok()
+}
 
 #[derive(Default)]
 struct TrackedRemote {
@@ -164,6 +191,25 @@ struct TrackedRemote {
 
 impl TrackedRemote {
     fn run(&mut self, ctx: &mut ProjectContext, tick: bool, closing: bool) {
+        if !(self.pull || self.push || tick || closing || self.retry_at.is_some()) {
+            return;
+        }
+        let identity = db_identity(&ctx.db_path);
+        if self
+            .store
+            .as_ref()
+            .is_some_and(|(stamp, _)| identity.is_none() || *stamp != identity)
+        {
+            *self = Self {
+                pull: self.pull,
+                push: self.push,
+                ..Self::default()
+            };
+        }
+        if identity.is_none() && !ctx.db_path.is_file() {
+            self.retry_at = None;
+            return;
+        }
         if self.retry_at.is_some_and(|until| until > Instant::now()) {
             return;
         }
@@ -181,24 +227,7 @@ impl TrackedRemote {
             self.last_pull = Some(Instant::now());
             return;
         };
-        let Ok(meta) = ctx.db_path.metadata() else {
-            self.store = None;
-            return;
-        };
-        // Reuse the T3 scan cache, but reopen a database replaced at the same path.
-        #[cfg(unix)]
-        let identity = {
-            use std::os::unix::fs::MetadataExt;
-            Some((meta.dev(), meta.ino()))
-        };
-        #[cfg(not(unix))]
-        let identity = meta.created().ok();
-        let reuse = identity.is_some()
-            && self
-                .store
-                .as_ref()
-                .is_some_and(|(stamp, _)| *stamp == identity);
-        let scanned = reuse && !pull;
+        let scanned = self.store.is_some() && !pull;
         if scanned {
             let store = &mut self.store.as_mut().unwrap().1;
             match sync_project_transcripts(store, ctx)
@@ -217,12 +246,13 @@ impl TrackedRemote {
             self.last_pull = Some(Instant::now());
             return;
         };
-        if !reuse {
-            self.store = open_existing_verified(ctx).ok().map(|s| (identity, s));
+        if self.store.is_none() {
+            let Ok(store) = open_existing_verified(ctx) else {
+                return;
+            };
+            self.store = Some((identity, store));
         }
-        let Some((_, store)) = &mut self.store else {
-            return;
-        };
+        let store = &mut self.store.as_mut().unwrap().1;
         if !scanned && sync_project_transcripts(store, ctx).is_err() {
             return self.backoff();
         }
@@ -253,11 +283,11 @@ struct RemoteWorker {
 }
 
 impl RemoteWorker {
-    fn start(ctx: ProjectContext) -> Self {
+    fn start() -> Self {
         let (tx, rx) = mpsc::channel();
         let (finished, done) = mpsc::channel();
         thread::spawn(move || {
-            run_remote_worker(ctx, rx);
+            run_remote_worker(rx);
             let _ = finished.send(());
         });
         Self { tx, done }
@@ -268,45 +298,62 @@ impl Drop for RemoteWorker {
     fn drop(&mut self) {
         // One budget for queued work, any in-flight Git command and the final flush.
         let _ = remote::SHUTDOWN_DEADLINE.set(Instant::now() + BG_SHUTDOWN_TIMEOUT);
-        let _ = self.tx.send(WorkerMsg::Shutdown);
+        let _ = self.tx.send(None);
         let _ = self.done.recv_timeout(BG_SHUTDOWN_TIMEOUT);
     }
 }
 
-// Each server is pinned to one project. Never derive the worker's scope from tool arguments.
-fn run_remote_worker(mut ctx: ProjectContext, rx: mpsc::Receiver<WorkerMsg>) {
-    let mut task = TrackedRemote::default();
+fn run_remote_worker(rx: mpsc::Receiver<WorkerMsg>) {
+    let mut tasks: Vec<(ProjectContext, TrackedRemote)> = Vec::new();
     let mut next_tick = Instant::now() + BG_TICK;
     let mut closing = false;
     loop {
-        let next = task.retry_at.unwrap_or(next_tick).min(next_tick);
+        let retry = tasks.iter().filter_map(|(_, task)| task.retry_at).min();
+        if closing
+            && retry
+                .zip(remote::SHUTDOWN_DEADLINE.get())
+                .is_none_or(|(at, end)| at >= *end)
+        {
+            return;
+        }
+        let next = retry.unwrap_or(next_tick).min(next_tick);
         let msg = rx.recv_timeout(next.saturating_duration_since(Instant::now()));
         if matches!(msg, Err(RecvTimeoutError::Disconnected)) {
             return;
         }
         for msg in msg.into_iter().chain(rx.try_iter()) {
-            match msg {
-                WorkerMsg::Pull => task.pull = true,
-                WorkerMsg::Push => task.push = true,
-                WorkerMsg::Shutdown => closing = true,
+            let Some((ctx, action)) = msg else {
+                closing = true;
+                break;
+            };
+            let mut task = tasks
+                .iter()
+                .position(|(old, _)| old.db_path == ctx.db_path)
+                .map(|i| tasks.remove(i).1)
+                .unwrap_or_default();
+            match action {
+                Action::Pull => task.pull = true,
+                Action::Push => task.push = true,
             }
-        }
-        if remote::shutdown_due() {
-            return;
+            tasks.push((ctx, task));
         }
         let tick = Instant::now() >= next_tick;
         if tick {
             next_tick = Instant::now() + BG_TICK;
         }
-        task.run(&mut ctx, tick, closing);
-        // A busy peer may have taken its snapshot just before our last append.
-        if closing
-            && task
-                .retry_at
-                .zip(remote::SHUTDOWN_DEADLINE.get())
-                .is_none_or(|(retry, end)| retry >= *end)
-        {
-            return;
+        for (ctx, task) in &mut tasks {
+            if remote::shutdown_due() {
+                return;
+            }
+            task.run(ctx, tick, closing);
+        }
+        while tasks.len() > MAX_PROJECTS {
+            let victim = tasks
+                .iter()
+                .position(|(_, t)| !t.push && !t.pull && t.retry_at.is_none())
+                .or_else(|| tasks.iter().position(|(_, t)| !t.push))
+                .unwrap_or(0);
+            tasks.remove(victim);
         }
     }
 }
@@ -387,17 +434,17 @@ pub fn run_mcp_server() -> Result<(), String> {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let caller = matches!(name, "memory_search" | "memory_append")
-                    .then(|| resolve_caller(&params))
-                    .unwrap_or_default();
                 let result = server.as_mut().map_err(|e| e.clone()).and_then(|s| {
-                    let payload = dispatch_tool(s, name, &args, &caller)?;
-                    // A read-only SQL request must never open a writer or run a migration.
+                    let mut ctx = s.target(&args)?;
+                    let caller = matches!(name, "memory_search" | "memory_append")
+                        .then(|| resolve_caller(&params))
+                        .unwrap_or_default();
+                    let payload = dispatch_tool(s, &mut ctx, name, &args, &caller)?;
                     match name {
                         "memory_query" => {}
-                        "memory_append" => s.wake(WorkerMsg::Push),
+                        "memory_append" => s.wake(ctx, Action::Push),
                         _ if args.get("sync") != Some(&Value::Bool(false)) => {
-                            s.wake(WorkerMsg::Pull)
+                            s.wake(ctx, Action::Pull)
                         }
                         _ => {}
                     }
@@ -457,7 +504,7 @@ fn tool_definitions() -> Value {
     ]);
     let project_dir_prop = json!({
         "type": "string",
-        "description": "Optional directory within this server's project or one of its live worktrees; foreign paths are rejected."
+        "description": "Directory in any initialized project (absolute or relative to the server working directory). Defaults to the launch project."
     });
     json!([
         {
@@ -712,11 +759,11 @@ fn claude_live_session() -> Option<String> {
 
 fn dispatch_tool(
     server: &mut McpServer,
+    ctx: &mut ProjectContext,
     name: &str,
     args: &Value,
     caller: &CallerIdentity,
 ) -> Result<String, String> {
-    server.validate_project_dir(args)?;
     let sync_mode = match args.get("sync").and_then(Value::as_bool) {
         Some(false) => SyncMode::Skip,
         Some(true) => SyncMode::Force,
@@ -725,7 +772,7 @@ fn dispatch_tool(
 
     match name {
         "memory_list_sessions" => {
-            let (store, ctx) = server.open_store(sync_mode)?;
+            let store = server.open_store(ctx, sync_mode)?;
             let branch = args.get("branch").and_then(Value::as_str);
             let agent = args.get("agent").and_then(Value::as_str);
             let thread_id = args.get("thread_id").and_then(Value::as_str);
@@ -748,7 +795,7 @@ fn dispatch_tool(
                 .get("query")
                 .and_then(Value::as_str)
                 .ok_or("missing required argument: query")?;
-            let (store, ctx) = server.open_store(sync_mode)?;
+            let store = server.open_store(ctx, sync_mode)?;
             let branch = args.get("branch").and_then(Value::as_str);
             let role = args.get("role").and_then(Value::as_str);
             let file = args.get("file").and_then(Value::as_str);
@@ -781,7 +828,7 @@ fn dispatch_tool(
             if session_id.is_none() && thread_id.is_none() {
                 return Err("missing required argument: session_id or thread_id".to_string());
             }
-            let (store, ctx) = server.open_store(sync_mode)?;
+            let store = server.open_store(ctx, sync_mode)?;
             let start_seq = args
                 .get("start_seq")
                 .and_then(Value::as_i64)
@@ -832,8 +879,8 @@ fn dispatch_tool(
                 .and_then(Value::as_str)
                 .ok_or("missing required argument: sql")?;
             let max_rows = args.get("max_rows").and_then(Value::as_u64).unwrap_or(100) as usize;
-            let res = server
-                .run_read_only_query(sql, max_rows)
+            let conn = cached(&mut server.readers, ctx, open_read_only_verified)?;
+            let res = exec_read_only_query(conn, sql, max_rows)
                 .map_err(|e| format!("{e}. {SCHEMA_SUMMARY}"))?;
             let mut out = json!({"row_count": res.rows.len()});
             out["rows"] = Value::Array(res.rows);
@@ -847,7 +894,7 @@ fn dispatch_tool(
                 .get("content")
                 .and_then(Value::as_str)
                 .ok_or("missing required argument: content")?;
-            let (store, ctx) = server.open_store(SyncMode::Skip)?;
+            let store = server.open_store(ctx, SyncMode::Skip)?;
             ctx.refresh_git_head();
             let role = opt_str(args, "role").unwrap_or("handoff");
             let agent = opt_str(args, "agent").unwrap_or("agent");
@@ -974,14 +1021,14 @@ mod tests {
             let mut ctx = ProjectContext::resolve(Some(&dir)).unwrap();
             ctx.db_path = dir.join("rem.db");
             ctx.db_is_override = true;
-            let store = crate::db::open_or_init_verified(&ctx).unwrap();
-            let mut server = McpServer::new(ctx);
-            server.store = Some(store);
+            crate::db::open_or_init_verified(&ctx).unwrap();
+            let mut server = McpServer::new(ctx.clone());
+            server.open_store(&mut ctx, SyncMode::Skip).unwrap();
             Self { dir, server }
         }
 
         fn store(&self) -> &Store {
-            self.server.store.as_ref().unwrap()
+            &self.server.writers[0].value.0
         }
 
         fn raw(
@@ -996,7 +1043,8 @@ mod tests {
                 session_id: caller.map(String::from),
                 thread_id: None,
             };
-            let text = dispatch_tool(&mut self.server, name, &args, &caller)?;
+            let mut ctx = self.server.target(&args)?;
+            let text = dispatch_tool(&mut self.server, &mut ctx, name, &args, &caller)?;
             // Check the actual serialized payload and the prefixes used to suppress self-echoes.
             let prefix = match name {
                 "memory_read" => "{\"db_path\":",
@@ -1015,8 +1063,8 @@ mod tests {
 
     impl Drop for TestProject {
         fn drop(&mut self) {
-            self.server.ro_conn = None;
-            self.server.store = None;
+            self.server.readers.clear();
+            self.server.writers.clear();
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
@@ -1378,37 +1426,26 @@ mod tests {
     }
 
     #[test]
-    fn scope_is_checked_before_open_and_tracks_live_worktrees() {
+    fn project_dir_validation_and_live_worktree_routing() {
         use crate::project::tests::{git, temp_dir};
         let base = temp_dir("mcp-scope");
         let repo = base.join("repo");
         let wt = base.join("linked");
         git(&repo, &["init", "-q"]);
-        let ctx = ProjectContext::resolve(Some(&repo)).unwrap();
+        let mut ctx = ProjectContext::resolve(Some(&repo)).unwrap();
+        ctx.db_path = base.join("override.db");
+        ctx.db_is_override = true;
         let mut server = McpServer::new(ctx);
-        for tool in tool_definitions().as_array().unwrap() {
-            let name = tool["name"].as_str().unwrap();
-            let err = dispatch_tool(
-                &mut server,
-                name,
-                &json!({"project_dir":base}),
-                &CallerIdentity::default(),
-            )
-            .unwrap_err();
-            assert!(err.contains("outside the server project"), "{name}: {err}");
-        }
         for bad in [
             json!(""),
             json!("   "),
-            json!("."),
+            json!(null),
+            json!(repo.join(".git/HEAD")),
             json!(repo.join("missing")),
             json!(123),
         ] {
-            assert!(server
-                .validate_project_dir(&json!({"project_dir":bad}))
-                .is_err());
+            assert!(server.target(&json!({"project_dir":bad})).is_err());
         }
-        assert!(server.store.is_none() && server.ro_conn.is_none());
 
         let args = json!({"project_dir":wt});
         git(
@@ -1423,14 +1460,68 @@ mod tests {
                 wt.to_str().unwrap(),
             ],
         );
-        server.validate_project_dir(&args).unwrap();
+        let mut wt_ctx = server.target(&args).unwrap();
+        assert_eq!(wt_ctx.db_path, server.launch.db_path);
+        wt_ctx.refresh_git_head();
+        assert_eq!(wt_ctx.branch.as_deref(), Some("linked"));
         git(
             &repo,
             &["worktree", "remove", "--force", wt.to_str().unwrap()],
         );
         git(&wt, &["init", "-q"]);
-        assert!(server.validate_project_dir(&args).is_err());
+        assert_eq!(
+            server.target(&args).unwrap().db_path,
+            wt.join(".git/rem.db")
+        );
+
+        let plain = base.join("plain");
+        let sub = plain.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut plain_ctx = ProjectContext::resolve(Some(&plain)).unwrap();
+        plain_ctx.db_path = base.join("plain-override.db");
+        plain_ctx.db_is_override = true;
+        let mut plain_server = McpServer::new(plain_ctx);
+        assert_eq!(
+            plain_server
+                .target(&json!({"project_dir":sub}))
+                .unwrap()
+                .db_path,
+            plain_server.launch.db_path
+        );
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_handles_follow_database_replacement_and_deletion() {
+        use std::fs;
+        let mut project = TestProject::new("mcp-replace");
+        let path = project.server.launch.db_path.clone();
+        let query = json!({"sql":"SELECT count(*) AS n FROM events"});
+        project.call("memory_append", json!({"content":"old"}));
+        assert_eq!(
+            project.call("memory_query", query.clone())["rows"][0]["n"],
+            1
+        );
+        fs::rename(&path, path.with_extension("old")).unwrap();
+        assert!(project
+            .raw("memory_append", json!({"content":"no"}), None)
+            .unwrap_err()
+            .contains("not initialized"));
+        assert!(!path.exists());
+
+        let mut replacement = project.server.launch.clone();
+        replacement.db_path = path.with_extension("new");
+        crate::db::open_or_init_verified(&replacement).unwrap();
+        let _ = fs::remove_file(project.dir.join("rem.db-wal"));
+        let _ = fs::remove_file(project.dir.join("rem.db-shm"));
+        fs::rename(replacement.db_path, &path).unwrap();
+        assert_eq!(
+            project.call("memory_query", query.clone())["rows"][0]["n"],
+            0
+        );
+        project.call("memory_append", json!({"content":"new"}));
+        assert_eq!(project.call("memory_query", query)["rows"][0]["n"], 1);
     }
 
     #[test]
@@ -1443,10 +1534,11 @@ mod tests {
         ctx.db_is_override = false;
         let db = Connection::open(&ctx.db_path).unwrap();
         db.execute_batch("PRAGMA user_version = 3").unwrap();
-        let mut server = McpServer::new(ctx);
+        let mut server = McpServer::new(ctx.clone());
         let args = json!({"sql":"SELECT 1 AS n","sync":true});
         let out = dispatch_tool(
             &mut server,
+            &mut ctx,
             "memory_query",
             &args,
             &CallerIdentity::default(),
@@ -1456,8 +1548,8 @@ mod tests {
             serde_json::from_str::<Value>(&out).unwrap()["rows"][0]["n"],
             1
         );
-        assert!(server.store.is_none() && server.last_sync.is_none());
-        let ro = server.ro_conn.take().unwrap();
+        assert!(server.writers.is_empty());
+        let ro = server.readers.pop().unwrap().value;
         assert!(ro.is_readonly(rusqlite::DatabaseName::Main).unwrap());
         assert!(ro.execute_batch("PRAGMA query_only = OFF").is_err());
         // Inspect the setting only after detaching this test connection from the server.

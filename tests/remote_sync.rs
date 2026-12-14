@@ -533,6 +533,45 @@ fn sql_only_mcp_session_does_not_migrate_or_publish_with_sync_enabled() {
 }
 
 #[test]
+fn one_mcp_worker_publishes_and_pulls_for_routed_clones() {
+    let launch = Project::new("route-launch");
+    let a = Project::new("route-a");
+    let b = Project::new("route-b");
+    for clone in [&a, &b] {
+        let out = clone
+            .rem("init")
+            .env_remove("REM_DB_PATH")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    launch.enable_sync();
+    let mut child = launch.mcp();
+    for (name, args) in [
+        (
+            "memory_append",
+            json!({"project_dir":a.0,"content":"routed"}),
+        ),
+        ("memory_list_sessions", json!({"project_dir":b.0})),
+        ("memory_list_sessions", json!({"sync":false})),
+    ] {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":name,"arguments":args}});
+        writeln!(child.stdin.as_mut().unwrap(), "{request}").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!launch.0.join("rem.sync.lock").exists());
+    let db = Connection::open(b.0.join(".git/rem.db")).unwrap();
+    let received: String = db
+        .query_row("SELECT content FROM events WHERE is_remote = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(received, "routed");
+}
+
+#[test]
 fn running_mcp_defers_sync_until_configured_then_publishes_earlier_turns() {
     let p = Project::new("opt-in");
     let mut child = p.mcp();

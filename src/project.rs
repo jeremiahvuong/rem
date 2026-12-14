@@ -39,7 +39,62 @@ impl ProjectContext {
             .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         let base = canonicalize_best_effort(&base).unwrap_or(base);
         let git = discover_git(&base);
-        let db_override = env_path("REM_DB_PATH");
+        let mut ctx = Self::from_parts(base, git, env_path("REM_DB_PATH"))?;
+        ctx.refresh_git_head();
+        Ok(ctx)
+    }
+
+    pub fn mcp_target(&mut self, path: &Path) -> Result<Self, String> {
+        let base = fs::canonicalize(path)
+            .ok()
+            .filter(|dir| dir.is_dir())
+            .ok_or_else(|| {
+                format!(
+                    "invalid project_dir: expected an existing directory: {}",
+                    path.display()
+                )
+            })?;
+        if self.git.is_none() && base == self.canonical_root {
+            return Ok(self.clone());
+        }
+        // Git environment variables describe the launch checkout only.
+        let git = discover_on_disk(&base);
+        if let (Some(a), Some(b)) = (&self.git, &git) {
+            if a.common_dir == b.common_dir {
+                let mut target = self.clone();
+                target.git = Some(GitRepo {
+                    git_dir: b.git_dir.clone(),
+                    ..a.clone()
+                });
+                return Ok(target);
+            }
+        }
+        if self.git.is_some() {
+            self.refresh_worktrees();
+            if self.owns(&base) {
+                return Ok(self.clone());
+            }
+        } else if git.is_none() && base.starts_with(&self.canonical_root) {
+            if let Some(dir) = base
+                .ancestors()
+                .take_while(|dir| *dir != self.canonical_root)
+                .find(|dir| fallback_db_path(dir).is_ok_and(|p| p.exists()))
+            {
+                return Self::from_parts(dir.to_path_buf(), None, None);
+            }
+            self.refresh_worktrees();
+            if self.owns(&base) {
+                return Ok(self.clone());
+            }
+        }
+        Self::from_parts(base, git, None)
+    }
+
+    fn from_parts(
+        base: PathBuf,
+        git: Option<GitRepo>,
+        db_override: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let db_is_override = db_override.is_some();
         let db_path = match db_override {
             Some(p) => {
@@ -71,7 +126,6 @@ impl ProjectContext {
             claude_hint_dir: None,
         };
         ctx.refresh_worktrees();
-        ctx.refresh_git_head();
         if let Some(repo) = &ctx.git {
             ctx.canonical_root = repo
                 .checkout
@@ -145,17 +199,6 @@ impl ProjectContext {
             && !path.is_dir()
             && canonicalize_best_effort(path)
                 .is_some_and(|p| self.worktree_roots.iter().any(|root| p.starts_with(root)))
-    }
-
-    pub fn accepts_mcp_dir(&self, path: &Path) -> bool {
-        // A bare repo can identify the server, but is never a transcript root.
-        self.owns(path)
-            || (path.is_absolute()
-                && self
-                    .git
-                    .as_ref()
-                    .is_some_and(|repo| repo.common_dir == self.canonical_root)
-                && fs::canonicalize(path).is_ok_and(|p| p == self.canonical_root))
     }
 
     pub(crate) fn remotes(&self) -> Option<ProjectRemotes> {
@@ -267,7 +310,11 @@ fn discover_git(base: &Path) -> Option<GitRepo> {
     .iter()
     .any(|v| env::var_os(v).is_some())
     {
-        let resolve = |flag| fs::canonicalize(base.join(git_cmd(base, &["rev-parse", flag])?)).ok();
+        let resolve = |flag| {
+            let mut git = Command::new("git");
+            let path = git_cmd(git.current_dir(base), &["rev-parse", flag])?;
+            fs::canonicalize(base.join(path)).ok()
+        };
         return Some(GitRepo {
             git_dir: resolve("--git-dir")?,
             common_dir: resolve("--git-common-dir")?,
@@ -275,6 +322,10 @@ fn discover_git(base: &Path) -> Option<GitRepo> {
             explicit_worktree: env_path("GIT_WORK_TREE").is_some(),
         });
     }
+    discover_on_disk(base)
+}
+
+fn discover_on_disk(base: &Path) -> Option<GitRepo> {
     for dir in base.ancestors() {
         let (git_dir, checkout) = match repo_at(dir) {
             RepoAt::Absent => continue,
@@ -423,9 +474,10 @@ fn read_head_info_fast(git_dir: &Path, common_dir: &Path) -> (Option<String>, Op
 }
 
 fn git_head_info_subprocess(dir: &Path) -> (Option<String>, Option<String>) {
-    let branch = git_cmd(dir, &["symbolic-ref", "--short", "HEAD"])
-        .or_else(|| git_cmd(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).filter(|b| b != "HEAD"));
-    let sha = git_cmd(dir, &["rev-parse", "--short=12", "HEAD"]);
+    let git = |args: &[&str]| git_cmd(&mut git_for_dir(dir), args);
+    let branch = git(&["symbolic-ref", "--short", "HEAD"])
+        .or_else(|| git(&["rev-parse", "--abbrev-ref", "HEAD"]).filter(|b| b != "HEAD"));
+    let sha = git(&["rev-parse", "--short=12", "HEAD"]);
     (branch, sha)
 }
 
@@ -453,12 +505,8 @@ fn resolve_ref_sha(git_dir: &Path, common_dir: &Path, ref_name: &str) -> Option<
     None
 }
 
-fn git_cmd(dir: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .ok()?;
+fn git_cmd(cmd: &mut Command, args: &[&str]) -> Option<String> {
+    let output = cmd.args(args).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -1110,8 +1158,14 @@ pub(crate) mod tests {
         assert!(!bare_ctx.owns(&canon_srv));
         assert!(!bare_ctx.owns(&canon_sibling));
         assert!(!bare_ctx.owns(&canon_bare));
-        assert!(bare_ctx.accepts_mcp_dir(&canon_bare));
-        assert!(!bare_ctx.accepts_mcp_dir(&canon_srv));
+        assert_eq!(
+            bare_ctx.mcp_target(&canon_bare).unwrap().db_path,
+            bare_ctx.db_path
+        );
+        assert_ne!(
+            bare_ctx.mcp_target(&canon_srv).unwrap().db_path,
+            bare_ctx.db_path
+        );
 
         let outer_ctx = ProjectContext::resolve(Some(&outer)).unwrap();
         assert!(!outer_ctx.owns(&canon_bare));

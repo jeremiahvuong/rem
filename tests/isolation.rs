@@ -52,7 +52,7 @@ fn mcp(cmd: &mut Command, name: &str, args: Value) -> Value {
 }
 
 #[test]
-fn launch_directory_and_overrides_pin_cli_and_mcp_to_one_project() {
+fn mcp_routes_by_project_and_keeps_overrides_bound() {
     let home = home("scope");
     let a = home.join("a");
     let b = home.join("b");
@@ -68,16 +68,29 @@ fn launch_directory_and_overrides_pin_cli_and_mcp_to_one_project() {
             json!({"project_dir":dir,"sync":false}),
         )
     };
-    assert_eq!(list(&mut rem(&home, &a), &b)["isError"], true);
+    let payload = |result: Value| -> Value {
+        assert_ne!(result["isError"], true, "{result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let b_db = b.join(".git/rem.db");
+    assert_eq!(
+        payload(list(&mut rem(&home, &home), Path::new("b")))["db_path"],
+        json!(b_db)
+    );
     let pinned = || {
         let mut cmd = rem(&home, &b);
         cmd.env("REM_PROJECT_DIR", &a);
         cmd
     };
-    let ok = list(&mut pinned(), &a);
-    let data: Value = serde_json::from_str(ok["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(data["canonical_root"], json!(a));
-    assert_eq!(list(&mut pinned(), &b)["isError"], true);
+    assert_eq!(
+        payload(mcp(
+            &mut pinned(),
+            "memory_list_sessions",
+            json!({"sync":false})
+        ))["canonical_root"],
+        json!(a)
+    );
+    assert_eq!(payload(list(&mut pinned(), &b))["canonical_root"], json!(b));
 
     let db = home.join("shared.db");
     let shared = |cwd: &Path| {
@@ -89,6 +102,52 @@ fn launch_directory_and_overrides_pin_cli_and_mcp_to_one_project() {
     let default = a.join(".git/rem.db");
     fs::copy(&default, &db).unwrap();
     run(shared(&a).arg("sync"));
+    assert_eq!(payload(list(&mut shared(&a), &a))["db_path"], json!(db));
+
+    rollout(&home, &a, "froma");
+    rollout(&home, &b, "fromb");
+    let routed = |name, mut args: Value| {
+        args["project_dir"] = json!("../b");
+        payload(mcp(
+            shared(&a)
+                .env("GIT_DIR", a.join(".git"))
+                .env("GIT_WORK_TREE", &a),
+            name,
+            args,
+        ))
+    };
+    let hits = routed("memory_search", json!({"query":"fromb"}));
+    assert_eq!(hits["hits"][0]["session_id"], "fromb");
+    let note = routed("memory_append", json!({"content":"note for b"}));
+    assert_eq!(note["db_path"], json!(b_db));
+    let read = routed(
+        "memory_read",
+        json!({"session_id":note["session_id"],"sync":false}),
+    );
+    assert_eq!(read["events"][0]["content"], "note for b");
+    let query = routed(
+        "memory_query",
+        json!({"sql":"SELECT count(*) AS n FROM events"}),
+    );
+    assert_eq!(query["rows"][0]["n"], 2);
+    run(shared(&a).arg("sync"));
+    assert_eq!(events(&db), ["froma"]);
+    assert_eq!(events(&default), Vec::<String>::new());
+    assert_eq!(events(&b_db), ["fromb", "note for b"]);
+
+    let empty = home.join("empty");
+    run(Command::new("git").args(["init", "-q"]).arg(&empty));
+    let err = mcp(
+        &mut shared(&a),
+        "memory_append",
+        json!({"project_dir":empty,"content":"no"}),
+    );
+    assert!(err["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("rem is not initialized"));
+    assert!(!empty.join(".git/rem.db").exists());
+
     // Even a legacy DB with no owner row belongs to the Git directory containing it.
     Connection::open(&default)
         .unwrap()
@@ -114,6 +173,65 @@ fn launch_directory_and_overrides_pin_cli_and_mcp_to_one_project() {
     let query = mcp(&mut shared(&b), "memory_query", json!({"sql":"SELECT 1"}));
     assert_eq!(query["isError"], true);
     run(shared(&a).arg("sync"));
+
+    // Markerless GIT_WORK_TREE inside another repo stays on the launch override.
+    let markerless = b.join("markerless");
+    fs::create_dir(&markerless).unwrap();
+    assert_eq!(
+        payload(list(
+            shared(&a)
+                .env("GIT_DIR", a.join(".git"))
+                .env("GIT_WORK_TREE", &markerless),
+            &markerless
+        ))["db_path"],
+        json!(db)
+    );
+
+    // Non-git parents route initialized children (and their subdirs) to the child DB.
+    let plain = home.join("plain");
+    let plain_sub = plain.join("sub");
+    let plain_child = plain.join("child");
+    let plain_child_sub = plain_child.join("nested");
+    fs::create_dir_all(&plain_sub).unwrap();
+    fs::create_dir_all(&plain_child_sub).unwrap();
+    run(rem(&home, &plain).arg("init"));
+    run(rem(&home, &plain_child).arg("init"));
+    let plain_db = payload(list(&mut rem(&home, &plain), &plain_sub))["db_path"].clone();
+    let child_db = payload(list(&mut rem(&home, &plain), &plain_child))["db_path"].clone();
+    assert_ne!(plain_db, child_db);
+    assert_eq!(
+        payload(list(&mut rem(&home, &plain), &plain_child_sub))["db_path"],
+        child_db
+    );
+
+    // Caching a routed default DB must not bypass REM_DB_PATH owner checks in the same process.
+    let mut child_proc = rem(&home, &a)
+        .env("REM_DB_PATH", child_db.as_str().unwrap())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child_proc.stdin.take().unwrap();
+    for (id, args) in [
+        (1, json!({"project_dir":plain_child,"content":"child note"})),
+        (2, json!({"content":"foreign override leak"})),
+    ] {
+        let req = json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                         "params":{"name":"memory_append","arguments":args}});
+        writeln!(stdin, "{req}").unwrap();
+    }
+    drop(stdin);
+    let out = child_proc.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_ne!(lines[0]["result"]["isError"], true, "{lines:?}");
+    assert_eq!(lines[1]["result"]["isError"], true, "{lines:?}");
+
     fs::remove_dir_all(home).unwrap();
 }
 

@@ -187,20 +187,21 @@ fn mcp_routes_by_project_and_keeps_overrides_bound() {
         json!(db)
     );
 
-    // Non-git parents route initialized children to their own DBs, keeping plain subdirs local.
+    // Non-git parents route initialized children (and their subdirs) to the child DB.
     let plain = home.join("plain");
     let plain_sub = plain.join("sub");
     let plain_child = plain.join("child");
+    let plain_child_sub = plain_child.join("nested");
     fs::create_dir_all(&plain_sub).unwrap();
-    fs::create_dir_all(&plain_child).unwrap();
+    fs::create_dir_all(&plain_child_sub).unwrap();
     run(rem(&home, &plain).arg("init"));
     run(rem(&home, &plain_child).arg("init"));
     let plain_db = payload(list(&mut rem(&home, &plain), &plain_sub))["db_path"].clone();
     let child_db = payload(list(&mut rem(&home, &plain), &plain_child))["db_path"].clone();
     assert_ne!(plain_db, child_db);
     assert_eq!(
-        payload(list(&mut rem(&home, &plain), &plain))["db_path"],
-        plain_db
+        payload(list(&mut rem(&home, &plain), &plain_child_sub))["db_path"],
+        child_db
     );
 
     // Caching a routed default DB must not bypass REM_DB_PATH owner checks in the same process.

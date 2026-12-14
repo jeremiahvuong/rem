@@ -54,6 +54,9 @@ impl ProjectContext {
                     path.display()
                 )
             })?;
+        if self.git.is_none() && base == self.canonical_root {
+            return Ok(self.clone());
+        }
         // Git environment variables describe the launch checkout only.
         let git = discover_on_disk(&base);
         if let (Some(a), Some(b)) = (&self.git, &git) {
@@ -71,18 +74,18 @@ impl ProjectContext {
             if self.owns(&base) {
                 return Ok(self.clone());
             }
-        } else if git.is_none() {
-            if base == self.canonical_root {
+        } else if git.is_none() && base.starts_with(&self.canonical_root) {
+            if let Some(dir) = base
+                .ancestors()
+                .take_while(|dir| *dir != self.canonical_root)
+                .find(|dir| fallback_db_path(dir).is_ok_and(|p| p.exists()))
+            {
+                return Self::from_parts(dir.to_path_buf(), None, None);
+            }
+            self.refresh_worktrees();
+            if self.owns(&base) {
                 return Ok(self.clone());
             }
-            let child = Self::from_parts(base.clone(), None, None)?;
-            if !child.db_path.exists() {
-                self.refresh_worktrees();
-                if self.owns(&base) {
-                    return Ok(self.clone());
-                }
-            }
-            return Ok(child);
         }
         Self::from_parts(base, git, None)
     }

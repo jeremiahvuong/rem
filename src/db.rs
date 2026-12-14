@@ -340,10 +340,10 @@ macro_rules! ranked_search {
                 WHEN e.role IN ('user', 'assistant') THEN 1.3
                 ELSE 0.65 END AS score",
             fts_matches!(),
-            "AND (?6 IS NULL OR e.session_id IN (
-                SELECT s.session_id FROM sessions s",
+            "AND (?6 IS NULL OR EXISTS (
+                SELECT 1 FROM sessions s",
             parent_and_origin!(),
-            "WHERE s.branch = ?6 AND a.origin_root IS NULL
+            "WHERE s.session_id = e.session_id AND s.branch = ?6 AND a.origin_root IS NULL
             ))
             ORDER BY score, e.ts DESC, e.id ASC LIMIT ?7
             )
@@ -1953,6 +1953,9 @@ mod tests {
         assert!(prefix.contains("CO-ROUTINE top"), "{prefix}");
         for sql in [&search, &prefix, &plan(HAS_MATCH)] {
             assert!(sql.contains("idx_events_rank (id=?)"), "{sql}");
+        }
+        for sql in [&search, &prefix] {
+            assert!(!sql.contains("SCAN s\n"), "{sql}");
         }
         let (_, outer) = search.split_once("SCAN top").unwrap();
         assert!(

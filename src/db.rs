@@ -479,8 +479,6 @@ macro_rules! fts_matches {
 
 const HAS_MATCH: &str = concat!("SELECT EXISTS(SELECT 1", fts_matches!(), ")");
 
-// Skip the second MATCH scan when top is empty; otherwise scan once and probe
-// the bounded winner set before fetching event rows and session metadata.
 const SEARCH: &str = concat!(
     "WITH top AS MATERIALIZED (SELECT e.id, bm25(events_fts, 1.0, 1.5) * CASE
         WHEN e.role IN ('decision', 'handoff', 'note') THEN 3.0

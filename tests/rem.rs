@@ -235,7 +235,6 @@ fn init_sync_and_multi_agent_ingestion() {
     assert!(all_text.contains("Subagent insight") && all_text.contains("Antigravity nebula answer"));
     assert!(!all_text.contains("Skipped replay") && !all_text.contains("<t3_code_instructions>"));
 
-    // An incomplete step keeps its retry cursor, even across idle probes.
     conv.execute("INSERT INTO steps VALUES (2, 14, 1, ?1)", [&u]).unwrap();
     env.run_ok(&repo, &["sync"]);
     let version = || db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0)).unwrap();
@@ -360,7 +359,6 @@ fn t3_thread_linking_and_cross_project_adoption() {
         json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Unrelated secret in other project"}]}}),
     ]);
 
-    // Only the adopted child has permission to contribute a subagent-only log.
     let dir = claude_dir(&env.0, &other);
     for sid in ["child-s", "stranger-s"] {
         let sub = dir.join(sid).join("subagents");

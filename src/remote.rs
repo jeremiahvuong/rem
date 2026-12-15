@@ -229,7 +229,6 @@ impl Remote {
         let result = self.sync_locked(store, pull);
         let error = result.as_ref().err();
         let conn = store.conn();
-        // Even a no-op UPDATE takes SQLite's writer lock. The sync lock serializes status changes.
         let recorded = conn.query_row(
             "SELECT last_error IS NOT ?1 FROM remote_state WHERE id = 1",
             [error],

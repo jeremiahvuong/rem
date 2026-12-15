@@ -111,6 +111,7 @@ fn ingest_conversation(
     let cursor_mtime = loop {
         let row = match rows.next() {
             Ok(Some(r)) => r,
+            Ok(None) if is_recent && prev_mtime != 0 && next_idx == start_idx as i64 => return Ok(()),
             Ok(None) => break mtime,
             Err(_) => break 0,
         };
@@ -155,6 +156,9 @@ fn ingest_conversation(
         seq: source.next_seq,
         ..Cursor::default()
     };
+    if added == 0 && cursors.get(&key) == Some(&cursor) {
+        return Ok(());
+    }
     Ok(cursor.commit(tx, key, cursors, stats, added)?)
 }
 

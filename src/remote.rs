@@ -227,10 +227,18 @@ impl Remote {
             Err(TryLockError::Error(e)) => return Err(format!("failed to lock {}: {e}", path.display())),
         }
         let result = self.sync_locked(store, pull);
-        let recorded = store.conn().execute(
-            "UPDATE remote_state SET last_error = ?1 WHERE id = 1 AND last_error IS NOT ?1",
-            [result.as_ref().err()],
-        );
+        let error = result.as_ref().err();
+        let conn = store.conn();
+        let recorded = conn.query_row(
+            "SELECT last_error IS NOT ?1 FROM remote_state WHERE id = 1",
+            [error],
+            |r| r.get::<_, bool>(0),
+        ).and_then(|changed| {
+            if changed {
+                conn.execute("UPDATE remote_state SET last_error = ?1 WHERE id = 1", [error])?;
+            }
+            Ok(())
+        });
         lock.unlock().map_err(|e| format!("failed to unlock {}: {e}", path.display()))?;
         recorded.map_err(|e| format!("failed to record remote status: {e}"))?;
         result

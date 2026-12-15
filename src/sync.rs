@@ -418,22 +418,28 @@ fn sync_claude_code(
             candidates.push((path, is_adopted, parent_log));
         }
     }
-    for root in &adopted.roots {
-        let dir = projects.join(encode_claude_project_dir(root));
-        if !dirs.insert(dir.clone()) {
-            continue;
-        }
-        for id in &adopted.ids {
-            if Path::new(id).file_name() != Some(id.as_ref()) {
+    if !adopted.ids.is_empty() {
+        for root in &adopted.roots {
+            let dir = projects.join(encode_claude_project_dir(root));
+            if !dirs.insert(dir.clone()) {
                 continue;
             }
-            let log = dir.join(format!("{id}.jsonl"));
-            let mut files = Vec::new();
-            if log.is_file() {
-                files.push(log);
+            let Ok(entries) = fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else { continue };
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let p = entry.path();
+                if ft.is_file() || (ft.is_symlink() && p.is_file()) {
+                    if name.strip_suffix(".jsonl").is_some_and(|id| !id.is_empty() && adopted.ids.contains(id)) {
+                        candidates.push((p, true, None));
+                    }
+                } else if (ft.is_dir() || (ft.is_symlink() && p.is_dir())) && adopted.ids.contains(name) {
+                    let mut files = Vec::new();
+                    collect_jsonl_recursive(&p.join("subagents"), &mut files);
+                    candidates.extend(files.into_iter().map(|f| (f, true, None)));
+                }
             }
-            collect_jsonl_recursive(&dir.join(id).join("subagents"), &mut files);
-            candidates.extend(files.into_iter().map(|p| (p, true, None)));
         }
     }
 

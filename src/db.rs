@@ -479,53 +479,32 @@ macro_rules! fts_matches {
 
 const HAS_MATCH: &str = concat!("SELECT EXISTS(SELECT 1", fts_matches!(), ")");
 
-macro_rules! ranked_search {
-    ($top:literal, $snippet:literal, $join:literal) => {
-        concat!(
-            $top,
-            " bm25(events_fts, 1.0, 1.5) * CASE
-                WHEN e.role IN ('decision', 'handoff', 'note') THEN 3.0
-                WHEN e.role IN ('user', 'assistant') THEN 1.3
-                ELSE 0.65 END AS score",
-            fts_matches!(),
-            "AND (?6 IS NULL OR EXISTS (
-                SELECT 1 FROM sessions s",
-            parent_and_origin!(),
-            "WHERE s.session_id = e.session_id AND s.branch = ?6 AND a.origin_root IS NULL
-            ))
-            ORDER BY score, e.ts DESC, e.id ASC LIMIT ?7
-            )
-            SELECT e.session_id, s.thread_id, e.seq, e.ts, s.agent, s.branch, e.role, e.tool_name, e.files_touched, ",
-            $snippet,
-            ", top.score, a.origin_root, COALESCE(s.title, p.title) FROM top ",
-            $join,
-            " JOIN events e ON e.id = top.id
-              JOIN sessions s ON s.session_id = e.session_id",
-            parent_and_origin!(),
-            "ORDER BY top.score, e.ts DESC, top.id ASC"
-        )
-    };
-}
-
-const SEARCH: &str = ranked_search!(
-    "WITH top AS MATERIALIZED (SELECT e.id,",
-    "snippet(events_fts, 0, '[', ']', '...', 28)",
-    "CROSS JOIN events_fts ON events_fts.rowid = top.id AND events_fts MATCH ?1"
+// Skip the second MATCH scan when top is empty; otherwise scan once and probe
+// the bounded winner set before fetching event rows and session metadata.
+const SEARCH: &str = concat!(
+    "WITH top AS MATERIALIZED (SELECT e.id, bm25(events_fts, 1.0, 1.5) * CASE
+        WHEN e.role IN ('decision', 'handoff', 'note') THEN 3.0
+        WHEN e.role IN ('user', 'assistant') THEN 1.3
+        ELSE 0.65 END AS score",
+    fts_matches!(),
+    "AND (?6 IS NULL OR EXISTS (
+        SELECT 1 FROM sessions s",
+    parent_and_origin!(),
+    "WHERE s.session_id = e.session_id AND s.branch = ?6 AND a.origin_root IS NULL
+    ))
+    ORDER BY score, e.ts DESC, e.id ASC LIMIT ?7
+    )
+    SELECT e.session_id, s.thread_id, e.seq, e.ts, s.agent, s.branch, e.role, e.tool_name, e.files_touched,
+           snippet(events_fts, 0, '[', ']', '...', 28), top.score, a.origin_root, COALESCE(s.title, p.title)
+    FROM (SELECT 1 FROM top LIMIT 1)
+      CROSS JOIN events_fts
+      CROSS JOIN top ON top.id = events_fts.rowid
+      CROSS JOIN events e ON e.id = top.id
+      JOIN sessions s ON s.session_id = e.session_id",
+    parent_and_origin!(),
+    "WHERE events_fts MATCH ?1
+    ORDER BY top.score, e.ts DESC, top.id ASC"
 );
-
-const SINGLE_PASS_SEARCH: &str = ranked_search!(
-    "WITH top AS (SELECT e.id, snippet(events_fts, 0, '[', ']', '...', 28) AS snip,",
-    "top.snip",
-    ""
-);
-
-fn search_sql(query: &str, limit: i64) -> &'static str {
-    if limit > 25 || query.split('"').step_by(2).any(|s| s.contains('*')) {
-        SINGLE_PASS_SEARCH
-    } else {
-        SEARCH
-    }
-}
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -1079,7 +1058,7 @@ impl Store {
         let limit = limit.clamp(1, 100);
         let file = file.map(|f| format!("%{f}%"));
         run_fts_query(query, Vec::is_empty, |q| {
-            let mut stmt = self.conn.prepare_cached(search_sql(q, limit))?;
+            let mut stmt = self.conn.prepare_cached(SEARCH)?;
             let rows = stmt.query_map(
                 params![q, role, file, since_ms, exclude_session, branch, limit],
                 |r| {
@@ -1518,12 +1497,13 @@ pub fn redact_secrets_cow(input: &str) -> Cow<'_, str> {
     let len = bytes.len();
     let mut out: Option<String> = None;
     let mut last_copied = 0usize;
+    let mut checked_until = 0;
     let mut prev_emitted: Option<u8> = None;
     let mut i = 0usize;
 
     while i < len {
         let rest = &bytes[i..];
-        if bytes[i] == b'-' && rest.starts_with(b"-----BEGIN ") {
+        if bytes[i] == b'-' && i >= checked_until && rest.starts_with(b"-----BEGIN ") {
             let after = &input[i..];
             let line_end = after.find('\n').unwrap_or(after.len());
             if let Some(pos) = after[..line_end].find("PRIVATE KEY-----") {
@@ -1539,6 +1519,7 @@ pub fn redact_secrets_cow(input: &str) -> Cow<'_, str> {
                 last_copied = i;
                 continue;
             }
+            checked_until = i + line_end;
             i += 11;
             continue;
         }

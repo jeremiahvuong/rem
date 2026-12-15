@@ -235,6 +235,17 @@ fn init_sync_and_multi_agent_ingestion() {
     assert!(all_text.contains("Subagent insight") && all_text.contains("Antigravity nebula answer"));
     assert!(!all_text.contains("Skipped replay") && !all_text.contains("<t3_code_instructions>"));
 
+    // An incomplete step keeps its retry cursor, even across idle probes.
+    conv.execute("INSERT INTO steps VALUES (2, 14, 1, ?1)", [&u]).unwrap();
+    env.run_ok(&repo, &["sync"]);
+    let version = || db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0)).unwrap();
+    let before = version();
+    env.run_ok(&repo, &["sync"]);
+    assert_eq!(version(), before);
+    conv.execute("UPDATE steps SET status = 3 WHERE idx = 2", []).unwrap();
+    env.run_ok(&repo, &["sync"]);
+    assert_eq!(db.query_row("SELECT count(*) FROM events WHERE session_id = 'ag1'", [], |r| r.get::<_, i64>(0)).unwrap(), 3);
+
     // Rewrite Codex file (prefix edit + new turn) and verify replay deduplicates existing turns
     let mut raw = fs::read_to_string(&codex_path).unwrap();
     raw = raw.replacen("\"main\"", "\"main-renamed\"", 1);
@@ -278,6 +289,12 @@ fn mcp_tools_search_read_append_and_caller_exclusion() {
     assert!(!hits.is_empty());
     assert_eq!(hits[0]["role"], "decision");
     assert!(hits.iter().all(|h| h["session_id"] != "caller" && h["role"] != "tool_call" && h["role"] != "tool_result"));
+
+    let text = "-----BEGIN α -----BEGIN sk-1234567890abcdef\n-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----";
+    mcp.call("memory_append", json!({"content":text}), None);
+    let db = Connection::open(repo.join(".git/rem.db")).unwrap();
+    let stored: String = db.query_row("SELECT content FROM events ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(stored, "-----BEGIN α -----BEGIN sk-[REDACTED]\n[PRIVATE KEY REDACTED]");
 
     // Read chronologically across thread (provider transcript + manual decision) with role filter & pagination
     let page = mcp.call("memory_read", json!({"thread_id":"thr-1","roles":["user","decision"],"start_seq":0,"end_seq":0}), None);
@@ -343,6 +360,14 @@ fn t3_thread_linking_and_cross_project_adoption() {
         json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Unrelated secret in other project"}]}}),
     ]);
 
+    // Only the adopted child has permission to contribute a subagent-only log.
+    let dir = claude_dir(&env.0, &other);
+    for sid in ["child-s", "stranger-s"] {
+        let sub = dir.join(sid).join("subagents");
+        fs::create_dir_all(&sub).unwrap();
+        let msg = json!({"type":"assistant","sessionId":sid,"agentId":"a","message":{"content":"Subagent reply"}});
+        fs::write(sub.join("agent-a.jsonl"), format!("{msg}\n")).unwrap();
+    }
     let t3_dir = env.0.join(".t3/userdata");
     fs::create_dir_all(&t3_dir).unwrap();
     let t3 = Connection::open(t3_dir.join("statev2.sqlite")).unwrap();
@@ -378,6 +403,8 @@ fn t3_thread_linking_and_cross_project_adoption() {
     assert_eq!(find("main-s").unwrap()["thread_id"], "parent-t");
     assert_eq!(find("fork-s").unwrap()["thread_id"], "fork-t");
     assert_eq!(find("child-s").unwrap()["origin"], json!(other));
+    assert_eq!(find("child-s:subagent:a").unwrap()["origin"], json!(other));
+    assert!(find("stranger-s:subagent:a").is_none());
     assert!(find("stranger-s").is_none());
     mcp.finish();
 }

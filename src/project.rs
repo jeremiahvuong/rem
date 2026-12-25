@@ -29,6 +29,146 @@ fn env_path(name: &str) -> Option<PathBuf> {
     env::var(name).ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from)
 }
 
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    env_path("HOME").or_else(|| {
+        #[cfg(windows)]
+        {
+            env_path("USERPROFILE").or_else(|| {
+                Some(PathBuf::from(format!("{}{}", env::var("HOMEDRIVE").ok()?, env::var("HOMEPATH").ok()?)))
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    })
+}
+
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: &Path) -> Option<PathBuf> {
+    let s = path.to_str()?;
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return Some(PathBuf::from(format!(r"\\{rest}")));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest.as_bytes().get(1) == Some(&b':') {
+            return Some(PathBuf::from(rest));
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
+    let Some(candidate) = strip_verbatim_prefix(&path) else { return path };
+    let Some(s) = candidate.to_str() else { return path };
+    if s.len() >= 248 || s.split('\\').any(|seg| seg.ends_with([' ', '.'])) {
+        return path;
+    }
+    candidate
+}
+
+#[cfg(not(windows))]
+pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
+    path
+}
+
+pub(crate) fn comparable_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(stripped) = strip_verbatim_prefix(path) {
+        return stripped;
+    }
+    path.to_path_buf()
+}
+
+pub(crate) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(path).map(strip_verbatim)
+}
+
+fn file_uri_rest_to_path(rest: &str) -> Option<String> {
+    #[cfg(not(windows))]
+    {
+        let (_, path) = rest.split_once('/')?;
+        Some(format!("/{}", percent_decode(path, false)))
+    }
+    #[cfg(windows)]
+    {
+        let decoded = percent_decode(rest, false);
+        let b = decoded.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            return Some(decoded[1..].to_owned());
+        }
+        if decoded.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("localhost/")) {
+            let tail = &decoded[10..];
+            let tb = tail.as_bytes();
+            if tb.len() >= 2 && tb[0].is_ascii_alphabetic() && tb[1] == b':' {
+                return Some(tail.to_owned());
+            }
+        }
+        if !decoded.starts_with(['/', '\\']) && !(b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
+            return Some(format!("//{decoded}"));
+        }
+        Some(decoded)
+    }
+}
+
+pub(crate) fn file_uri_to_path(uri: &str) -> Option<String> {
+    file_uri_rest_to_path(uri.strip_prefix("file://")?)
+}
+
+#[cfg(windows)]
+fn msys_drive_path(s: &str) -> Option<PathBuf> {
+    let b = s.as_bytes();
+    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b'/' {
+        return Some(PathBuf::from(format!("{}:{}", b[1] as char, &s[2..])));
+    }
+    None
+}
+
+#[cfg(windows)]
+fn is_unqualified_rooted(s: &str) -> bool {
+    (s.starts_with('/') && !s.starts_with("//")) || (s.starts_with('\\') && !s.starts_with("\\\\"))
+}
+
+fn expand_tilde(path: &str) -> Option<Option<PathBuf>> {
+    if !path.starts_with('~') {
+        return Some(None);
+    }
+    let home = env_path("HOME").or_else(|| {
+        #[cfg(windows)]
+        {
+            let up = env_path("USERPROFILE");
+            let hd = env::var("HOMEDRIVE").ok().zip(env::var("HOMEPATH").ok()).map(|(d, p)| PathBuf::from(format!("{d}{p}")));
+            match (up, hd) {
+                (Some(a), Some(b))
+                    if !comparable_path(&a)
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&comparable_path(&b).to_string_lossy()) =>
+                {
+                    None
+                }
+                (a, b) => a.or(b),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    })?;
+    if path == "~" {
+        return Some(Some(home));
+    }
+    let rest = path
+        .strip_prefix("~/")
+        .or_else(|| cfg!(windows).then(|| path.strip_prefix("~\\")).flatten())?;
+    let rest = if cfg!(windows) {
+        rest.trim_start_matches(['/', '\\'])
+    } else {
+        rest.trim_start_matches('/')
+    };
+    Some(Some(if rest.is_empty() { home } else { home.join(rest) }))
+}
+
 impl ProjectContext {
     pub fn resolve(dir: Option<&Path>) -> Result<Self, String> {
         let base = dir
@@ -43,16 +183,18 @@ impl ProjectContext {
     }
 
     pub fn mcp_target(&mut self, path: &Path) -> Result<Self, String> {
-        let base = fs::canonicalize(path)
+        let base = canonicalize(path)
             .ok()
             .filter(|d| d.is_dir())
             .ok_or_else(|| format!("invalid project_dir: expected an existing directory: {}", path.display()))?;
-        if self.git.is_none() && base == self.canonical_root {
+        let base_cmp = comparable_path(&base);
+        let root_cmp = comparable_path(&self.canonical_root);
+        if self.git.is_none() && base_cmp == root_cmp {
             return Ok(self.clone());
         }
         let git = discover_on_disk(&base);
         if let (Some(a), Some(b)) = (&self.git, &git) {
-            if a.common_dir == b.common_dir {
+            if comparable_path(&a.common_dir) == comparable_path(&b.common_dir) {
                 let mut target = self.clone();
                 target.git = Some(GitRepo { git_dir: b.git_dir.clone(), ..a.clone() });
                 return Ok(target);
@@ -63,10 +205,10 @@ impl ProjectContext {
             if self.owns(&base) {
                 return Ok(self.clone());
             }
-        } else if git.is_none() && base.starts_with(&self.canonical_root) {
+        } else if git.is_none() && base_cmp.starts_with(&root_cmp) {
             if let Some(dir) = base
                 .ancestors()
-                .take_while(|d| *d != self.canonical_root)
+                .take_while(|d| comparable_path(d) != root_cmp)
                 .find(|d| fallback_db_path(d).is_ok_and(|p| p.exists()))
             {
                 return Self::from_parts(dir.to_path_buf(), None, None);
@@ -86,7 +228,8 @@ impl ProjectContext {
                 let path = canonicalize_best_effort(&p).unwrap_or(p);
                 if path.ends_with("rem.db")
                     && path.parent().is_some_and(|dir| {
-                        git.as_ref().map(|r| r.common_dir.as_path()) != Some(dir) && is_bare_or_git_dir(dir)
+                        git.as_ref().map(|r| comparable_path(&r.common_dir)) != Some(comparable_path(dir))
+                            && is_bare_or_git_dir(dir)
                     })
                 {
                     return Err(format!("{} belongs to a different project", path.display()));
@@ -113,10 +256,14 @@ impl ProjectContext {
             ctx.canonical_root = repo
                 .checkout
                 .as_ref()
-                .filter(|d| ctx.worktree_roots.contains(d))
+                .and_then(|d| {
+                    let dc = comparable_path(d);
+                    ctx.worktree_roots.iter().find(|r| comparable_path(r) == dc)
+                })
                 .unwrap_or(&repo.common_dir)
                 .clone();
-            if !ctx.worktree_roots.contains(&base) && ctx.owns(&base) {
+            let base_cmp = comparable_path(&base);
+            if !ctx.worktree_roots.iter().any(|r| comparable_path(r) == base_cmp) && ctx.owns(&base) {
                 ctx.claude_hint_dir = Some(base);
             }
         }
@@ -154,13 +301,15 @@ impl ProjectContext {
         if !path.is_absolute() {
             return false;
         }
-        let Ok(canon) = fs::canonicalize(path) else {
+        let Ok(canon) = canonicalize(path) else {
             return false;
         };
-        let Some(root) = self
+        let canon_cmp = comparable_path(&canon);
+        let Some(root_cmp) = self
             .worktree_roots
             .iter()
-            .filter(|r| canon.starts_with(r))
+            .map(|r| comparable_path(r))
+            .filter(|r| canon_cmp.starts_with(r))
             .max_by_key(|r| r.as_os_str().len())
         else {
             return false;
@@ -168,15 +317,17 @@ impl ProjectContext {
         canon.is_dir()
             && canon
                 .ancestors()
-                .take_while(|dir| *dir != root)
+                .take_while(|dir| comparable_path(dir) != root_cmp)
                 .all(|dir| matches!(repo_at(dir), RepoAt::Absent))
     }
 
     pub(crate) fn missing_project_dir(&self, path: &Path) -> bool {
         path.is_absolute()
             && !path.is_dir()
-            && canonicalize_best_effort(path)
-                .is_some_and(|p| self.worktree_roots.iter().any(|r| p.starts_with(r)))
+            && canonicalize_best_effort(path).is_some_and(|p| {
+                let p = comparable_path(&p);
+                self.worktree_roots.iter().any(|r| p.starts_with(comparable_path(r)))
+            })
     }
 
     pub(crate) fn remotes(&self) -> Option<ProjectRemotes> {
@@ -190,7 +341,7 @@ fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
     }
     let (mut missing, mut cur) = (Vec::new(), path);
     loop {
-        if let Ok(mut out) = fs::canonicalize(cur) {
+        if let Ok(mut out) = canonicalize(cur) {
             out.extend(missing.into_iter().rev());
             return Some(out);
         }
@@ -214,7 +365,7 @@ enum RepoAt {
 fn read_gitfile(marker: &Path) -> Option<PathBuf> {
     let raw = fs::read_to_string(marker).ok()?;
     let path = raw.trim().strip_prefix("gitdir:")?.trim();
-    let dir = (!path.is_empty()).then(|| fs::canonicalize(marker.parent()?.join(path)).ok())??;
+    let dir = (!path.is_empty()).then(|| canonicalize(&marker.parent()?.join(path)).ok())??;
     dir.join("HEAD").is_file().then_some(dir)
 }
 
@@ -235,7 +386,7 @@ fn repo_at(dir: &Path) -> RepoAt {
         return read_gitfile(&marker).map_or(RepoAt::Broken, RepoAt::Checkout);
     }
     if meta.is_dir() {
-        if let Some(p) = fs::canonicalize(marker).ok().filter(|p| p.join("HEAD").is_file()) {
+        if let Some(p) = canonicalize(&marker).ok().filter(|p| p.join("HEAD").is_file()) {
             return RepoAt::Checkout(p);
         }
     }
@@ -250,7 +401,7 @@ fn is_bare_or_git_dir(dir: &Path) -> bool {
 
 fn common_dir(git_dir: &Path) -> Option<PathBuf> {
     match fs::read_to_string(git_dir.join("commondir")) {
-        Ok(raw) if !raw.trim().is_empty() => fs::canonicalize(git_dir.join(raw.trim())).ok().filter(|p| p.is_dir()),
+        Ok(raw) if !raw.trim().is_empty() => canonicalize(&git_dir.join(raw.trim())).ok().filter(|p| p.is_dir()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Some(git_dir.to_owned()),
         _ => None,
     }
@@ -263,7 +414,7 @@ fn discover_git(base: &Path) -> Option<GitRepo> {
     if GIT_ENVS.iter().any(|v| env::var_os(v).is_some()) {
         let resolve = |flag| {
             let p = git_cmd(Command::new("git").current_dir(base), &["rev-parse", flag])?;
-            fs::canonicalize(base.join(p)).ok()
+            canonicalize(&base.join(p)).ok()
         };
         return Some(GitRepo {
             git_dir: resolve("--git-dir")?,
@@ -280,8 +431,8 @@ fn discover_on_disk(base: &Path) -> Option<GitRepo> {
         let (git_dir, checkout) = match repo_at(dir) {
             RepoAt::Absent => continue,
             RepoAt::Broken => return None,
-            RepoAt::Checkout(g) => (g, Some(dir.to_owned())),
-            RepoAt::Admin => (dir.to_owned(), None),
+            RepoAt::Checkout(g) => (g, Some(strip_verbatim(dir.to_owned()))),
+            RepoAt::Admin => (strip_verbatim(dir.to_owned()), None),
         };
         return Some(GitRepo {
             common_dir: common_dir(&git_dir)?,
@@ -343,7 +494,7 @@ fn read_core_config(common_dir: &Path) -> (Option<PathBuf>, bool) {
             if let Some((k, v)) = line.split_once('=') {
                 let (k, v) = (k.trim(), v.trim().trim_matches('"'));
                 if k.eq_ignore_ascii_case("worktree") && !v.is_empty() {
-                    worktree = fs::canonicalize(common_dir.join(v)).ok();
+                    worktree = canonicalize(&common_dir.join(v)).ok();
                 } else if k.eq_ignore_ascii_case("bare") {
                     bare = is_git_true(v);
                 }
@@ -362,9 +513,9 @@ fn read_linked_worktrees(common: &Path) -> Vec<PathBuf> {
     entries
         .flatten()
         .filter_map(|e| {
-            let admin = fs::canonicalize(e.path()).ok()?;
+            let admin = canonicalize(&e.path()).ok()?;
             let marker = admin.join(fs::read_to_string(admin.join("gitdir")).ok()?.trim());
-            let root = marker.ends_with(".git").then(|| fs::canonicalize(marker.parent()?).ok())??;
+            let root = marker.ends_with(".git").then(|| canonicalize(marker.parent()?).ok())??;
             match repo_at(&root) {
                 RepoAt::Checkout(g) if g == admin && common_dir(&admin)? == common => Some(root),
                 _ => None,
@@ -422,16 +573,28 @@ fn git_cmd(cmd: &mut Command, args: &[&str]) -> Option<String> {
 }
 
 fn fallback_db_path(dir: &Path) -> Result<PathBuf, String> {
-    let home = env::var("HOME").map_err(|_| "HOME env var not set".to_string())?;
-    let slug: String = dir
+    let home = home_dir().ok_or_else(|| "HOME/USERPROFILE env var not set".to_string())?;
+    let clean = strip_verbatim(dir.to_path_buf());
+    let slug: String = clean
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("project")
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect();
-    let hash = fnv1a_64(dir.to_string_lossy().as_bytes());
-    Ok(PathBuf::from(home).join(".local/share/rem").join(format!("{slug}-{hash:016x}.db")))
+    let base = home.join(".local/share/rem");
+    let db = |p: &Path| base.join(format!("{slug}-{:016x}.db", fnv1a_64(p.to_string_lossy().as_bytes())));
+    let target = db(&clean);
+    #[cfg(windows)]
+    if !target.exists() {
+        if let Ok(raw) = fs::canonicalize(&clean) {
+            let legacy = db(&raw);
+            if legacy != target && legacy.exists() {
+                return Ok(legacy);
+            }
+        }
+    }
+    Ok(target)
 }
 
 pub(crate) fn git_for_dir(dir: &Path) -> Command {
@@ -471,10 +634,14 @@ pub(crate) struct ProjectRemotes {
     needs_cache_probe: bool,
     has_include_if: bool,
     has_global_ssh_command: bool,
+    unverifiable_remote: bool,
 }
 
 impl ProjectRemotes {
     pub fn key(&self) -> Result<&str, &'static str> {
+        if self.unverifiable_remote {
+            return Err("Could not verify Git sync destination");
+        }
         self.key.as_deref().ok_or("Cannot resolve a relative Git remote without the primary checkout. Use an absolute URL or configure core.worktree.")
     }
 
@@ -491,18 +658,22 @@ impl ProjectRemotes {
     }
 
     pub fn contains(&self, target: &str) -> bool {
-        self.urls.contains(&normalize_git_url(target, Path::new("")))
+        normalize_git_url(target, Path::new("")).is_some_and(|u| self.urls.contains(&u))
     }
 
     pub fn check_destination(&self, cache: &Path, target: &str) -> Result<(), String> {
         const SAME: &str = "Choose a separate private Git repository for memory sync. This target is the project's own remote or checkout.";
         const UNKNOWN: &str = "Could not verify Git sync destination";
-        self.key()?;
-        if self.contains(target) {
-            return Err(SAME.into());
+        if self.unverifiable_remote {
+            return Err(UNKNOWN.into());
         }
+        self.key()?;
         if target.contains(['\r', '\n']) {
             return Err(UNKNOWN.into());
+        }
+        let norm = normalize_git_url(target, Path::new("")).ok_or(UNKNOWN)?;
+        if self.urls.contains(&norm) {
+            return Err(SAME.into());
         }
         if !self.needs_cache_probe
             && !cache.join("remotes").exists()
@@ -518,7 +689,8 @@ impl ProjectRemotes {
             if name != probe && name != target {
                 continue;
             }
-            if self.contains(url) {
+            let probed = normalize_git_url(url, Path::new("")).ok_or(UNKNOWN)?;
+            if self.urls.contains(&probed) {
                 return Err(SAME.into());
             }
             if name == probe {
@@ -569,7 +741,7 @@ fn read_remotes(repo: &GitRepo) -> Option<ProjectRemotes> {
         }
     }
     let mut project = ProjectRemotes::default();
-    project.urls.push(format!("file://{}", repo.common_dir.display()));
+    project.urls.push(format!("file://{}", comparable_path(&repo.common_dir).display()));
     let (mut worktree_config, mut shared): (bool, Option<Vec<String>>) = (false, None);
 
     for (dir, root) in std::iter::once((repo.common_dir.clone(), main)).chain(linked) {
@@ -577,7 +749,13 @@ fn read_remotes(repo: &GitRepo) -> Option<ProjectRemotes> {
         let inherits = !(primary || project.has_include_if || worktree_config && dir.join("config.worktree").is_file());
         if inherits {
             if let Some(rel) = &shared {
-                project.urls.extend(rel.iter().map(|u| normalize_git_url(u, &root)));
+                for u in rel {
+                    let Some(norm) = normalize_git_url(u, &root) else {
+                        project.unverifiable_remote = true;
+                        return Some(project);
+                    };
+                    project.urls.push(norm);
+                }
                 continue;
             }
         }
@@ -638,22 +816,29 @@ fn read_remotes(repo: &GitRepo) -> Option<ProjectRemotes> {
             } else {
                 fetches[chosen]
             };
-            let norm = normalize_git_url(fetch, &root);
-            let tail = norm.rsplit('/').next().filter(|t| !t.is_empty())?;
+            let Some(norm) = normalize_git_url(fetch, &root) else {
+                project.unverifiable_remote = true;
+                return Some(project);
+            };
+            let tail = norm.rsplit(['/', '\\']).next().filter(|t| !t.is_empty())?;
             project.key = Some(format!("{}-{:016x}", sanitize_slug(tail, "repo"), fnv1a_64(norm.as_bytes())));
         }
         let missing_primary = root == repo.common_dir && !is_bare;
         let (mut relative, raw_count) = (Vec::new(), raw.len());
         raw.extend(listed_urls(&listing).map(|(_, u, _)| u));
         for (i, url) in raw.into_iter().enumerate() {
-            if Path::new(url).is_relative() && !url.split('/').next()?.contains(':') {
+            if Path::new(url).is_relative() && !url.starts_with('~') && !url.split('/').next()?.contains(':') {
                 if missing_primary && (!rewrites || i >= raw_count) {
                     project.key = None;
                     return Some(project);
                 }
                 relative.push(url.to_owned());
             }
-            project.urls.push(normalize_git_url(url, &root));
+            let Some(norm) = normalize_git_url(url, &root) else {
+                project.unverifiable_remote = true;
+                return Some(project);
+            };
+            project.urls.push(norm);
         }
         if inherits || (primary && (!worktree_config || !scoped)) {
             shared = Some(relative);
@@ -662,7 +847,7 @@ fn read_remotes(repo: &GitRepo) -> Option<ProjectRemotes> {
     Some(project)
 }
 
-fn normalize_git_url(raw: &str, root: &Path) -> String {
+fn normalize_git_url(raw: &str, root: &Path) -> Option<String> {
     let raw = raw.trim();
     let (scheme, rest) = raw.split_once("://").unwrap_or(("", raw));
     let scheme = scheme.to_ascii_lowercase();
@@ -689,20 +874,49 @@ fn normalize_git_url(raw: &str, root: &Path) -> String {
     }
     if host.is_empty() || scheme == "file" {
         let path = if scheme == "file" {
-            Path::new("/").join(percent_decode(path, false))
+            let p = file_uri_rest_to_path(rest)?;
+            #[cfg(windows)]
+            {
+                if let Some(drive) = msys_drive_path(&p) {
+                    drive
+                } else if is_unqualified_rooted(&p) {
+                    return None;
+                } else {
+                    PathBuf::from(p)
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                PathBuf::from(p)
+            }
+        } else if let Some(expanded) = expand_tilde(path)? {
+            expanded
         } else {
-            root.join(path)
+            #[cfg(windows)]
+            {
+                if let Some(drive) = msys_drive_path(path) {
+                    drive
+                } else if is_unqualified_rooted(path) {
+                    return None;
+                } else {
+                    root.join(path)
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                root.join(path)
+            }
         };
         let local = |p: &Path| match repo_at(p) {
             RepoAt::Checkout(d) => common_dir(&d),
-            RepoAt::Admin => common_dir(&fs::canonicalize(p).ok()?),
+            RepoAt::Admin => common_dir(&canonicalize(p).ok()?),
             _ if p.is_file() => common_dir(&read_gitfile(p)?),
             _ => None,
         };
         let dir = local(&path)
-            .or_else(|| local(Path::new(&format!("{}.git", path.to_string_lossy().trim_end_matches('/')))))
-            .unwrap_or_else(|| fs::canonicalize(&path).unwrap_or(path));
-        return format!("file://{}", dir.display());
+            .or_else(|| local(Path::new(&format!("{}.git", path.to_string_lossy().trim_end_matches(['/', '\\'])))))
+            .unwrap_or_else(|| canonicalize(&path).unwrap_or(path));
+        return Some(format!("file://{}", comparable_path(&dir).display()));
     }
     let path = path.trim_start_matches('/').split(['?', '#']).next().unwrap_or_default();
     let mut norm = format!("{host}/{path}");
@@ -710,7 +924,7 @@ fn normalize_git_url(raw: &str, root: &Path) -> String {
         norm.make_ascii_lowercase();
     }
     norm.truncate(norm.trim_end_matches('/').len());
-    norm.strip_suffix(".git").unwrap_or(&norm).trim_end_matches('/').to_owned()
+    Some(norm.strip_suffix(".git").unwrap_or(&norm).trim_end_matches('/').to_owned())
 }
 
 fn sanitize_slug(raw: &str, fallback: &str) -> String {

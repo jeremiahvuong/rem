@@ -44,7 +44,7 @@ pub(crate) fn open_foreign(path: &Path) -> Option<Connection> {
     } else {
         "immutable=1"
     };
-    let p = path
+    let p = crate::project::strip_verbatim(path.to_path_buf())
         .to_string_lossy()
         .replace('%', "%25")
         .replace('?', "%3f")
@@ -1252,6 +1252,20 @@ fn require_initialized(ctx: &ProjectContext) -> Result<(), String> {
     ))
 }
 
+fn owners_match(stored: &str, expected: &str) -> bool {
+    if stored == expected {
+        return true;
+    }
+    #[cfg(windows)]
+    for prefix in ["git:", "dir:"] {
+        if let (Some(a), Some(b)) = (stored.strip_prefix(prefix), expected.strip_prefix(prefix)) {
+            return crate::project::comparable_path(Path::new(a))
+                == crate::project::comparable_path(Path::new(b));
+        }
+    }
+    false
+}
+
 fn verify_owner(conn: &Connection, ctx: &ProjectContext, allow_unbound: bool) -> Result<(), String> {
     let has_meta: bool = conn
         .query_row(
@@ -1269,7 +1283,7 @@ fn verify_owner(conn: &Connection, ctx: &ProjectContext, allow_unbound: bool) ->
     };
     let path = ctx.db_path.display();
     match actual {
-        Some(owner) if owner == ctx.owner_key() => Ok(()),
+        Some(owner) if owners_match(&owner, &ctx.owner_key()) => Ok(()),
         Some(owner) => Err(format!("override db {path} belongs to a different project ({owner})")),
         None if allow_unbound => Ok(()),
         None => Err(format!("override db {path} is not bound to a project. Run `rem init` in this project to bind it.")),

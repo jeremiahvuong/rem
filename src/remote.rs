@@ -100,7 +100,7 @@ pub fn data_dir() -> PathBuf {
         .ok()
         .filter(|d| !d.trim().is_empty())
         .map(|d| PathBuf::from(d.trim()))
-        .unwrap_or_else(|| PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into())).join(".local/share/rem"))
+        .unwrap_or_else(|| crate::project::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".local/share/rem"))
 }
 
 pub fn target() -> Option<String> {
@@ -151,6 +151,7 @@ fn machine_label() -> Option<String> {
             let raw = env::var("HOSTNAME")
                 .ok()
                 .filter(|h| !h.trim().is_empty())
+                .or_else(|| env::var("COMPUTERNAME").ok().filter(|h| !h.trim().is_empty()))
                 .or_else(|| {
                     let out = Command::new("hostname").stdin(Stdio::null()).output().ok()?;
                     Some(String::from_utf8_lossy(&out.stdout).into_owned())

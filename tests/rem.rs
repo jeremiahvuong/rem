@@ -10,13 +10,33 @@ static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
 struct Env(PathBuf);
 
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(s) = path.to_str() {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            if rest.as_bytes().get(1) == Some(&b':') {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+fn file_uri(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') { format!("file://{s}") } else { format!("file:///{s}") }
+}
+
 impl Env {
     fn new(name: &str) -> Self {
         let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("rem-{name}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        Self(dir.canonicalize().unwrap())
+        Self(strip_verbatim(dir.canonicalize().unwrap()))
     }
 
     fn git(&self, dir: &Path, args: &[&str]) {
@@ -204,8 +224,8 @@ fn init_sync_and_multi_agent_ingestion() {
     let summaries = Connection::open(ag.join("conversation_summaries.db")).unwrap();
     summaries.execute_batch(&format!(
         "CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT, workspace_uris TEXT);
-         INSERT INTO conversation_summaries VALUES ('ag1', 'AG Title', '[\"file://{}\"]');",
-        repo.display()
+         INSERT INTO conversation_summaries VALUES ('ag1', 'AG Title', '[{}]');",
+        serde_json::to_string(&file_uri(&repo)).unwrap()
     )).unwrap();
     let conv = Connection::open(ag.join("conversations/ag1.db")).unwrap();
     conv.execute_batch("CREATE TABLE steps(idx INTEGER, step_type INTEGER, status INTEGER, step_payload BLOB);").unwrap();
@@ -506,9 +526,62 @@ fn cross_machine_remote_sync() {
     let pushed_count: i64 = m2_db.query_row("SELECT COUNT(*) FROM events WHERE content = 'Background pushed handoff'", [], |r| r.get(0)).unwrap();
     assert_eq!(pushed_count, 1);
 
-    // Safety: refuse to sync into the project's own origin (even behind insteadOf) and scrub credentials
+    // Safety: refuse to sync into the project's own origin (even behind insteadOf / file:// aliases) and scrub credentials
     let same = cmd_for(&h1, &m1).env("REM_REMOTE", &origin).arg("sync").output().unwrap();
     assert!(!same.status.success());
+    let origin_uri = file_uri(&origin);
+    assert!(!cmd_for(&h1, &m1).env("REM_REMOTE", &origin_uri).arg("sync").output().unwrap().status.success());
+    #[cfg(not(windows))]
+    {
+        let host_uri = format!("file://myhost{}", origin.display());
+        assert!(!cmd_for(&h1, &m1).env("REM_REMOTE", &host_uri).arg("sync").output().unwrap().status.success());
+    }
+    #[cfg(windows)]
+    {
+        let msys = |p: &Path| {
+            let s = p.to_string_lossy().replace('\\', "/");
+            format!("/{}{}", s.as_bytes()[0].to_ascii_lowercase() as char, &s[2..])
+        };
+        for alias in [
+            format!("file://{}", msys(&origin)),
+            msys(&origin),
+            format!("file://{}", msys(&m1)),
+            format!("file://{}", origin_uri.strip_prefix("file://").unwrap().replacen(':', "%3A", 1)),
+        ] {
+            let out = cmd_for(&h1, &m1).env("REM_REMOTE", &alias).arg("sync").output().unwrap();
+            assert!(!out.status.success(), "expected destination guard to reject {alias}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("separate private Git repository"),
+                "expected same-repo guard error for {alias}, got: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        // Fail closed on unresolvable MSYS mounts and ~user aliases
+        for ambiguous in [
+            "/tmp/origin.git",
+            "file:///tmp/origin.git",
+            "/proc/cygdrive/c/origin.git",
+            "~otheruser/origin.git",
+        ] {
+            let out = cmd_for(&h1, &m1).env("REM_REMOTE", ambiguous).arg("sync").output().unwrap();
+            assert!(!out.status.success(), "expected destination guard to reject {ambiguous}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("Could not verify Git sync destination"),
+                "expected unverifiable-destination error for {ambiguous}, got: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        // Tilde home expansion catches ~/... and ~//... pointing at the project's own origin
+        for tilde in ["~/origin.git", "~//origin.git"] {
+            let tilde_out = cmd_for(&env.0, &m1).env("REM_REMOTE", tilde).arg("sync").output().unwrap();
+            assert!(!tilde_out.status.success(), "expected tilde guard to reject {tilde}");
+            assert!(
+                String::from_utf8_lossy(&tilde_out.stderr).contains("separate private Git repository"),
+                "expected tilde same-repo error for {tilde}, got: {}",
+                String::from_utf8_lossy(&tilde_out.stderr)
+            );
+        }
+    }
     let cred = cmd_for(&h1, &m1).env("REM_REMOTE", "https://bot:top-secret-pw@example.invalid/rem?t=leak").arg("sync").output().unwrap();
     assert!(!cred.status.success());
     assert!(!String::from_utf8_lossy(&cred.stderr).contains("top-secret-pw"));
@@ -555,4 +628,86 @@ fn v9_schema_upgrade_compatibility() {
     assert!(env.run_ok(&repo, &["search", "v10"]).contains("new [v10] memory"));
     let has_fp: bool = db.query_row("SELECT fingerprint IS NOT NULL FROM ingest_cursors LIMIT 1", [], |r| r.get(0)).unwrap();
     assert!(has_fp);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_userprofile_fallback_without_home() {
+    let env = Env::new("win-userprofile");
+    let repo = env.init_repo("my repo", None);
+    let cdir = claude_dir(&env.0, &repo);
+    fs::write(
+        cdir.join("w1.jsonl"),
+        format!(
+            "{}\n",
+            json!({"type":"user","sessionId":"w1","cwd":repo,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"Windows userprofile marker"}})
+        ),
+    ).unwrap();
+    let ag = env.0.join(".t3/userdata/providers/antigravity/inst1/antigravity-acp");
+    fs::create_dir_all(ag.join("conversations")).unwrap();
+    let summaries = Connection::open(ag.join("conversation_summaries.db")).unwrap();
+    let uri = file_uri(&repo).replace(' ', "%20");
+    summaries.execute_batch(&format!(
+        "CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT, workspace_uris TEXT);
+         INSERT INTO conversation_summaries VALUES ('wag1', 'Win AG', '[{}]');",
+        serde_json::to_string(&uri).unwrap()
+    )).unwrap();
+    let conv = Connection::open(ag.join("conversations/wag1.db")).unwrap();
+    conv.execute_batch("CREATE TABLE steps(idx INTEGER, step_type INTEGER, status INTEGER, step_payload BLOB);").unwrap();
+    let mut u = pb_ts(1_767_225_700);
+    u.extend(pb_ld(19, &pb_ld(2, b"Windows antigravity marker")));
+    conv.execute("INSERT INTO steps VALUES (0, 14, 3, ?1)", [&u]).unwrap();
+
+    let out = env
+        .rem(&repo)
+        .env_remove("HOME")
+        .env_remove("T3CODE_HOME")
+        .env_remove("REM_DATA_DIR")
+        .env("USERPROFILE", &env.0)
+        .arg("init")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "rem init: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains(r"\\?\"), "unexpected verbatim prefix in output: {stdout}");
+    assert!(stdout.contains("2 sessions"), "expected claude + antigravity ingested via USERPROFILE: {stdout}");
+
+    // Deep subdir (>=248 chars) inside a short repo still matches owns() and preserves clean project_root
+    let deep = repo.join("a".repeat(80)).join("b".repeat(80)).join("c".repeat(80));
+    let deep_v = PathBuf::from(format!(r"\\?\{}", deep.display()));
+    fs::create_dir_all(&deep_v).unwrap();
+    write_codex(&env.0, "deep1", "deep1", &deep_v, &[
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Deep subdir marker"}]}}),
+    ]);
+    let deep_out = env.rem(&repo).env_remove("HOME").env("USERPROFILE", &env.0).arg("sync").output().unwrap();
+    assert!(deep_out.status.success(), "deep sync: {}", String::from_utf8_lossy(&deep_out.stderr));
+    let deep_status = env.run_ok(&repo, &["status", deep_v.to_str().unwrap()]);
+    assert!(!deep_status.contains(r"\\?\"), "expected clean project_root from deep subdir: {deep_status}");
+    assert!(env.run_ok(&repo, &["search", "Deep"]).contains("[Deep] subdir marker"));
+
+    // Legacy \\?\ owner compatibility for REM_DB_PATH overrides
+    let other = env.init_repo("other", None);
+    let legacy_db = env.0.join("legacy-override.db");
+    assert!(env.rem(&repo).env("REM_DB_PATH", &legacy_db).arg("init").output().unwrap().status.success());
+    let raw_git = fs::canonicalize(repo.join(".git")).unwrap();
+    Connection::open(&legacy_db)
+        .unwrap()
+        .execute("UPDATE db_meta SET value = ?1 WHERE key = 'owner'", [format!("git:{}", raw_git.display())])
+        .unwrap();
+    assert!(env.rem(&repo).env("REM_DB_PATH", &legacy_db).arg("sync").output().unwrap().status.success());
+    assert!(!env.rem(&other).env("REM_DB_PATH", &legacy_db).arg("sync").output().unwrap().status.success());
+
+    // Legacy \\?\ hash continuity for non-git fallback DBs
+    let plain = env.0.join("legacy-plain");
+    fs::create_dir_all(&plain).unwrap();
+    let raw_plain = fs::canonicalize(&plain).unwrap();
+    let legacy_hash = raw_plain
+        .to_string_lossy()
+        .as_bytes()
+        .iter()
+        .fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    let legacy_plain_db = env.0.join(format!(".local/share/rem/legacy-plain-{legacy_hash:016x}.db"));
+    fs::create_dir_all(legacy_plain_db.parent().unwrap()).unwrap();
+    fs::copy(&legacy_db, &legacy_plain_db).unwrap();
+    assert!(env.run_ok(&plain, &["status"]).contains("initialized  : true"));
 }

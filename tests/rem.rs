@@ -526,9 +526,37 @@ fn cross_machine_remote_sync() {
     let pushed_count: i64 = m2_db.query_row("SELECT COUNT(*) FROM events WHERE content = 'Background pushed handoff'", [], |r| r.get(0)).unwrap();
     assert_eq!(pushed_count, 1);
 
-    // Safety: refuse to sync into the project's own origin (even behind insteadOf) and scrub credentials
+    // Safety: refuse to sync into the project's own origin (even behind insteadOf / file:// aliases) and scrub credentials
     let same = cmd_for(&h1, &m1).env("REM_REMOTE", &origin).arg("sync").output().unwrap();
     assert!(!same.status.success());
+    let origin_uri = file_uri(&origin);
+    assert!(!cmd_for(&h1, &m1).env("REM_REMOTE", &origin_uri).arg("sync").output().unwrap().status.success());
+    #[cfg(not(windows))]
+    {
+        let host_uri = format!("file://myhost{}", origin.display());
+        assert!(!cmd_for(&h1, &m1).env("REM_REMOTE", &host_uri).arg("sync").output().unwrap().status.success());
+    }
+    #[cfg(windows)]
+    {
+        let msys = |p: &Path| {
+            let s = p.to_string_lossy().replace('\\', "/");
+            format!("/{}{}", s.as_bytes()[0].to_ascii_lowercase() as char, &s[2..])
+        };
+        for alias in [
+            format!("file://{}", msys(&origin)),
+            msys(&origin),
+            format!("file://{}", msys(&m1)),
+            format!("file://{}", origin_uri.strip_prefix("file://").unwrap().replacen(':', "%3A", 1)),
+        ] {
+            let out = cmd_for(&h1, &m1).env("REM_REMOTE", &alias).arg("sync").output().unwrap();
+            assert!(!out.status.success(), "expected destination guard to reject {alias}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("separate private Git repository"),
+                "expected same-repo guard error for {alias}, got: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
     let cred = cmd_for(&h1, &m1).env("REM_REMOTE", "https://bot:top-secret-pw@example.invalid/rem?t=leak").arg("sync").output().unwrap();
     assert!(!cred.status.success());
     assert!(!String::from_utf8_lossy(&cred.stderr).contains("top-secret-pw"));
@@ -618,4 +646,30 @@ fn windows_userprofile_fallback_without_home() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(!stdout.contains(r"\\?\"), "unexpected verbatim prefix in output: {stdout}");
     assert!(stdout.contains("2 sessions"), "expected claude + antigravity ingested via USERPROFILE: {stdout}");
+
+    // Legacy \\?\ owner compatibility for REM_DB_PATH overrides
+    let other = env.init_repo("other", None);
+    let legacy_db = env.0.join("legacy-override.db");
+    assert!(env.rem(&repo).env("REM_DB_PATH", &legacy_db).arg("init").output().unwrap().status.success());
+    let raw_git = fs::canonicalize(repo.join(".git")).unwrap();
+    Connection::open(&legacy_db)
+        .unwrap()
+        .execute("UPDATE db_meta SET value = ?1 WHERE key = 'owner'", [format!("git:{}", raw_git.display())])
+        .unwrap();
+    assert!(env.rem(&repo).env("REM_DB_PATH", &legacy_db).arg("sync").output().unwrap().status.success());
+    assert!(!env.rem(&other).env("REM_DB_PATH", &legacy_db).arg("sync").output().unwrap().status.success());
+
+    // Legacy \\?\ hash continuity for non-git fallback DBs
+    let plain = env.0.join("legacy-plain");
+    fs::create_dir_all(&plain).unwrap();
+    let raw_plain = fs::canonicalize(&plain).unwrap();
+    let legacy_hash = raw_plain
+        .to_string_lossy()
+        .as_bytes()
+        .iter()
+        .fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    let legacy_plain_db = env.0.join(format!(".local/share/rem/legacy-plain-{legacy_hash:016x}.db"));
+    fs::create_dir_all(legacy_plain_db.parent().unwrap()).unwrap();
+    fs::copy(&legacy_db, &legacy_plain_db).unwrap();
+    assert!(env.run_ok(&plain, &["status"]).contains("initialized  : true"));
 }

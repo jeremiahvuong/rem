@@ -47,15 +47,21 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 #[cfg(windows)]
 pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
     let Some(s) = path.to_str() else { return path };
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
-    }
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
+    let candidate = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
         if rest.as_bytes().get(1) == Some(&b':') {
-            return PathBuf::from(rest);
+            rest.to_owned()
+        } else {
+            return path;
         }
+    } else {
+        return path;
+    };
+    if candidate.len() >= 248 || candidate.split('\\').any(|seg| seg.ends_with([' ', '.'])) {
+        return path;
     }
-    path
+    PathBuf::from(candidate)
 }
 
 #[cfg(not(windows))]
@@ -67,15 +73,19 @@ pub(crate) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
     fs::canonicalize(path).map(strip_verbatim)
 }
 
-pub(crate) fn file_uri_to_path(uri: &str) -> Option<String> {
-    let rest = uri.strip_prefix("file://")?;
-    let rest = rest
-        .get(..10)
-        .filter(|p| p.eq_ignore_ascii_case("localhost/"))
-        .map_or(rest, |_| &rest[9..]);
-    let decoded = percent_decode(rest, false);
+fn file_uri_rest_to_path(rest: &str) -> Option<String> {
+    #[cfg(not(windows))]
+    {
+        let (_, path) = rest.split_once('/')?;
+        Some(format!("/{}", percent_decode(path, false)))
+    }
     #[cfg(windows)]
     {
+        let rest = rest
+            .get(..10)
+            .filter(|p| p.eq_ignore_ascii_case("localhost/"))
+            .map_or(rest, |_| &rest[9..]);
+        let decoded = percent_decode(rest, false);
         let b = decoded.as_bytes();
         if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
             return Some(decoded[1..].to_owned());
@@ -83,8 +93,21 @@ pub(crate) fn file_uri_to_path(uri: &str) -> Option<String> {
         if !decoded.starts_with(['/', '\\']) && !(b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
             return Some(format!("//{decoded}"));
         }
+        Some(decoded)
     }
-    Some(decoded)
+}
+
+pub(crate) fn file_uri_to_path(uri: &str) -> Option<String> {
+    file_uri_rest_to_path(uri.strip_prefix("file://")?)
+}
+
+#[cfg(windows)]
+fn msys_drive_path(s: &str) -> Option<PathBuf> {
+    let b = s.as_bytes();
+    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b'/' {
+        return Some(PathBuf::from(format!("{}:{}", b[1] as char, &s[2..])));
+    }
+    None
 }
 
 impl ProjectContext {
@@ -488,8 +511,19 @@ fn fallback_db_path(dir: &Path) -> Result<PathBuf, String> {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect();
-    let hash = fnv1a_64(dir.to_string_lossy().as_bytes());
-    Ok(home.join(".local/share/rem").join(format!("{slug}-{hash:016x}.db")))
+    let base = home.join(".local/share/rem");
+    let db = |p: &Path| base.join(format!("{slug}-{:016x}.db", fnv1a_64(p.to_string_lossy().as_bytes())));
+    let target = db(dir);
+    #[cfg(windows)]
+    if !target.exists() {
+        if let Ok(raw) = fs::canonicalize(dir) {
+            let legacy = db(&raw);
+            if legacy != target && legacy.exists() {
+                return Ok(legacy);
+            }
+        }
+    }
+    Ok(target)
 }
 
 pub(crate) fn git_for_dir(dir: &Path) -> Command {
@@ -747,9 +781,24 @@ fn normalize_git_url(raw: &str, root: &Path) -> String {
     }
     if host.is_empty() || scheme == "file" {
         let path = if scheme == "file" {
-            PathBuf::from(file_uri_to_path(&format!("file://{rest}")).unwrap_or_else(|| format!("/{path}")))
+            let p = file_uri_rest_to_path(rest).unwrap_or_else(|| format!("/{path}"));
+            #[cfg(windows)]
+            {
+                msys_drive_path(&p).unwrap_or_else(|| PathBuf::from(p))
+            }
+            #[cfg(not(windows))]
+            {
+                PathBuf::from(p)
+            }
         } else {
-            root.join(path)
+            #[cfg(windows)]
+            {
+                msys_drive_path(path).unwrap_or_else(|| root.join(path))
+            }
+            #[cfg(not(windows))]
+            {
+                root.join(path)
+            }
         };
         let local = |p: &Path| match repo_at(p) {
             RepoAt::Checkout(d) => common_dir(&d),

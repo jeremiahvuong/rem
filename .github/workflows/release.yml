@@ -20,9 +20,9 @@ jobs:
       matrix:
         include:
           - name: macos
-            os: macos-15
-            targets: aarch64-apple-darwin,x86_64-apple-darwin
-            test_target: aarch64-apple-darwin
+            os: macos-15-intel
+            targets: x86_64-apple-darwin,aarch64-apple-darwin
+            test_target: x86_64-apple-darwin
             ext: tar.gz
           - name: linux-x64
             os: ubuntu-24.04

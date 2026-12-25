@@ -53,13 +53,49 @@ Starts a zero-dependency local web UI (`127.0.0.1`) to browse project memory dir
 
 > **Installing with an agent?** Point it at [INSTALL.md](https://raw.githubusercontent.com/jeremiahvuong/rem/main/INSTALL.md); it covers T3 Code (including the agents it launches), Claude Code, and Codex.
 
-Building rem requires Rust 1.89 or later.
+### Prebuilt binary (recommended)
+
+Prebuilt binaries and `SHA256SUMS` are published on [GitHub Releases](https://github.com/jeremiahvuong/rem/releases/latest) for macOS (`arm64`, `x86_64`), Linux (`x86_64`, `arm64`, static `musl`), and Windows (`x86_64`).
+
+**macOS & Linux:**
+
+```bash
+(set -euo pipefail
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64) target=aarch64-apple-darwin ;;
+  Darwin-x86_64) target=x86_64-apple-darwin ;;
+  Linux-x86_64) target=x86_64-unknown-linux-musl ;;
+  Linux-aarch64|Linux-arm64) target=aarch64-unknown-linux-musl ;;
+  *) echo "Unsupported platform; install from source with cargo" >&2; exit 1 ;;
+esac
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+mkdir -p ~/.local/bin
+curl -fsSL "https://github.com/jeremiahvuong/rem/releases/latest/download/rem-$target.tar.gz" | tar -xz -C "$tmp"
+mv -f "$tmp/rem" ~/.local/bin/rem)
+```
+
+**Windows (PowerShell):**
+
+```powershell
+$dir = "$env:LOCALAPPDATA\rem"
+New-Item -ItemType Directory -Force $dir | Out-Null
+$zip = Join-Path $env:TEMP "rem.zip"
+Invoke-WebRequest "https://github.com/jeremiahvuong/rem/releases/latest/download/rem-x86_64-pc-windows-msvc.zip" -OutFile $zip
+Expand-Archive $zip -DestinationPath $dir -Force
+Remove-Item $zip
+```
+
+### From source
+
+Building from source requires Rust 1.89 or later:
 
 ```bash
 cargo install --git https://github.com/jeremiahvuong/rem --locked
 ```
 
-Register once as a global MCP server in T3 Code (`command`: the absolute path to the binary, e.g. `/Users/<you>/.cargo/bin/rem`, `args`: `["mcp"]`). For standalone Claude Code or Codex, see [INSTALL.md](INSTALL.md). Then opt in per project:
+### Register & opt in
+
+Register once as a global MCP server in T3 Code (`command`: the absolute path to the binary, e.g. `/Users/<you>/.local/bin/rem`, `args`: `["mcp"]`). For standalone Claude Code or Codex, see [INSTALL.md](INSTALL.md). Then opt in per project:
 
 ```bash
 cd /path/to/project
@@ -95,4 +131,4 @@ Use `rem sync` to sync now and `rem status` to check peers and the last error. `
 
 ### Updates
 
-To update, re-run the `cargo install` command (cargo rebuilds when `main` has new commits), then restart your agents so running `rem mcp` servers pick up the new binary.
+Re-run the prebuilt install command above (or `cargo install --git https://github.com/jeremiahvuong/rem --locked` if installed from source), then restart your agents so running `rem mcp` servers pick up the new binary.

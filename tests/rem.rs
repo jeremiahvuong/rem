@@ -209,14 +209,30 @@ fn init_sync_and_multi_agent_ingestion() {
         format!("{}\n", json!({"type":"assistant","sessionId":"c1","agentId":"a1","timestamp":"2026-01-01T00:00:03Z","message":{"role":"assistant","content":"Subagent insight"}})),
     ).unwrap();
 
-    // 2. Codex (in main checkout) + tool call + secret + T3 replay skip
+    // 2. Codex (in main checkout) + tool call + secret + T3 replay skip + guardian skip + archived rollout
     let codex_secret = "ghp_1234567890abcdefghijklmnop";
-    let codex_path = write_codex(&env.0, "x1", "x1", &repo, &[
+    let codex_path = write_codex(&env.0, "2026-01-01T00-01-00-x1", "x1", &repo, &[
         json!({"type":"response_item","timestamp":"2026-01-01T00:01:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"[Historical user; thread=t1; item=1]\nSkipped replay"}]}}),
         json!({"type":"response_item","timestamp":"2026-01-01T00:01:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":format!("Codex prompt {codex_secret}")}]}}),
         json!({"type":"response_item","timestamp":"2026-01-01T00:01:02Z","payload":{"type":"function_call","name":"read_file","arguments":"{\"path\":\"src/lib.rs\"}"}}),
         json!({"type":"response_item","timestamp":"2026-01-01T00:01:03Z","payload":{"type":"function_call_output","output":"file contents"}}),
     ]);
+    fs::write(
+        env.0.join(".codex/sessions/2026/01/01/rollout-2026-01-01T00-02-00-g1.jsonl"),
+        [
+            json!({"type":"session_meta","payload":{"id":"g1","cwd":repo,"source":{"subagent":{"other":"guardian"}}}}),
+            json!({"type":"response_item","timestamp":"2026-01-01T00:02:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Guardian policy check"}]}}),
+        ].map(|v| v.to_string()).join("\n") + "\n",
+    ).unwrap();
+    let archived_dir = env.0.join(".codex/archived_sessions");
+    fs::create_dir_all(&archived_dir).unwrap();
+    fs::write(
+        archived_dir.join("rollout-2026-01-01T00-03-00-arch1.jsonl"),
+        [
+            json!({"type":"session_meta","payload":{"id":"arch1","cwd":repo,"git":{"branch":"main"}}}),
+            json!({"type":"response_item","timestamp":"2026-01-01T00:03:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Archived codex prompt"}]}}),
+        ].map(|v| v.to_string()).join("\n") + "\n",
+    ).unwrap();
 
     // 3. Antigravity (under T3CODE_HOME provider dir)
     let ag = env.0.join(".t3/userdata/providers/antigravity/inst1/antigravity-acp");
@@ -253,6 +269,10 @@ fn init_sync_and_multi_agent_ingestion() {
     assert!(all_text.contains("sk-ant-[REDACTED]") && all_text.contains("ghp_[REDACTED]"));
     assert!(all_text.contains("[image: image/png, 3 B]"));
     assert!(all_text.contains("Subagent insight") && all_text.contains("Antigravity nebula answer"));
+    assert!(all_text.contains("Archived codex prompt"));
+    assert!(!all_text.contains("Guardian policy check"));
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM sessions WHERE session_id = 'g1'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM sessions WHERE session_id = 'arch1'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     assert!(!all_text.contains("Skipped replay") && !all_text.contains("<t3_code_instructions>"));
 
     conv.execute("INSERT INTO steps VALUES (2, 14, 1, ?1)", [&u]).unwrap();
@@ -274,6 +294,14 @@ fn init_sync_and_multi_agent_ingestion() {
 
     let codex_count: i64 = db.query_row("SELECT COUNT(*) FROM events WHERE session_id = 'x1'", [], |r| r.get(0)).unwrap();
     assert_eq!(codex_count, 4); // 3 original + 1 new, zero duplicates
+
+    // Archiving a live Codex rollout reuses its live-path cursor key with zero writes or duplicates
+    fs::rename(&codex_path, archived_dir.join(codex_path.file_name().unwrap())).unwrap();
+    let before_archive = version();
+    env.run_ok(&repo, &["sync"]);
+    assert_eq!(version(), before_archive);
+    let codex_count_after: i64 = db.query_row("SELECT COUNT(*) FROM events WHERE session_id = 'x1'", [], |r| r.get(0)).unwrap();
+    assert_eq!(codex_count_after, 4);
     assert!(env.run_ok(&repo, &["search", "nebula"]).contains("Antigravity [nebula]"));
 }
 
@@ -308,6 +336,9 @@ fn mcp_tools_search_read_append_and_caller_exclusion() {
     assert!(!hits.is_empty());
     assert_eq!(hits[0]["role"], "decision");
     assert!(hits.iter().all(|h| h["session_id"] != "caller" && h["role"] != "tool_call" && h["role"] != "tool_result"));
+
+    let phrase = mcp.call("memory_search", json!({"query":"\"caching nonexistent_token\""}), Some("caller"));
+    assert!(phrase["hits"].as_array().unwrap().is_empty());
 
     let text = "-----BEGIN α -----BEGIN sk-1234567890abcdef\n-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----";
     mcp.call("memory_append", json!({"content":text}), None);

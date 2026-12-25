@@ -1454,17 +1454,14 @@ fn escape_fts_query(raw: &str, keep_ops: bool) -> String {
 }
 
 fn relaxed_or_query(raw: &str) -> Option<String> {
+    if raw.contains('"') {
+        return None;
+    }
     let words: Vec<&str> = raw.split_whitespace().collect();
     if words.len() < 2 || words.iter().any(|w| matches!(*w, "AND" | "OR" | "NOT")) {
         return None;
     }
-    let quoted: Vec<String> = words
-        .iter()
-        .map(|w| w.trim_matches('"'))
-        .filter(|w| !w.is_empty())
-        .map(quote_fts)
-        .collect();
-    (quoted.len() >= 2).then(|| quoted.join(" OR "))
+    Some(words.into_iter().map(quote_fts).collect::<Vec<_>>().join(" OR "))
 }
 
 pub fn sanitize_content_cow(input: &str) -> Cow<'_, str> {

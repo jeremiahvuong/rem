@@ -168,13 +168,21 @@ struct Jsonl {
 }
 
 impl Jsonl {
-    fn open(path: &Path, cursors: &CursorMap, recheck: impl FnOnce(&Cursor) -> bool) -> Option<Self> {
+    fn open(
+        path: &Path,
+        key_path: &Path,
+        cursors: &CursorMap,
+        recheck: impl FnOnce(&Cursor) -> bool,
+    ) -> Option<Self> {
         let (mtime, len) = file_mtime_and_len(path)?;
-        let key = path.to_string_lossy();
+        let key = key_path.to_string_lossy();
         if let Some(old) = cursors.get(key.as_ref()) {
             if old.unchanged(mtime, len) && !(old.seq == 0 && recheck(old)) {
                 return None;
             }
+        }
+        if key_path != path && key_path.exists() {
+            return None;
         }
         Some(Self {
             key: key.into_owned(),
@@ -465,7 +473,7 @@ fn ingest_claude_file(
     skipped_cursors: &mut Vec<(String, Cursor)>,
     stats: &mut SyncStats,
 ) -> Result<(), AppendError> {
-    let Some(mut log) = Jsonl::open(&path, cursors, |_| true) else {
+    let Some(mut log) = Jsonl::open(&path, &path, cursors, |_| true) else {
         return Ok(());
     };
     if !is_adopted {
@@ -605,20 +613,43 @@ fn sync_codex(
     stats: &mut SyncStats,
 ) -> Result<(), String> {
     let sessions_root = home.join(".codex/sessions");
-    if !sessions_root.is_dir() {
+    let archived_root = home.join(".codex/archived_sessions");
+    let mut files = Vec::new();
+    collect_jsonl_recursive(&sessions_root, &mut files);
+    let live_count = files.len();
+    collect_jsonl_recursive(&archived_root, &mut files);
+    if files.is_empty() {
         return Ok(());
     }
     let hashes: HashSet<u64> = adopted.iter().map(hash_val).collect();
-    let mut files = Vec::new();
-    collect_jsonl_recursive(&sessions_root, &mut files);
     let mut skipped = Vec::new();
-    let res = files.iter().try_for_each(|path| {
+    let res = files.iter().enumerate().try_for_each(|(i, path)| {
         stats.files_scanned += 1;
-        let r = ingest_codex_file(store, matcher, adopted, &hashes, path, scope, cursors, &mut skipped, stats);
+        let archived_key = (i >= live_count)
+            .then(|| archived_codex_key(&sessions_root, path))
+            .flatten();
+        let key_path = archived_key.as_deref().unwrap_or(path);
+        let r = ingest_codex_file(
+            store, matcher, adopted, &hashes, path, key_path, scope, cursors, &mut skipped, stats,
+        );
         stats.finish_file(r)
     });
     flush_skipped_cursors(store, cursors, skipped)?;
     res
+}
+
+fn archived_codex_key(sessions_root: &Path, path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let rest = name.strip_prefix("rollout-")?;
+    let b = rest.as_bytes();
+    if b.len() < 10
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !b[..4].iter().chain(&b[5..7]).chain(&b[8..10]).all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    Some(sessions_root.join(&rest[0..4]).join(&rest[5..7]).join(&rest[8..10]).join(name))
 }
 
 fn collect_jsonl_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -650,12 +681,15 @@ fn ingest_codex_file(
     adopted: &HashSet<String>,
     adopted_hashes: &HashSet<u64>,
     path: &Path,
+    key_path: &Path,
     scope: u64,
     cursors: &mut CursorMap,
     skipped_cursors: &mut Vec<(String, Cursor)>,
     stats: &mut SyncStats,
 ) -> Result<(), AppendError> {
-    let Some(mut log) = Jsonl::open(path, cursors, |o| o.codex_id_hash.is_none_or(|id| adopted_hashes.contains(&id))) else {
+    let Some(mut log) = Jsonl::open(path, key_path, cursors, |o| {
+        o.codex_id_hash.is_none_or(|id| adopted_hashes.contains(&id))
+    }) else {
         return Ok(());
     };
     let mut buf = Vec::new();
@@ -663,6 +697,7 @@ fn ingest_codex_file(
     let meta = serde_json::from_str::<Value>(first).unwrap_or_default();
     let payload = &meta["payload"];
     let valid = meta["type"] == "session_meta" && payload.is_object();
+    let guardian = payload["source"]["subagent"]["other"] == "guardian";
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("codex-session");
     let meta_id = ["id", "session_id"]
         .into_iter()
@@ -673,11 +708,11 @@ fn ingest_codex_file(
         return Ok(());
     }
     let provider_id = meta_id.unwrap_or_else(|| rollout_id(stem));
-    log.cursor.codex_id_hash = Some(hash_val(if valid { provider_id } else { "" }));
+    log.cursor.codex_id_hash = Some(hash_val(if valid && !guardian { provider_id } else { "" }));
     let cwd = payload["cwd"].as_str();
-    let eligible = valid && (adopted.contains(provider_id) || cwd.is_some_and(|c| matcher.matches(c)));
+    let eligible = valid && !guardian && (adopted.contains(provider_id) || cwd.is_some_and(|c| matcher.matches(c)));
     if !eligible {
-        if valid && cwd.is_some_and(|c| matcher.ctx().missing_project_dir(Path::new(c))) {
+        if valid && !guardian && cwd.is_some_and(|c| matcher.ctx().missing_project_dir(Path::new(c))) {
             return Ok(());
         }
         if let Some(old) = cursors.get(&log.key) {

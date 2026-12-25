@@ -7,7 +7,7 @@
 - Preserve append-only semantics on `events`; never add destructive background summarization or overwrite existing turns.
 - Keep `memory_query` strictly read-only (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` + a deny-by-default SQLite authorizer). Preserve query runtime limits and serialized response budgets.
 - Run `cargo test` and `cargo build --release` after edits.
-- Releases are built and published by `.github/workflows/release.yml` when pushing a `v<version>` tag matching `Cargo.toml`.
+- Releases are built and published automatically by `.github/workflows/release.yml` when a `Cargo.toml` version bump lands on `main` (or when pushing a matching `v<version>` tag).
 
 ## Research
 

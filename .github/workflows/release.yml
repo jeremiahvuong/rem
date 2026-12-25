@@ -2,8 +2,13 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
+    paths:
+      - Cargo.toml
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,8 +17,45 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  check:
+    name: Check release version
+    runs-on: ubuntu-24.04
+    outputs:
+      should_release: ${{ steps.version.outputs.should_release }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: version
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1 | tr -d '\r')
+          if [ -z "$version" ]; then
+            echo "Could not parse version from Cargo.toml" >&2
+            exit 1
+          fi
+          tag="v${version}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            if [ "${GITHUB_REF_NAME}" != "${tag}" ]; then
+              echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${tag}" >&2
+              exit 1
+            fi
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          elif git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
+            echo "Tag ${tag} already exists; skipping release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New version ${tag}; starting release."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build (${{ matrix.name }})
+    needs: check
+    if: needs.check.outputs.should_release == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -44,15 +86,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-
-      - name: Verify tag matches Cargo.toml
-        shell: bash
-        run: |
-          version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1 | tr -d '\r')
-          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${version}" >&2
-            exit 1
-          fi
 
       - name: Install musl-tools
         if: matrix.musl
@@ -98,7 +131,7 @@ jobs:
         run: |
           out=$("./target/${{ matrix.test_target }}/release/rem" --version | tr -d '\r')
           echo "$out"
-          [ "$out" = "rem ${GITHUB_REF_NAME#v}" ]
+          [ "$out" = "rem ${{ needs.check.outputs.version }}" ]
 
       - name: Package (Unix)
         if: matrix.ext == 'tar.gz'
@@ -127,7 +160,8 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [check, build]
+    if: needs.check.outputs.should_release == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -146,12 +180,12 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.check.outputs.tag }}
         run: |
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
           else
-            flags=(--title "$TAG" --generate-notes)
+            flags=(--target "$GITHUB_SHA" --title "$TAG" --generate-notes)
             if [[ "$TAG" == *-* ]]; then
               flags+=(--prerelease)
             fi

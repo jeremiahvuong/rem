@@ -13,34 +13,34 @@ env:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: aarch64-apple-darwin
+          - name: macos
             os: macos-15
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            test_target: aarch64-apple-darwin
             ext: tar.gz
-            run_tests: true
-          - target: x86_64-apple-darwin
-            os: macos-15
-            ext: tar.gz
-            run_tests: false
-          - target: x86_64-unknown-linux-musl
+          - name: linux-x64
             os: ubuntu-24.04
+            targets: x86_64-unknown-linux-musl
+            test_target: x86_64-unknown-linux-musl
             ext: tar.gz
             musl: true
-            run_tests: true
-          - target: aarch64-unknown-linux-musl
+          - name: linux-arm64
             os: ubuntu-24.04-arm
+            targets: aarch64-unknown-linux-musl
+            test_target: aarch64-unknown-linux-musl
             ext: tar.gz
             musl: true
-            run_tests: true
-          - target: x86_64-pc-windows-msvc
+          - name: windows-x64
             os: windows-latest
+            targets: x86_64-pc-windows-msvc
+            test_target: x86_64-pc-windows-msvc
             ext: zip
-            run_tests: true
 
     steps:
       - uses: actions/checkout@v7
@@ -63,14 +63,13 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.name }}
 
       - name: Test
-        if: matrix.run_tests
         shell: bash
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -78,9 +77,9 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-        run: cargo test --locked --target ${{ matrix.target }}
+        run: cargo test --locked --target ${{ matrix.test_target }}
 
-      - name: Build release binary
+      - name: Build release binaries
         shell: bash
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -88,13 +87,16 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: |
+          IFS=',' read -ra targets <<< "${{ matrix.targets }}"
+          for target in "${targets[@]}"; do
+            cargo build --release --locked --target "$target"
+          done
 
       - name: Smoke-test release binary
-        if: matrix.run_tests
         shell: bash
         run: |
-          out=$("./target/${{ matrix.target }}/release/rem" --version | tr -d '\r')
+          out=$("./target/${{ matrix.test_target }}/release/rem" --version | tr -d '\r')
           echo "$out"
           [ "$out" = "rem ${GITHUB_REF_NAME#v}" ]
 
@@ -103,19 +105,24 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          tar -czf "dist/rem-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" rem
+          IFS=',' read -ra targets <<< "${{ matrix.targets }}"
+          for target in "${targets[@]}"; do
+            tar -czf "dist/rem-${target}.tar.gz" -C "target/${target}/release" rem
+          done
 
       - name: Package (Windows)
         if: matrix.ext == 'zip'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -Path "target/${{ matrix.target }}/release/rem.exe" -DestinationPath "dist/rem-${{ matrix.target }}.zip" -Force
+          foreach ($target in "${{ matrix.targets }}".Split(',')) {
+            Compress-Archive -Path "target/$target/release/rem.exe" -DestinationPath "dist/rem-$target.zip" -Force
+          }
 
       - uses: actions/upload-artifact@v7
         with:
-          name: rem-${{ matrix.target }}
-          path: dist/rem-${{ matrix.target }}.${{ matrix.ext }}
+          name: rem-${{ matrix.name }}
+          path: dist/*
           if-no-files-found: error
 
   release:

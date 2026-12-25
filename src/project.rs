@@ -29,6 +29,64 @@ fn env_path(name: &str) -> Option<PathBuf> {
     env::var(name).ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from)
 }
 
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    env_path("HOME").or_else(|| {
+        #[cfg(windows)]
+        {
+            env_path("USERPROFILE").or_else(|| {
+                Some(PathBuf::from(format!("{}{}", env::var("HOMEDRIVE").ok()?, env::var("HOMEPATH").ok()?)))
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
+    let Some(s) = path.to_str() else { return path };
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest.as_bytes().get(1) == Some(&b':') {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+#[cfg(not(windows))]
+pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
+    path
+}
+
+pub(crate) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(path).map(strip_verbatim)
+}
+
+pub(crate) fn file_uri_to_path(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    let rest = rest
+        .get(..10)
+        .filter(|p| p.eq_ignore_ascii_case("localhost/"))
+        .map_or(rest, |_| &rest[9..]);
+    let decoded = percent_decode(rest, false);
+    #[cfg(windows)]
+    {
+        let b = decoded.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            return Some(decoded[1..].to_owned());
+        }
+        if !decoded.starts_with(['/', '\\']) && !(b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
+            return Some(format!("//{decoded}"));
+        }
+    }
+    Some(decoded)
+}
+
 impl ProjectContext {
     pub fn resolve(dir: Option<&Path>) -> Result<Self, String> {
         let base = dir
@@ -43,7 +101,7 @@ impl ProjectContext {
     }
 
     pub fn mcp_target(&mut self, path: &Path) -> Result<Self, String> {
-        let base = fs::canonicalize(path)
+        let base = canonicalize(path)
             .ok()
             .filter(|d| d.is_dir())
             .ok_or_else(|| format!("invalid project_dir: expected an existing directory: {}", path.display()))?;
@@ -154,7 +212,7 @@ impl ProjectContext {
         if !path.is_absolute() {
             return false;
         }
-        let Ok(canon) = fs::canonicalize(path) else {
+        let Ok(canon) = canonicalize(path) else {
             return false;
         };
         let Some(root) = self
@@ -190,7 +248,7 @@ fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
     }
     let (mut missing, mut cur) = (Vec::new(), path);
     loop {
-        if let Ok(mut out) = fs::canonicalize(cur) {
+        if let Ok(mut out) = canonicalize(cur) {
             out.extend(missing.into_iter().rev());
             return Some(out);
         }
@@ -214,7 +272,7 @@ enum RepoAt {
 fn read_gitfile(marker: &Path) -> Option<PathBuf> {
     let raw = fs::read_to_string(marker).ok()?;
     let path = raw.trim().strip_prefix("gitdir:")?.trim();
-    let dir = (!path.is_empty()).then(|| fs::canonicalize(marker.parent()?.join(path)).ok())??;
+    let dir = (!path.is_empty()).then(|| canonicalize(&marker.parent()?.join(path)).ok())??;
     dir.join("HEAD").is_file().then_some(dir)
 }
 
@@ -235,7 +293,7 @@ fn repo_at(dir: &Path) -> RepoAt {
         return read_gitfile(&marker).map_or(RepoAt::Broken, RepoAt::Checkout);
     }
     if meta.is_dir() {
-        if let Some(p) = fs::canonicalize(marker).ok().filter(|p| p.join("HEAD").is_file()) {
+        if let Some(p) = canonicalize(&marker).ok().filter(|p| p.join("HEAD").is_file()) {
             return RepoAt::Checkout(p);
         }
     }
@@ -250,7 +308,7 @@ fn is_bare_or_git_dir(dir: &Path) -> bool {
 
 fn common_dir(git_dir: &Path) -> Option<PathBuf> {
     match fs::read_to_string(git_dir.join("commondir")) {
-        Ok(raw) if !raw.trim().is_empty() => fs::canonicalize(git_dir.join(raw.trim())).ok().filter(|p| p.is_dir()),
+        Ok(raw) if !raw.trim().is_empty() => canonicalize(&git_dir.join(raw.trim())).ok().filter(|p| p.is_dir()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Some(git_dir.to_owned()),
         _ => None,
     }
@@ -263,7 +321,7 @@ fn discover_git(base: &Path) -> Option<GitRepo> {
     if GIT_ENVS.iter().any(|v| env::var_os(v).is_some()) {
         let resolve = |flag| {
             let p = git_cmd(Command::new("git").current_dir(base), &["rev-parse", flag])?;
-            fs::canonicalize(base.join(p)).ok()
+            canonicalize(&base.join(p)).ok()
         };
         return Some(GitRepo {
             git_dir: resolve("--git-dir")?,
@@ -343,7 +401,7 @@ fn read_core_config(common_dir: &Path) -> (Option<PathBuf>, bool) {
             if let Some((k, v)) = line.split_once('=') {
                 let (k, v) = (k.trim(), v.trim().trim_matches('"'));
                 if k.eq_ignore_ascii_case("worktree") && !v.is_empty() {
-                    worktree = fs::canonicalize(common_dir.join(v)).ok();
+                    worktree = canonicalize(&common_dir.join(v)).ok();
                 } else if k.eq_ignore_ascii_case("bare") {
                     bare = is_git_true(v);
                 }
@@ -362,9 +420,9 @@ fn read_linked_worktrees(common: &Path) -> Vec<PathBuf> {
     entries
         .flatten()
         .filter_map(|e| {
-            let admin = fs::canonicalize(e.path()).ok()?;
+            let admin = canonicalize(&e.path()).ok()?;
             let marker = admin.join(fs::read_to_string(admin.join("gitdir")).ok()?.trim());
-            let root = marker.ends_with(".git").then(|| fs::canonicalize(marker.parent()?).ok())??;
+            let root = marker.ends_with(".git").then(|| canonicalize(marker.parent()?).ok())??;
             match repo_at(&root) {
                 RepoAt::Checkout(g) if g == admin && common_dir(&admin)? == common => Some(root),
                 _ => None,
@@ -422,7 +480,7 @@ fn git_cmd(cmd: &mut Command, args: &[&str]) -> Option<String> {
 }
 
 fn fallback_db_path(dir: &Path) -> Result<PathBuf, String> {
-    let home = env::var("HOME").map_err(|_| "HOME env var not set".to_string())?;
+    let home = home_dir().ok_or_else(|| "HOME/USERPROFILE env var not set".to_string())?;
     let slug: String = dir
         .file_name()
         .and_then(|n| n.to_str())
@@ -431,7 +489,7 @@ fn fallback_db_path(dir: &Path) -> Result<PathBuf, String> {
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect();
     let hash = fnv1a_64(dir.to_string_lossy().as_bytes());
-    Ok(PathBuf::from(home).join(".local/share/rem").join(format!("{slug}-{hash:016x}.db")))
+    Ok(home.join(".local/share/rem").join(format!("{slug}-{hash:016x}.db")))
 }
 
 pub(crate) fn git_for_dir(dir: &Path) -> Command {
@@ -639,7 +697,7 @@ fn read_remotes(repo: &GitRepo) -> Option<ProjectRemotes> {
                 fetches[chosen]
             };
             let norm = normalize_git_url(fetch, &root);
-            let tail = norm.rsplit('/').next().filter(|t| !t.is_empty())?;
+            let tail = norm.rsplit(['/', '\\']).next().filter(|t| !t.is_empty())?;
             project.key = Some(format!("{}-{:016x}", sanitize_slug(tail, "repo"), fnv1a_64(norm.as_bytes())));
         }
         let missing_primary = root == repo.common_dir && !is_bare;
@@ -689,19 +747,19 @@ fn normalize_git_url(raw: &str, root: &Path) -> String {
     }
     if host.is_empty() || scheme == "file" {
         let path = if scheme == "file" {
-            Path::new("/").join(percent_decode(path, false))
+            PathBuf::from(file_uri_to_path(&format!("file://{rest}")).unwrap_or_else(|| format!("/{path}")))
         } else {
             root.join(path)
         };
         let local = |p: &Path| match repo_at(p) {
             RepoAt::Checkout(d) => common_dir(&d),
-            RepoAt::Admin => common_dir(&fs::canonicalize(p).ok()?),
+            RepoAt::Admin => common_dir(&canonicalize(p).ok()?),
             _ if p.is_file() => common_dir(&read_gitfile(p)?),
             _ => None,
         };
         let dir = local(&path)
-            .or_else(|| local(Path::new(&format!("{}.git", path.to_string_lossy().trim_end_matches('/')))))
-            .unwrap_or_else(|| fs::canonicalize(&path).unwrap_or(path));
+            .or_else(|| local(Path::new(&format!("{}.git", path.to_string_lossy().trim_end_matches(['/', '\\'])))))
+            .unwrap_or_else(|| canonicalize(&path).unwrap_or(path));
         return format!("file://{}", dir.display());
     }
     let path = path.trim_start_matches('/').split(['?', '#']).next().unwrap_or_default();

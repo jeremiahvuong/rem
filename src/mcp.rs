@@ -486,7 +486,7 @@ fn resolve_caller(params: &Value) -> CallerIdentity {
         return CallerIdentity { session_id: claude_live_session().or(Some(id)), thread_id };
     }
     let session_id = thread_id.as_deref().and_then(|t| {
-        let home = PathBuf::from(env::var_os("HOME")?);
+        let home = crate::project::home_dir()?;
         crate::t3::active_session(&crate::t3::state_db_path(&home), t)
     });
     CallerIdentity { session_id, thread_id }
@@ -554,7 +554,7 @@ fn resolve_manual_target(
 
 #[cfg(unix)]
 fn claude_live_session() -> Option<String> {
-    let path = PathBuf::from(env::var("HOME").ok()?)
+    let path = crate::project::home_dir()?
         .join(format!(".claude/sessions/{}.json", std::os::unix::process::parent_id()));
     let json: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     json["sessionId"].as_str().filter(|s| !s.is_empty()).map(String::from)

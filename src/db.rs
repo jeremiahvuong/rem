@@ -44,8 +44,9 @@ pub(crate) fn open_foreign(path: &Path) -> Option<Connection> {
     } else {
         "immutable=1"
     };
-    let p = path
+    let p = crate::project::strip_verbatim(path.to_path_buf())
         .to_string_lossy()
+        .replace('\\', "/")
         .replace('%', "%25")
         .replace('?', "%3f")
         .replace('#', "%23");

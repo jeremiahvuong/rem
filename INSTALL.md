@@ -10,7 +10,7 @@ Check `rustc --version` for Rust 1.89 or later. If Rust is missing or too old, a
 cargo install --git https://github.com/jeremiahvuong/rem --locked
 ```
 
-Cargo prints where it installed the binary (usually `~/.cargo/bin/rem`). Use that absolute path, written out in full (e.g. `/Users/<user>/.cargo/bin/rem`), as `<rem>` below; MCP clients don't expand `~`, and `~/.cargo/bin` may not be on your `PATH`. Verify with `<rem> --version`.
+Cargo prints where it installed the binary (usually `~/.cargo/bin/rem` or `C:\Users\<user>\.cargo\bin\rem.exe` on Windows). Use that absolute path, written out in full (e.g. `/Users/<user>/.cargo/bin/rem` or `C:\Users\<user>\.cargo\bin\rem.exe`), as `<rem>` below; MCP clients don't expand `~`, and `~/.cargo/bin` may not be on your `PATH`. Verify with `<rem> --version`.
 
 ## 2. Register the MCP server
 

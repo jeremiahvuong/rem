@@ -4,7 +4,6 @@ use rusqlite::{params, Connection, Transaction};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::env;
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -71,10 +70,9 @@ pub fn sync_project_transcripts(
     store: &mut Store,
     ctx: &mut ProjectContext,
 ) -> Result<SyncStats, String> {
-    let Ok(home) = env::var("HOME") else {
+    let Some(home) = crate::project::home_dir() else {
         return Ok(SyncStats::default());
     };
-    let home = PathBuf::from(home);
     let state_db = crate::t3::state_db_path(&home);
     ctx.refresh_worktrees();
 
@@ -336,7 +334,8 @@ impl PendingSession<'_> {
 }
 
 fn encode_claude_project_dir(path: &Path) -> String {
-    path.to_string_lossy()
+    crate::project::strip_verbatim(path.to_path_buf())
+        .to_string_lossy()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
         .collect()

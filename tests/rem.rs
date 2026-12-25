@@ -10,13 +10,33 @@ static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
 struct Env(PathBuf);
 
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(s) = path.to_str() {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            if rest.as_bytes().get(1) == Some(&b':') {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+fn file_uri(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') { format!("file://{s}") } else { format!("file:///{s}") }
+}
+
 impl Env {
     fn new(name: &str) -> Self {
         let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("rem-{name}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        Self(dir.canonicalize().unwrap())
+        Self(strip_verbatim(dir.canonicalize().unwrap()))
     }
 
     fn git(&self, dir: &Path, args: &[&str]) {
@@ -204,8 +224,8 @@ fn init_sync_and_multi_agent_ingestion() {
     let summaries = Connection::open(ag.join("conversation_summaries.db")).unwrap();
     summaries.execute_batch(&format!(
         "CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT, workspace_uris TEXT);
-         INSERT INTO conversation_summaries VALUES ('ag1', 'AG Title', '[\"file://{}\"]');",
-        repo.display()
+         INSERT INTO conversation_summaries VALUES ('ag1', 'AG Title', '[{}]');",
+        serde_json::to_string(&file_uri(&repo)).unwrap()
     )).unwrap();
     let conv = Connection::open(ag.join("conversations/ag1.db")).unwrap();
     conv.execute_batch("CREATE TABLE steps(idx INTEGER, step_type INTEGER, status INTEGER, step_payload BLOB);").unwrap();
@@ -555,4 +575,47 @@ fn v9_schema_upgrade_compatibility() {
     assert!(env.run_ok(&repo, &["search", "v10"]).contains("new [v10] memory"));
     let has_fp: bool = db.query_row("SELECT fingerprint IS NOT NULL FROM ingest_cursors LIMIT 1", [], |r| r.get(0)).unwrap();
     assert!(has_fp);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_userprofile_fallback_without_home() {
+    let env = Env::new("win-userprofile");
+    let repo = env.init_repo("my repo", None);
+    let cdir = claude_dir(&env.0, &repo);
+    fs::write(
+        cdir.join("w1.jsonl"),
+        format!(
+            "{}\n",
+            json!({"type":"user","sessionId":"w1","cwd":repo,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"Windows userprofile marker"}})
+        ),
+    ).unwrap();
+    let ag = env.0.join(".t3/userdata/providers/antigravity/inst1/antigravity-acp");
+    fs::create_dir_all(ag.join("conversations")).unwrap();
+    let summaries = Connection::open(ag.join("conversation_summaries.db")).unwrap();
+    let uri = file_uri(&repo).replace(' ', "%20");
+    summaries.execute_batch(&format!(
+        "CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT, workspace_uris TEXT);
+         INSERT INTO conversation_summaries VALUES ('wag1', 'Win AG', '[{}]');",
+        serde_json::to_string(&uri).unwrap()
+    )).unwrap();
+    let conv = Connection::open(ag.join("conversations/wag1.db")).unwrap();
+    conv.execute_batch("CREATE TABLE steps(idx INTEGER, step_type INTEGER, status INTEGER, step_payload BLOB);").unwrap();
+    let mut u = pb_ts(1_767_225_700);
+    u.extend(pb_ld(19, &pb_ld(2, b"Windows antigravity marker")));
+    conv.execute("INSERT INTO steps VALUES (0, 14, 3, ?1)", [&u]).unwrap();
+
+    let out = env
+        .rem(&repo)
+        .env_remove("HOME")
+        .env_remove("T3CODE_HOME")
+        .env_remove("REM_DATA_DIR")
+        .env("USERPROFILE", &env.0)
+        .arg("init")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "rem init: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains(r"\\?\"), "unexpected verbatim prefix in output: {stdout}");
+    assert!(stdout.contains("2 sessions"), "expected claude + antigravity ingested via USERPROFILE: {stdout}");
 }

@@ -55,8 +55,8 @@ pub(crate) fn sync_antigravity_with_cache(
                 || serde_json::from_str::<Vec<String>>(&uris)
                     .unwrap_or_default()
                     .iter()
-                    .filter_map(|u| u.strip_prefix("file://"))
-                    .any(|p| matcher.matches(&p.replace("%20", " ")));
+                    .filter_map(|u| crate::project::file_uri_to_path(u))
+                    .any(|p| matcher.matches(&p));
             if !include {
                 continue;
             }

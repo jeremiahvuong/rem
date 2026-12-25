@@ -556,6 +556,29 @@ fn cross_machine_remote_sync() {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+        // Fail closed on unresolvable MSYS mounts and ~user aliases
+        for ambiguous in [
+            "/tmp/origin.git",
+            "file:///tmp/origin.git",
+            "/proc/cygdrive/c/origin.git",
+            "~otheruser/origin.git",
+        ] {
+            let out = cmd_for(&h1, &m1).env("REM_REMOTE", ambiguous).arg("sync").output().unwrap();
+            assert!(!out.status.success(), "expected destination guard to reject {ambiguous}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("Could not verify Git sync destination"),
+                "expected unverifiable-destination error for {ambiguous}, got: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        // Tilde home expansion catches ~/... pointing at the project's own origin
+        let tilde_out = cmd_for(&env.0, &m1).env("REM_REMOTE", "~/origin.git").arg("sync").output().unwrap();
+        assert!(!tilde_out.status.success());
+        assert!(
+            String::from_utf8_lossy(&tilde_out.stderr).contains("separate private Git repository"),
+            "expected tilde same-repo error, got: {}",
+            String::from_utf8_lossy(&tilde_out.stderr)
+        );
     }
     let cred = cmd_for(&h1, &m1).env("REM_REMOTE", "https://bot:top-secret-pw@example.invalid/rem?t=leak").arg("sync").output().unwrap();
     assert!(!cred.status.success());
@@ -646,6 +669,19 @@ fn windows_userprofile_fallback_without_home() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(!stdout.contains(r"\\?\"), "unexpected verbatim prefix in output: {stdout}");
     assert!(stdout.contains("2 sessions"), "expected claude + antigravity ingested via USERPROFILE: {stdout}");
+
+    // Deep subdir (>=248 chars) inside a short repo still matches owns() and preserves clean project_root
+    let deep = repo.join("a".repeat(80)).join("b".repeat(80)).join("c".repeat(80));
+    let deep_v = PathBuf::from(format!(r"\\?\{}", deep.display()));
+    fs::create_dir_all(&deep_v).unwrap();
+    write_codex(&env.0, "deep1", "deep1", &deep_v, &[
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Deep subdir marker"}]}}),
+    ]);
+    let deep_out = env.rem(&repo).env_remove("HOME").env("USERPROFILE", &env.0).arg("sync").output().unwrap();
+    assert!(deep_out.status.success(), "deep sync: {}", String::from_utf8_lossy(&deep_out.stderr));
+    let deep_status = env.run_ok(&repo, &["status", deep_v.to_str().unwrap()]);
+    assert!(!deep_status.contains(r"\\?\"), "expected clean project_root from deep subdir: {deep_status}");
+    assert!(env.run_ok(&repo, &["search", "Deep"]).contains("[Deep] subdir marker"));
 
     // Legacy \\?\ owner compatibility for REM_DB_PATH overrides
     let other = env.init_repo("other", None);

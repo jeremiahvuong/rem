@@ -1259,8 +1259,8 @@ fn owners_match(stored: &str, expected: &str) -> bool {
     #[cfg(windows)]
     for prefix in ["git:", "dir:"] {
         if let (Some(a), Some(b)) = (stored.strip_prefix(prefix), expected.strip_prefix(prefix)) {
-            return crate::project::strip_verbatim(PathBuf::from(a))
-                == crate::project::strip_verbatim(PathBuf::from(b));
+            return crate::project::comparable_path(Path::new(a))
+                == crate::project::comparable_path(Path::new(b));
         }
     }
     false

@@ -334,7 +334,7 @@ impl PendingSession<'_> {
 }
 
 fn encode_claude_project_dir(path: &Path) -> String {
-    crate::project::strip_verbatim(path.to_path_buf())
+    crate::project::comparable_path(path)
         .to_string_lossy()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })

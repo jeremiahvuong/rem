@@ -571,14 +571,16 @@ fn cross_machine_remote_sync() {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
-        // Tilde home expansion catches ~/... pointing at the project's own origin
-        let tilde_out = cmd_for(&env.0, &m1).env("REM_REMOTE", "~/origin.git").arg("sync").output().unwrap();
-        assert!(!tilde_out.status.success());
-        assert!(
-            String::from_utf8_lossy(&tilde_out.stderr).contains("separate private Git repository"),
-            "expected tilde same-repo error, got: {}",
-            String::from_utf8_lossy(&tilde_out.stderr)
-        );
+        // Tilde home expansion catches ~/... and ~//... pointing at the project's own origin
+        for tilde in ["~/origin.git", "~//origin.git"] {
+            let tilde_out = cmd_for(&env.0, &m1).env("REM_REMOTE", tilde).arg("sync").output().unwrap();
+            assert!(!tilde_out.status.success(), "expected tilde guard to reject {tilde}");
+            assert!(
+                String::from_utf8_lossy(&tilde_out.stderr).contains("separate private Git repository"),
+                "expected tilde same-repo error for {tilde}, got: {}",
+                String::from_utf8_lossy(&tilde_out.stderr)
+            );
+        }
     }
     let cred = cmd_for(&h1, &m1).env("REM_REMOTE", "https://bot:top-secret-pw@example.invalid/rem?t=leak").arg("sync").output().unwrap();
     assert!(!cred.status.success());

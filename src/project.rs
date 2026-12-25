@@ -134,14 +134,39 @@ fn expand_tilde(path: &str) -> Option<Option<PathBuf>> {
     if !path.starts_with('~') {
         return Some(None);
     }
-    let home = home_dir()?;
+    let home = env_path("HOME").or_else(|| {
+        #[cfg(windows)]
+        {
+            let up = env_path("USERPROFILE");
+            let hd = env::var("HOMEDRIVE").ok().zip(env::var("HOMEPATH").ok()).map(|(d, p)| PathBuf::from(format!("{d}{p}")));
+            match (up, hd) {
+                (Some(a), Some(b))
+                    if !comparable_path(&a)
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&comparable_path(&b).to_string_lossy()) =>
+                {
+                    None
+                }
+                (a, b) => a.or(b),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    })?;
     if path == "~" {
         return Some(Some(home));
     }
-    if let Some(rest) = path.strip_prefix("~/").or_else(|| cfg!(windows).then(|| path.strip_prefix("~\\")).flatten()) {
-        return Some(Some(home.join(rest)));
-    }
-    None
+    let rest = path
+        .strip_prefix("~/")
+        .or_else(|| cfg!(windows).then(|| path.strip_prefix("~\\")).flatten())?;
+    let rest = if cfg!(windows) {
+        rest.trim_start_matches(['/', '\\'])
+    } else {
+        rest.trim_start_matches('/')
+    };
+    Some(Some(if rest.is_empty() { home } else { home.join(rest) }))
 }
 
 impl ProjectContext {
@@ -549,7 +574,8 @@ fn git_cmd(cmd: &mut Command, args: &[&str]) -> Option<String> {
 
 fn fallback_db_path(dir: &Path) -> Result<PathBuf, String> {
     let home = home_dir().ok_or_else(|| "HOME/USERPROFILE env var not set".to_string())?;
-    let slug: String = dir
+    let clean = strip_verbatim(dir.to_path_buf());
+    let slug: String = clean
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("project")
@@ -558,10 +584,10 @@ fn fallback_db_path(dir: &Path) -> Result<PathBuf, String> {
         .collect();
     let base = home.join(".local/share/rem");
     let db = |p: &Path| base.join(format!("{slug}-{:016x}.db", fnv1a_64(p.to_string_lossy().as_bytes())));
-    let target = db(dir);
+    let target = db(&clean);
     #[cfg(windows)]
     if !target.exists() {
-        if let Ok(raw) = fs::canonicalize(dir) {
+        if let Ok(raw) = fs::canonicalize(&clean) {
             let legacy = db(&raw);
             if legacy != target && legacy.exists() {
                 return Ok(legacy);
@@ -613,6 +639,9 @@ pub(crate) struct ProjectRemotes {
 
 impl ProjectRemotes {
     pub fn key(&self) -> Result<&str, &'static str> {
+        if self.unverifiable_remote {
+            return Err("Could not verify Git sync destination");
+        }
         self.key.as_deref().ok_or("Cannot resolve a relative Git remote without the primary checkout. Use an absolute URL or configure core.worktree.")
     }
 

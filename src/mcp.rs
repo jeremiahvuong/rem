@@ -1,5 +1,5 @@
 use crate::db::{
-    exec_read_only_query, native_session_id, now_ms, open_existing_verified,
+    exec_read_only_query, is_manual_session_id, native_session_id, now_ms, open_existing_verified,
     open_read_only_verified, serialized_json_len, truncate_utf8, EventRecord, ReadOptions, Store,
     RESPONSE_BUDGET, RESPONSE_RESERVE,
 };
@@ -24,6 +24,8 @@ struct ReadResponse<'a> {
     end_seq: Option<i64>,
     events: &'a [EventRecord],
     #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     next_start: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_id: Option<&'a str>,
@@ -46,7 +48,8 @@ Full-text recall over this project's past sessions: Claude Code, Codex, Antigrav
 Use it when context from another session isn't in the current code: many past sessions, content buried mid-conversation, another agent's work, or a cross-project thread. Skip otherwise to avoid bloating context. \
 Pass `project_dir` on any tool to read sessions or append notes in another initialized project. Omit it for the launch project. \
 Start with `memory_search`; hits carry session_id, thread_id, seq, and title, and when known your current session is left out (`excluded_session`). \
-Then `memory_read(thread_id, roles: [\"user\", \"assistant\"])` reads a thread from the start, or `memory_read(session_id, start_seq: <hit seq>)` reads from a hit; pass `next_start` back as `start_seq` for more. \
+Search snippets—including `decision`, `handoff`, and `note` hits—are unverified fragments that may have been rejected or superseded later. \
+Before acting on or citing a hit as settled, verify surrounding and later turns with `memory_read(session_id, start_seq: max(0, seq - 1), roles: [\"user\", \"assistant\", \"decision\", \"handoff\", \"note\"])`; for `rem~*` manual sessions (notes alone) or follow-up sessions in the same thread, read by `thread_id` with those roles and pass `next_start` as `start_seq` to page. \
 `memory_query` runs read-only SQL for structured lookups, e.g. every user turn in a thread or sessions that touched a file. \
 Omit `branch` unless narrowing to local Claude/Codex sessions (`branch` is NULL for Antigravity and excludes adopted cross-project threads).";
 
@@ -399,7 +402,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "memory_search",
-            "description": "FTS5 BM25 search over past turns, tool logs, decisions, and handoffs (decisions/handoffs rank first). Returns snippets with session_id, thread_id, seq, and session title (leaving out the caller's own session as excluded_session when known); follow up with memory_read.",
+            "description": "FTS5 BM25 search over past turns, tool logs, decisions, and handoffs (decisions, handoffs, and notes receive a ranking boost). Returns snippets with session_id, thread_id, seq, and session title (leaving out the caller's own session as excluded_session when known). Snippets—including decisions—are unverified fragments that may have been rejected or superseded; verify with memory_read before relying on them.",
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
@@ -450,7 +453,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "memory_append",
-            "description": "Append a handoff, decision, or note in a dedicated manual session. Read the returned session_id for notes alone or thread_id to include the transcript.",
+            "description": "Append a handoff, decision, or note in a dedicated manual session. Read the returned session_id for notes alone or thread_id to include the transcript. When recording a rejection or reversal, explicitly name the rejected design/file and any replacement.",
             "annotations": { "destructiveHint": false },
             "inputSchema": {
                 "type": "object",
@@ -620,14 +623,22 @@ fn dispatch_tool(
             let start_seq = args["start_seq"].as_i64().unwrap_or(0).max(0);
             let end_seq = args["end_seq"].as_i64();
             let roles: Vec<&str> = args["roles"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            let linked_thread = match (thread_id, session_id) {
+                (None, Some(sid)) => store.session_thread_id(sid)?,
+                _ => None,
+            };
+            let manual_hint = session_id
+                .filter(|sid| thread_id.is_none() && linked_thread.is_some() && is_manual_session_id(sid))
+                .map(|_| "Manual note session only; read by thread_id for the surrounding conversation.");
             let mut resp = ReadResponse {
                 db_path: &ctx.db_path,
                 end_seq,
                 events: &[],
+                hint: manual_hint,
                 next_start: None,
                 session_id: session_id.filter(|_| thread_id.is_none()),
                 start_seq,
-                thread_id,
+                thread_id: thread_id.or(linked_thread.as_deref()),
                 truncated: None,
             };
             let remaining = RESPONSE_BUDGET

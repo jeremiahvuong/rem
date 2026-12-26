@@ -321,13 +321,27 @@ fn mcp_tools_search_read_append_and_caller_exclusion() {
     env.run_ok(&repo, &["init"]);
 
     let mut mcp = McpClient::spawn(&mut env.rem(&repo));
-    assert_eq!(mcp.req("initialize", json!({"protocolVersion":"2025-06-18"}))["result"]["serverInfo"]["name"], "rem");
-    assert_eq!(mcp.req("tools/list", json!({}))["result"]["tools"].as_array().unwrap().len(), 5);
+    let init = mcp.req("initialize", json!({"protocolVersion":"2025-06-18"}))["result"].clone();
+    assert_eq!(init["serverInfo"]["name"], "rem");
+    let instructions = init["instructions"].as_str().unwrap();
+    assert!(instructions.len() < 2048);
+    assert!(instructions.contains("unverified fragments") && instructions.contains("\"note\"") && instructions.contains("thread offset"));
+    let tools = mcp.req("tools/list", json!({}))["result"]["tools"].as_array().unwrap().clone();
+    assert_eq!(tools.len(), 5);
+    assert!(tools.iter().find(|t| t["name"] == "memory_search").unwrap()["description"]
+        .as_str()
+        .unwrap()
+        .contains("unverified fragments"));
+    assert!(tools.iter().find(|t| t["name"] == "memory_append").unwrap()["description"]
+        .as_str()
+        .unwrap()
+        .contains("rejected"));
 
     // Append a decision linked to thr-1
     let app = mcp.call("memory_append", json!({"role":"decision","thread_id":"thr-1","content":"Chose sqlite for caching simplicity"}), None);
     assert_eq!(app["ok"], true);
     assert_eq!(app["thread_id"], "thr-1");
+    let manual_sid = app["session_id"].as_str().unwrap().to_owned();
 
     // Search excludes caller session, suppresses rem self-echoes, boosts decision first, supports OR fallback
     let search = mcp.call("memory_search", json!({"query":"caching nonexistent_token"}), Some("caller"));
@@ -341,10 +355,28 @@ fn mcp_tools_search_read_append_and_caller_exclusion() {
     assert!(phrase["hits"].as_array().unwrap().is_empty());
 
     let text = "-----BEGIN α -----BEGIN sk-1234567890abcdef\n-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----";
-    mcp.call("memory_append", json!({"content":text}), None);
+    let unlinked_manual = mcp.call("memory_append", json!({"content":text}), None);
     let db = Connection::open(repo.join(".git/rem.db")).unwrap();
     let stored: String = db.query_row("SELECT content FROM events ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
     assert_eq!(stored, "-----BEGIN α -----BEGIN sk-[REDACTED]\n[PRIVATE KEY REDACTED]");
+
+    // Session reads surface linked thread_id (and a hint only for linked manual sessions), keeping db_path first
+    let manual_raw = mcp.call_raw("memory_read", json!({"session_id": manual_sid, "thread_id": "  "}), None);
+    let manual_text = manual_raw["content"][0]["text"].as_str().unwrap();
+    assert!(manual_text.starts_with("{\"db_path\":"));
+    let manual_page: Value = serde_json::from_str(manual_text).unwrap();
+    assert_eq!(manual_page["session_id"], manual_sid);
+    assert_eq!(manual_page["thread_id"], "thr-1");
+    assert!(manual_page["hint"].as_str().unwrap().contains("thread_id"));
+
+    let linked_provider = mcp.call("memory_read", json!({"session_id":"other","end_seq":0}), None);
+    assert_eq!(linked_provider["thread_id"], "thr-1");
+    assert_eq!(linked_provider["events"].as_array().unwrap().len(), 1);
+    assert_eq!(linked_provider["events"][0]["seq"], 0);
+    assert!(linked_provider.get("hint").is_none());
+
+    let unlinked_read = mcp.call("memory_read", json!({"session_id": unlinked_manual["session_id"]}), None);
+    assert!(unlinked_read.get("thread_id").is_none() && unlinked_read.get("hint").is_none());
 
     // Read chronologically across thread (provider transcript + manual decision) with role filter & pagination
     let page = mcp.call("memory_read", json!({"thread_id":"thr-1","roles":["user","decision"],"start_seq":0,"end_seq":0}), None);
@@ -377,6 +409,10 @@ fn read_only_sql_sandbox() {
     assert_eq!(fts["row_count"], 1);
     assert!(mcp.call("memory_query", json!({"sql":"PRAGMA table_info(events)"}), None)["row_count"].as_u64().unwrap() > 0);
 
+    let ver = mcp.call("memory_query", json!({"sql":"SELECT sqlite_version() AS v"}), None);
+    let parts: Vec<u32> = ver["rows"][0]["v"].as_str().unwrap().split('.').map(|s| s.parse().unwrap()).collect();
+    assert!(parts >= vec![3, 51, 3], "expected SQLite >= 3.51.3, got {parts:?}");
+
     for bad_sql in [
         "DELETE FROM events",
         "DROP TABLE events",
@@ -384,6 +420,8 @@ fn read_only_sql_sandbox() {
         "PRAGMA user_version = 1",
         "ATTACH DATABASE ':memory:' AS x",
         "SELECT load_extension('evil')",
+        "SELECT zeroblob(5000000)",
+        "SELECT 1; SELECT 2",
     ] {
         let res = mcp.call_raw("memory_query", json!({"sql": bad_sql}), None);
         assert_eq!(res["isError"], true, "should block: {bad_sql}");

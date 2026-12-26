@@ -878,7 +878,7 @@ impl Store {
         }
     }
 
-    fn session_thread_id(&self, session_id: &str) -> Result<Option<String>, String> {
+    pub(crate) fn session_thread_id(&self, session_id: &str) -> Result<Option<String>, String> {
         self.conn
             .prepare_cached("SELECT thread_id FROM sessions WHERE session_id = ?1")
             .and_then(|mut s| s.query_row([session_id], |r| r.get(0)))
@@ -1339,10 +1339,15 @@ fn open_read_only_conn(db_path: &Path) -> Result<Connection, String> {
     )
     .map_err(|e| format!("failed to set read-only pragma: {e}"))?;
 
-    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, 4 * 1024 * 1024);
-    conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, 65_536);
-    conn.set_limit(Limit::SQLITE_LIMIT_COLUMN, 64);
-    conn.set_limit(Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 4_096);
+    for (limit, value) in [
+        (Limit::SQLITE_LIMIT_LENGTH, 4 * 1024 * 1024),
+        (Limit::SQLITE_LIMIT_SQL_LENGTH, 65_536),
+        (Limit::SQLITE_LIMIT_COLUMN, 64),
+        (Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 4_096),
+    ] {
+        conn.set_limit(limit, value)
+            .map_err(|e| format!("failed to set read-only limit: {e}"))?;
+    }
 
     conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
         AuthAction::Select | AuthAction::Read { .. } | AuthAction::Recursive => Authorization::Allow,
@@ -1358,7 +1363,8 @@ fn open_read_only_conn(db_path: &Path) -> Result<Connection, String> {
             ..
         } => Authorization::Allow,
         _ => Authorization::Deny,
-    }));
+    }))
+    .map_err(|e| format!("failed to set read-only authorizer: {e}"))?;
 
     Ok(conn)
 }
@@ -1369,10 +1375,13 @@ pub(crate) fn exec_read_only_query(
     max_rows: usize,
 ) -> Result<QueryResult, String> {
     let deadline = Instant::now() + QUERY_TIMEOUT;
-    conn.progress_handler(1000, Some(move || Instant::now() >= deadline));
+    conn.progress_handler(1000, Some(move || Instant::now() >= deadline))
+        .map_err(|e| format!("failed to set query timeout handler: {e}"))?;
     let result = collect_query_rows(conn, sql.trim(), max_rows.clamp(1, 500));
-    conn.progress_handler(0, None::<fn() -> bool>);
-    result.map_err(|e| truncate_utf8(&e, 4096))
+    let clear = conn
+        .progress_handler(0, None::<fn() -> bool>)
+        .map_err(|e| format!("failed to clear query timeout handler: {e}"));
+    result.and_then(|res| clear.map(|()| res)).map_err(|e| truncate_utf8(&e, 4096))
 }
 
 fn collect_query_rows(conn: &Connection, sql: &str, cap: usize) -> Result<QueryResult, String> {

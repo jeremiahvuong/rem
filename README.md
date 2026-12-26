@@ -23,7 +23,7 @@ Specifically made in mind for [T3 Code](https://t3.codes/), however works with v
 ### Agent Tools:
 
 - `memory_list_sessions` — orient on recent sessions, branches, and `thread_id`s
-- `memory_search` — FTS5 BM25 search returning ranked snippets (decisions/handoffs first; falls back to OR when nothing matches every term)
+- `memory_search` — FTS5 BM25 search returning ranked snippets (decisions, handoffs, and notes boosted; falls back to OR when nothing matches every term)
 - `memory_read` — read verbatim turns by `session_id` (`start_seq..=end_seq`) or chronologically across a handed-off `thread_id`, optionally filtered by `roles`
 - `memory_query` — read-only SQLite `SELECT`/`WITH` escape hatch (~2s timeout, 256 KiB result budget)
 - `memory_append` — append an explicit `handoff`, `decision`, or `note`

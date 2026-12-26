@@ -49,7 +49,7 @@ Use it when context from another session isn't in the current code: many past se
 Pass `project_dir` on any tool to read sessions or append notes in another initialized project. Omit it for the launch project. \
 Start with `memory_search`; hits carry session_id, thread_id, seq, and title, and when known your current session is left out (`excluded_session`). \
 Search snippets—including `decision`, `handoff`, and `note` hits—are unverified fragments that may have been rejected or superseded later. \
-Before acting on or citing a hit as settled, verify surrounding and later turns with `memory_read(session_id, start_seq: max(0, seq - 1), roles: [\"user\", \"assistant\", \"decision\", \"handoff\", \"note\"])`; for `rem~*` manual sessions (notes alone) or follow-up sessions in the same thread, read by `thread_id` with those roles and pass `next_start` as `start_seq` to page. \
+Before acting on or citing a hit as settled, verify surrounding and later turns with `memory_read(session_id, start_seq: max(0, seq - 1), roles: [\"user\", \"assistant\", \"decision\", \"handoff\", \"note\"])`; for `rem~*` manual sessions (notes alone) or follow-up sessions, if the hit has a `thread_id`, read by `thread_id` with those roles from `start_seq: 0` (a thread offset, not the hit's seq) and pass `next_start` as `start_seq` to page. \
 `memory_query` runs read-only SQL for structured lookups, e.g. every user turn in a thread or sessions that touched a file. \
 Omit `branch` unless narrowing to local Claude/Codex sessions (`branch` is NULL for Antigravity and excludes adopted cross-project threads).";
 
@@ -615,7 +615,7 @@ fn dispatch_tool(
             serde_json::to_string(&out).map_err(|e| e.to_string())
         }
         "memory_read" => {
-            let (session_id, thread_id) = (args["session_id"].as_str(), args["thread_id"].as_str());
+            let (session_id, thread_id) = (opt_str(args, "session_id"), opt_str(args, "thread_id"));
             if session_id.is_none() && thread_id.is_none() {
                 return Err("missing required argument: session_id or thread_id".into());
             }
@@ -623,18 +623,20 @@ fn dispatch_tool(
             let start_seq = args["start_seq"].as_i64().unwrap_or(0).max(0);
             let end_seq = args["end_seq"].as_i64();
             let roles: Vec<&str> = args["roles"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-            let linked_thread = match (thread_id, session_id) {
-                (None, Some(sid)) => store.session_thread_id(sid)?,
-                _ => None,
+            let linked_thread = if thread_id.is_none() {
+                store.session_thread_id(session_id.unwrap())?.filter(|t| !t.trim().is_empty())
+            } else {
+                None
             };
-            let manual_hint = session_id
-                .filter(|sid| thread_id.is_none() && linked_thread.is_some() && is_manual_session_id(sid))
-                .map(|_| "Manual note session only; read by thread_id for the surrounding conversation.");
+            let hint = linked_thread
+                .as_ref()
+                .filter(|_| session_id.is_some_and(is_manual_session_id))
+                .map(|_| "Manual note session only; read by thread_id for the full thread.");
             let mut resp = ReadResponse {
                 db_path: &ctx.db_path,
                 end_seq,
                 events: &[],
-                hint: manual_hint,
+                hint,
                 next_start: None,
                 session_id: session_id.filter(|_| thread_id.is_none()),
                 start_seq,

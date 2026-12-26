@@ -325,7 +325,7 @@ fn mcp_tools_search_read_append_and_caller_exclusion() {
     assert_eq!(init["serverInfo"]["name"], "rem");
     let instructions = init["instructions"].as_str().unwrap();
     assert!(instructions.len() < 2048);
-    assert!(instructions.contains("unverified fragments") && instructions.contains("\"note\""));
+    assert!(instructions.contains("unverified fragments") && instructions.contains("\"note\"") && instructions.contains("thread offset"));
     let tools = mcp.req("tools/list", json!({}))["result"]["tools"].as_array().unwrap().clone();
     assert_eq!(tools.len(), 5);
     assert!(tools.iter().find(|t| t["name"] == "memory_search").unwrap()["description"]
@@ -361,7 +361,7 @@ fn mcp_tools_search_read_append_and_caller_exclusion() {
     assert_eq!(stored, "-----BEGIN α -----BEGIN sk-[REDACTED]\n[PRIVATE KEY REDACTED]");
 
     // Session reads surface linked thread_id (and a hint only for linked manual sessions), keeping db_path first
-    let manual_raw = mcp.call_raw("memory_read", json!({"session_id": manual_sid}), None);
+    let manual_raw = mcp.call_raw("memory_read", json!({"session_id": manual_sid, "thread_id": "  "}), None);
     let manual_text = manual_raw["content"][0]["text"].as_str().unwrap();
     assert!(manual_text.starts_with("{\"db_path\":"));
     let manual_page: Value = serde_json::from_str(manual_text).unwrap();
@@ -369,8 +369,10 @@ fn mcp_tools_search_read_append_and_caller_exclusion() {
     assert_eq!(manual_page["thread_id"], "thr-1");
     assert!(manual_page["hint"].as_str().unwrap().contains("thread_id"));
 
-    let linked_provider = mcp.call("memory_read", json!({"session_id":"other"}), None);
+    let linked_provider = mcp.call("memory_read", json!({"session_id":"other","end_seq":0}), None);
     assert_eq!(linked_provider["thread_id"], "thr-1");
+    assert_eq!(linked_provider["events"].as_array().unwrap().len(), 1);
+    assert_eq!(linked_provider["events"][0]["seq"], 0);
     assert!(linked_provider.get("hint").is_none());
 
     let unlinked_read = mcp.call("memory_read", json!({"session_id": unlinked_manual["session_id"]}), None);
@@ -419,6 +421,7 @@ fn read_only_sql_sandbox() {
         "ATTACH DATABASE ':memory:' AS x",
         "SELECT load_extension('evil')",
         "SELECT zeroblob(5000000)",
+        "SELECT 1; SELECT 2",
     ] {
         let res = mcp.call_raw("memory_query", json!({"sql": bad_sql}), None);
         assert_eq!(res["isError"], true, "should block: {bad_sql}");

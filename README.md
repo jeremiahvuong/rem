@@ -16,6 +16,14 @@ Specifically made in mind for [T3 Code](https://t3.codes/), however works with v
 - **Cross-machine sync (optional)** exchanges redacted turns through a separate private Git repository. Projects without a Git remote stay local. Rem refuses to sync to a URL that matches one of the project's fetch or push URLs after normalization.
 - **Clean & redact:** strips T3 wrappers and duplicate handoff replays, redacts common secrets, and caps oversized blobs. A read-only lookup in T3 Code's state database identifies each fork's own thread. The handoff supplies a fallback `thread_id` when available.
 
+### Storage and ranking in 2.0
+
+- **Compressed payloads:** content of 512 bytes or more is stored as LZ4 when that saves space, and decompressed on read. Nothing is dropped or summarized, and `events.content` still reads as plain text through `memory_query` and the explorer. The `sqlite3` shell lacks the decoder and cannot read `events`.
+- **Prose first:** `prose_fts` indexes conversation turns and notes without tool logs, and `events_fts` still covers everything. Search ranks prose above tool hits, and turns matching every term above partial matches. After two hits from one session, other sessions come first. `score` is only comparable within a table.
+- **Resumable sync:** history is pushed in batches of about 32 MiB and fetched one machine at a time, so an interrupted sync continues where it stopped.
+
+**Upgrading:** the first command that opens a project migrates its database (schema v11) in place, which needs free disk space for a temporary copy. Databases used by rem 2.0 require rem 2.0 or later, so restart every agent still running an older `rem mcp`. Machines on 1.4 and 2.0 can still sync with each other.
+
 ## MCP
 
 <img src="figures/query_flow.svg" alt="Progressive disclosure query flow" style="display:block;width:100%">
@@ -23,9 +31,9 @@ Specifically made in mind for [T3 Code](https://t3.codes/), however works with v
 ### Agent Tools:
 
 - `memory_list_sessions` — orient on recent sessions, branches, and `thread_id`s
-- `memory_search` — FTS5 BM25 search returning ranked snippets (decisions, handoffs, and notes boosted; falls back to OR when nothing matches every term)
+- `memory_search` — FTS5 BM25 search returning ranked snippets (decisions, handoffs, and notes boosted; adds partial matches when fewer than three turns match every term)
 - `memory_read` — read verbatim turns by `session_id` (`start_seq..=end_seq`) or chronologically across a handed-off `thread_id`, optionally filtered by `roles`
-- `memory_query` — read-only SQLite `SELECT`/`WITH` escape hatch (~2s timeout, 256 KiB result budget)
+- `memory_query` — read-only SQLite `SELECT`/`WITH` escape hatch (~2s timeout, 256 KiB result budget); find text with `events_fts MATCH` or `prose_fts MATCH`, not `LIKE`
 - `memory_append` — append an explicit `handoff`, `decision`, or `note`
 
 All five tools accept `project_dir` to read sessions or append notes in any project where you have run `rem init`. For example, use `memory_search(query: "migration", project_dir: "../api")` and pass the same `project_dir` to `memory_read`. Paths can be absolute or relative to the server's working directory. The server can start in an uninitialized folder.

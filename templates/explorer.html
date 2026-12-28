@@ -132,13 +132,31 @@ async function loadSessions() {
   });
 }
 
-function renderEvents(header, events) {
+async function openEvents(header, param, start) {
+  const key = selectedKey;
+  const page = (at) => api(`/api/read?${param}&start=${at}`);
+  const { events, next_start } = await page(start);
+  let next = next_start;
+  const render = () => {
+    renderEvents(header, events, next != null);
+    if (next == null) return;
+    $("more").onclick = async () => {
+      const button = $("more");
+      button.disabled = true;
+      const data = await page(next).catch(err => { button.disabled = false; button.textContent = err.message; });
+      if (!data || selectedKey !== key) return;
+      events.push(...data.events);
+      next = data.next_start;
+      render();
+    };
+  };
+  if (selectedKey === key) render();
+}
+
+function renderEvents(header, events, more) {
   const filtered = activeRole ? events.filter(e => e.role === activeRole) : events;
-  if (!filtered.length) {
-    $("view").innerHTML = `<div class="meta" style="margin-bottom:10px">${header}</div><div class="empty">No matching events</div>`;
-    return;
-  }
-  $("view").innerHTML = `<div class="meta" style="margin-bottom:10px">${header} (${filtered.length} events)</div>` +
+  $("view").innerHTML = `<div class="meta" style="margin-bottom:10px">${header} (${filtered.length} events${more ? " loaded" : ""})</div>` +
+    (filtered.length ? "" : `<div class="empty">No matching events</div>`) +
     filtered.map(e => `
       <div class="event" id="seq-${e.seq}">
         <div class="event-head">
@@ -147,16 +165,13 @@ function renderEvents(header, events) {
         </div>
         <pre class="event-body">${esc(e.content)}</pre>
       </div>
-    `).join("");
+    `).join("") + (more ? `<button id="more">Load more</button>` : "");
 }
 
 async function openSession(sid, focusSeq) {
   selectedKey = "s:" + sid;
   await loadSessions();
-  const start = focusSeq != null ? Math.max(0, focusSeq - 10) : 0;
-  const end = focusSeq != null ? focusSeq + 30 : 200;
-  const data = await api(`/api/read?session_id=${encodeURIComponent(sid)}&start=${start}&end=${end}`);
-  renderEvents(`Session <code>${esc(sid)}</code>`, data.events);
+  await openEvents(`Session <code>${esc(sid)}</code>`, `session_id=${encodeURIComponent(sid)}`, Math.max(0, (focusSeq ?? 0) - 10));
   if (focusSeq != null) {
     const target = document.getElementById("seq-" + focusSeq);
     if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -166,8 +181,7 @@ async function openSession(sid, focusSeq) {
 async function openThread(tid) {
   selectedKey = "t:" + tid;
   await loadSessions();
-  const data = await api(`/api/read?thread_id=${encodeURIComponent(tid)}&start=0&end=200`);
-  renderEvents(`Thread <code>${esc(tid)}</code> (all handed-off providers)`, data.events);
+  await openEvents(`Thread <code>${esc(tid)}</code> (all handed-off providers)`, `thread_id=${encodeURIComponent(tid)}`, 0);
 }
 
 async function runSearch() {
@@ -232,7 +246,7 @@ $("btn-sync").onclick = async () => {
   status.textContent = "Syncing…";
   try {
     const result = await api("/api/sync", { method: "POST" });
-    status.textContent = result.warning || (result.remote?.busy ? "Another sync is in progress" : "");
+    status.textContent = result.warning || (result.remote?.busy ? "Another sync is in progress" : result.remote?.more ? "More to push, sync again" : "");
     await loadInfo();
     await loadSessions();
   } catch (err) {

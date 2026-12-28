@@ -1,10 +1,14 @@
-use rusqlite::Connection;
+use rusqlite::functions::FunctionFlags;
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[path = "../src/lz4.rs"]
+mod lz4;
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -28,6 +32,52 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
 fn file_uri(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
     if s.starts_with('/') { format!("file://{s}") } else { format!("file:///{s}") }
+}
+
+/// Opens a rem.db the way rem does: `events` is unreadable without the decoder.
+fn open_db(path: &Path) -> Connection {
+    let db = Connection::open(path).unwrap();
+    db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_INNOCUOUS;
+    db.create_scalar_function("rem_lz4_decode", 1, flags, |ctx| {
+        Ok(String::from_utf8(lz4::decompress(&ctx.get::<Vec<u8>>(0)?).unwrap()).unwrap())
+    })
+    .unwrap();
+    db
+}
+
+fn count(db: &Connection, sql: &str) -> i64 {
+    db.query_row(sql, [], |r| r.get(0)).unwrap_or_else(|e| panic!("{sql}: {e}"))
+}
+
+fn strings(db: &Connection, sql: &str) -> Vec<String> {
+    db.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+fn add_session(db: &Connection, sid: &str) {
+    db.execute("INSERT INTO sessions (session_id, agent, started_at, updated_at) VALUES (?1, 'codex', 1, 1)", [sid]).unwrap();
+}
+
+fn add_event(db: &Connection, sid: &str, seq: i64, ts: i64, role: &str, content: &str, file: Option<&str>) -> i64 {
+    db.execute(
+        "INSERT INTO events (session_id, seq, ts, role, payload, files_touched) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![sid, seq, ts, role, content, file],
+    )
+    .unwrap();
+    db.last_insert_rowid()
+}
+
+fn check_fts(db: &Connection) {
+    for fts in ["events_fts", "prose_fts"] {
+        db.execute(&format!("INSERT INTO {fts}({fts}, rank) VALUES ('integrity-check', 1)"), [])
+            .unwrap_or_else(|e| panic!("{fts}: {e}"));
+    }
+}
+
+/// `[session_id#seq]` of each hit, in rank order.
+fn found(res: &Value) -> Vec<String> {
+    let hits = res["hits"].as_array().unwrap();
+    hits.iter().map(|h| format!("{}#{}", h["session_id"].as_str().unwrap(), h["seq"])).collect()
 }
 
 impl Env {
@@ -258,7 +308,7 @@ fn init_sync_and_multi_agent_ingestion() {
     assert!(!PathBuf::from(format!("{}.hints", db_path.display())).exists());
     assert!(env.run_ok(&wt, &["status"]).contains("initialized  : true"));
 
-    let db = Connection::open(&db_path).unwrap();
+    let db = open_db(&db_path);
     let agents: Vec<String> = db.prepare("SELECT DISTINCT agent FROM sessions ORDER BY agent").unwrap()
         .query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
     assert_eq!(agents, vec!["antigravity", "claude-code", "codex"]);
@@ -356,7 +406,7 @@ fn mcp_tools_search_read_append_and_caller_exclusion() {
 
     let text = "-----BEGIN α -----BEGIN sk-1234567890abcdef\n-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----";
     let unlinked_manual = mcp.call("memory_append", json!({"content":text}), None);
-    let db = Connection::open(repo.join(".git/rem.db")).unwrap();
+    let db = open_db(&repo.join(".git/rem.db"));
     let stored: String = db.query_row("SELECT content FROM events ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
     assert_eq!(stored, "-----BEGIN α -----BEGIN sk-[REDACTED]\n[PRIVATE KEY REDACTED]");
 
@@ -586,12 +636,12 @@ fn cross_machine_remote_sync() {
 
     run_as(&h2, &m2, &["sync"]);
     for repo in [&m1, &m2] {
-        let db = Connection::open(repo.join(".git/rem.db")).unwrap();
+        let db = open_db(&repo.join(".git/rem.db"));
         let all: String = db.prepare("SELECT content FROM events").unwrap()
             .query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect::<Vec<_>>().join("\n");
         assert!(all.contains("Shared first turn") && all.contains("Machine 1 divergent reply") && all.contains("Machine 2 divergent reply"));
     }
-    let m2_db = Connection::open(m2.join(".git/rem.db")).unwrap();
+    let m2_db = open_db(&m2.join(".git/rem.db"));
     let pushed_count: i64 = m2_db.query_row("SELECT COUNT(*) FROM events WHERE content = 'Background pushed handoff'", [], |r| r.get(0)).unwrap();
     assert_eq!(pushed_count, 1);
 
@@ -654,49 +704,555 @@ fn cross_machine_remote_sync() {
     let cred = cmd_for(&h1, &m1).env("REM_REMOTE", "https://bot:top-secret-pw@example.invalid/rem?t=leak").arg("sync").output().unwrap();
     assert!(!cred.status.success());
     assert!(!String::from_utf8_lossy(&cred.stderr).contains("top-secret-pw"));
-    let last_err: String = Connection::open(m1.join(".git/rem.db")).unwrap()
+    let last_err: String = open_db(&m1.join(".git/rem.db"))
         .query_row("SELECT last_error FROM remote_state", [], |r| r.get(0)).unwrap();
     assert!(!last_err.contains("top-secret-pw") && !last_err.contains("leak"));
 }
 
 #[test]
-fn v9_schema_upgrade_compatibility() {
-    let env = Env::new("v9-upgrade");
-    let repo = env.init_repo("repo", None);
-    let db_path = repo.join(".git/rem.db");
+fn lz4_codec_roundtrips_and_rejects_corruption() {
+    let mut noise = 0x9e37_79b9_u32;
+    let mut random = |n: usize| -> Vec<u8> {
+        (0..n).map(|_| { noise ^= noise << 13; noise ^= noise >> 17; noise ^= noise << 5; noise as u8 }).collect()
+    };
+    let mut cases = vec![vec![], b"a".to_vec(), vec![b'x'; 65_536], "naïve ✓ cache\n".repeat(900).into_bytes(), random(65_536)];
+    cases.extend((1..40).map(|n| vec![7; n]));
+    for period in [1, 2, 3, 5, 270, 40_000] {
+        cases.push(random(period).iter().copied().cycle().take(60_000).collect());
+    }
+    for case in &cases {
+        let blob = lz4::compress(case).unwrap();
+        assert_eq!(&lz4::decompress(&blob).unwrap(), case);
+        // Truncation, trailing bytes and a wrong declared length never pass as valid.
+        for cut in [0, 1, 4, 5, blob.len() / 2, blob.len() - 1] {
+            assert!(lz4::decompress(&blob[..cut]).is_err());
+        }
+        for tail in [&[0][..], &[0, 0, 0], &[0x10, b'a']] {
+            assert!(lz4::decompress(&[&blob, tail].concat()).is_err());
+        }
+        for wrong in [case.len().wrapping_sub(1) as u32, case.len() as u32 + 1, u32::MAX] {
+            let mut bad = blob.clone();
+            bad[1..5].copy_from_slice(&wrong.to_le_bytes());
+            assert!(lz4::decompress(&bad).is_err());
+        }
+    }
+    assert!(lz4::compress(&vec![0; lz4::MAX_DECOMPRESSED_BYTES + 1]).is_none());
+    // Arbitrary corruption may decode to other bytes, but must never panic or exceed the bound.
+    let blob = lz4::compress(&cases[3]).unwrap();
+    for i in 0..blob.len() {
+        for flip in [1, 0x80, 0xff] {
+            let mut bad = blob.clone();
+            bad[i] ^= flip;
+            assert!(lz4::decompress(&bad).map_or(0, |v| v.len()) <= lz4::MAX_DECOMPRESSED_BYTES);
+        }
+    }
+}
 
-    // Create a fresh DB, downgrade ingest_cursors to exact v9 4-column layout & user_version=9
+#[test]
+fn compressed_payloads_read_as_plain_text() {
+    let env = Env::new("payloads");
+    let repo = env.init_repo("repo", None);
+    let long = "Compressible zanzibar paragraph about cache invalidation.\n".repeat(60);
+    let text = |role: &str, t: &str| json!({"type":"response_item","payload":{"type":"message","role":role,"content":[{"type":"input_text","text":t}]}});
+    write_codex(&env.0, "s1", "s1", &repo, &[text("user", "short turn"), text("assistant", long.trim())]);
     env.run_ok(&repo, &["init"]);
-    {
-        let db = Connection::open(&db_path).unwrap();
-        db.execute_batch(r#"
-            INSERT INTO sessions (session_id, agent, started_at, updated_at, title)
-            VALUES ('legacy-v9', 'codex', 1000, 1000, 'V9 Session');
-            INSERT INTO events (session_id, seq, ts, role, content)
-            VALUES ('legacy-v9', 0, 1000, 'user', 'preserved v9 memory');
-            DROP TABLE ingest_cursors;
-            CREATE TABLE ingest_cursors (
-                file_path   TEXT PRIMARY KEY,
-                byte_offset INTEGER NOT NULL,
-                mtime_ms    INTEGER NOT NULL,
-                next_seq    INTEGER NOT NULL DEFAULT 0
-            );
-            PRAGMA user_version = 9;
-        "#).unwrap();
+    let db = open_db(&repo.join(".git/rem.db"));
+    assert_eq!(strings(&db, "SELECT typeof(payload) FROM events ORDER BY seq"), ["text", "blob"]);
+    assert!(count(&db, "SELECT length(payload) FROM events WHERE seq = 1") < long.len() as i64 / 4);
+    check_fts(&db);
+
+    let mut mcp = McpClient::spawn(&mut env.rem(&repo));
+    let read = mcp.call("memory_read", json!({"session_id":"s1"}), None);
+    assert_eq!(read["events"][1]["content"], long.trim());
+    let hits = mcp.call("memory_search", json!({"query":"zanzibar"}), None);
+    assert!(hits["hits"][0]["snippet"].as_str().unwrap().contains("[zanzibar]"));
+    let sql = |mcp: &mut McpClient, q: &str| mcp.call_raw("memory_query", json!({"sql": q}), None);
+    let ok = sql(&mut mcp, "SELECT length(e.content) AS n FROM prose_fts f JOIN events e ON e.id = f.rowid WHERE prose_fts MATCH 'zanzibar'");
+    assert!(ok["content"][0]["text"].as_str().unwrap().contains(&format!("{{\"n\":{}}}", long.trim().len())));
+
+    // The decoder is reachable from memory_query, so crafted blobs must fail cleanly and leave it usable.
+    let bomb = |declared: u32| {
+        let mut b = vec![1];
+        b.extend(declared.to_le_bytes());
+        b.extend([0x1f, b'a', 1, 0]);
+        b.extend([255; 4096]);
+        b.extend([0, 0x50, b'a', b'a', b'a', b'a', b'a']);
+        b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+    };
+    for bad in ["".into(), "00".into(), "0200000000".into(), "0104000000".into(), "01080000001061ffff0000".into(), bomb(65_536), bomb(1 << 20), bomb(u32::MAX)] {
+        let res = sql(&mut mcp, &format!("SELECT length(rem_lz4_decode(X'{bad}'))"));
+        assert_eq!(res["isError"], true, "accepted {bad:.40}");
+    }
+    assert_eq!(sql(&mut mcp, "SELECT rem_lz4_decode('text')")["isError"], true);
+    assert_ne!(sql(&mut mcp, "SELECT content FROM events")["isError"], true);
+    mcp.finish();
+}
+
+/// Builds a rem 1.4 database at `path` and returns the content it holds, by id.
+fn legacy_db(path: &Path, v9: bool) -> Vec<(i64, String)> {
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(include_str!("schema_v10.sql")).unwrap();
+    if v9 {
+        db.execute_batch(
+            "DROP TABLE ingest_cursors;
+             CREATE TABLE ingest_cursors (file_path TEXT PRIMARY KEY, byte_offset INTEGER NOT NULL,
+                mtime_ms INTEGER NOT NULL, next_seq INTEGER NOT NULL DEFAULT 0);
+             PRAGMA user_version = 9;",
+        ).unwrap();
+    }
+    db.execute_batch(
+        "INSERT INTO sessions (session_id, agent, started_at, updated_at, title) VALUES ('old', 'codex', 1, 1, 'Old');
+         INSERT INTO ingest_cursors (file_path, byte_offset, mtime_ms, next_seq) VALUES ('/gone', 5, 6, 7);
+         INSERT INTO transcript_files VALUES (1, '/gone');",
+    ).unwrap();
+    let mut rows = Vec::new();
+    for i in 0..60i64 {
+        let role = ["user", "assistant", "tool_call", "tool_result", "decision"][i as usize % 5];
+        let content = match i {
+            7 => "e\u{301}moji ✓ ".repeat(400),
+            8 => format!("nul \0 inside {}", "z".repeat(600)),
+            // Longer than the decoder accepts, so it has to stay uncompressed.
+            9 => "oversized ".repeat(8_000),
+            _ => format!("legacy turn {i} ").repeat(1 + i as usize * 3),
+        };
+        let id = 10 + i * 3;
+        db.execute(
+            "INSERT INTO events (id, session_id, seq, ts, role, tool_name, content, files_touched, is_remote) VALUES (?1, 'old', ?2, ?3, ?4, 'mcp_rem_memory_search', ?5, ?6, ?7)",
+            params![id, i, 1000 + i, role, content, (i % 4 == 0).then_some("src/a.rs"), i % 7 == 0],
+        ).unwrap();
+        db.execute("INSERT INTO transcript_events VALUES (?1, 1, ?2, ?2, 0)", [id, i]).unwrap();
+        rows.push((id, content));
+    }
+    db.execute_batch(
+        "INSERT INTO remote_duplicates VALUES (13);
+         UPDATE remote_state SET published_oid = 'abc', last_exported_id = 100, export_seq = 30;
+         UPDATE sqlite_sequence SET seq = 5000 WHERE name = 'events';",
+    ).unwrap();
+    rows
+}
+
+#[test]
+fn legacy_schema_migration_is_lossless() {
+    let env = Env::new("migrate");
+    let fresh = env.init_repo("fresh", None);
+    env.run_ok(&fresh, &["init"]);
+    let schema = "SELECT type || ' ' || name || ' ' || tbl_name FROM sqlite_schema ORDER BY 1";
+    let expected = strings(&open_db(&fresh.join(".git/rem.db")), schema);
+    assert!(expected.iter().any(|s| s.contains("idx_events_local")));
+    let body = "SELECT replace(replace(sql, '\"events\"', 'events'), 'IF NOT EXISTS ', '') FROM sqlite_schema WHERE name = 'events'";
+
+    for v9 in [false, true] {
+        let repo = env.init_repo(if v9 { "v9" } else { "v10" }, None);
+        let path = repo.join(".git/rem.db");
+        let rows = legacy_db(&path, v9);
+        let meta = "SELECT group_concat(concat_ws('|', id, seq, ts, role, tool_name, files_touched, is_remote, is_echo), char(10)) FROM events";
+        let before = strings(&Connection::open(&path).unwrap(), meta);
+        assert!(env.run_ok(&repo, &["search", "legacy"]).contains("[legacy] turn"));
+
+        let db = open_db(&path);
+        assert_eq!(count(&db, "PRAGMA user_version"), 11);
+        assert_eq!(strings(&db, schema), expected);
+        assert_eq!(strings(&db, body), strings(&open_db(&fresh.join(".git/rem.db")), body));
+        assert_eq!(strings(&db, meta), before);
+        let after: Vec<(i64, String)> = db.prepare("SELECT id, content FROM events ORDER BY id").unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+        assert_eq!(after, rows);
+        assert_eq!(strings(&db, "SELECT typeof(payload) FROM events WHERE seq IN (0, 7, 8, 9) ORDER BY seq"), ["text", "blob", "blob", "text"]);
+        check_fts(&db);
+        assert_eq!(strings(&db, "PRAGMA integrity_check"), ["ok"]);
+        assert!(!db.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+        assert_eq!(count(&db, "PRAGMA freelist_count"), 0);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM transcript_events t JOIN events e ON e.id = t.event_id"), 60);
+        assert_eq!(count(&db, "SELECT last_exported_id + export_seq FROM remote_state WHERE published_oid = 'abc' AND pending_oid IS NULL"), 130);
+        assert_eq!(count(&db, "SELECT next_seq FROM ingest_cursors WHERE file_path = '/gone' AND fingerprint IS NULL"), 7);
+
+        // AUTOINCREMENT, foreign keys and every events trigger still work on the rebuilt table.
+        db.execute("PRAGMA foreign_keys = ON", []).unwrap();
+        assert_eq!(add_event(&db, "old", 60, 1, "user", "postmigration", None), 5001);
+        assert_eq!(count(&db, "SELECT rowid FROM prose_fts WHERE prose_fts MATCH 'postmigration'"), 5001);
+        assert!(db.execute("DELETE FROM events WHERE id = 10", []).is_err());
+        assert!(db.execute("INSERT INTO events (session_id, seq, ts, role, payload) VALUES ('nope', 0, 1, 'user', 'x')", []).is_err());
+        let gen = "SELECT meta_gen FROM remote_state";
+        add_session(&db, "old:local:aaaaaaaa");
+        let start = count(&db, gen);
+        add_event(&db, "old:local:aaaaaaaa", 0, 1, "user", "fork", None);
+        assert_eq!(count(&db, gen), start + 1);
+    }
+}
+
+#[test]
+fn newer_schema_is_refused_untouched() {
+    let env = Env::new("downgrade");
+    let repo = env.init_repo("repo", None);
+    env.run_ok(&repo, &["init"]);
+    let path = repo.join(".git/rem.db");
+    Connection::open(&path).unwrap().execute_batch("PRAGMA user_version = 12").unwrap();
+    for cmd in ["init", "sync", "status"] {
+        let out = env.rem(&repo).arg(cmd).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success() && err.contains("schema v12 is newer than this rem binary (supports up to v11); upgrade rem"), "{cmd}: {err}");
+    }
+    let mut mcp = McpClient::spawn(&mut env.rem(&repo));
+    for (tool, args) in [("memory_search", json!({"query":"x"})), ("memory_query", json!({"sql":"SELECT 1"})), ("memory_append", json!({"content":"x"}))] {
+        assert!(mcp.call_raw(tool, args, None)["content"][0]["text"].as_str().unwrap().contains("upgrade rem"), "{tool}");
+    }
+    mcp.finish();
+    assert_eq!(count(&Connection::open(&path).unwrap(), "PRAGMA user_version"), 12);
+}
+
+#[test]
+fn prose_index_tracks_every_event_change() {
+    let env = Env::new("prose-fts");
+    let repo = env.init_repo("repo", None);
+    env.run_ok(&repo, &["init"]);
+    let db = open_db(&repo.join(".git/rem.db"));
+    add_session(&db, "s");
+    for (i, role) in ["user", "assistant", "tool_call", "tool_result", "decision", "handoff", "note"].iter().enumerate() {
+        add_event(&db, "s", i as i64, 1, role, &format!("marker {role}"), Some("src/a.rs"));
+    }
+    let hits = |fts: &str, q: &str| count(&db, &format!("SELECT COUNT(*) FROM {fts} WHERE {fts} MATCH '{q}'"));
+    assert_eq!((hits("prose_fts", "marker"), hits("events_fts", "marker")), (5, 7));
+    check_fts(&db);
+    db.execute("INSERT INTO prose_fts(prose_fts) VALUES ('rebuild')", []).unwrap();
+    assert_eq!(hits("prose_fts", "marker"), 5);
+    check_fts(&db);
+    // Edits, deletions and role changes in both directions keep the index consistent with its view.
+    db.execute_batch(
+        "UPDATE events SET payload = 'edited' WHERE role = 'user';
+         UPDATE events SET role = 'note' WHERE role = 'tool_call';
+         UPDATE events SET role = 'tool_result' WHERE role = 'assistant';
+         DELETE FROM events WHERE role IN ('decision', 'tool_result');",
+    ).unwrap();
+    assert_eq!((hits("prose_fts", "marker"), hits("prose_fts", "edited"), hits("events_fts", "marker")), (3, 1, 3));
+    check_fts(&db);
+}
+
+#[test]
+fn search_tiers_and_session_diversity() {
+    let env = Env::new("ranking");
+    let repo = env.init_repo("repo", None);
+    env.run_ok(&repo, &["init"]);
+    let db = open_db(&repo.join(".git/rem.db"));
+    for sid in ["chatty", "quiet", "tools", "misc"] {
+        add_session(&db, sid);
+    }
+    for i in 0..6 {
+        add_event(&db, "chatty", i, 100 - i, "user", "walrus", None);
+        add_event(&db, "tools", i, 1, "tool_result", "walrus walrus walrus", None);
+    }
+    add_event(&db, "quiet", 0, 1, "user", "walrus mentioned once in a much longer and so lower ranked turn", None);
+    // One tool row holds both terms. Prose rows hold only one each, however well they score.
+    add_event(&db, "misc", 0, 1, "tool_result", "error E0499 in borrowck", None);
+    for i in 1..5 {
+        add_event(&db, "misc", i, 1, "decision", "borrowck borrowck", None);
+    }
+    add_event(&db, "misc", 5, 1, "user", "what did we have about the", None);
+    let long = |w: &str| format!("{w} for {}", "padding ".repeat(30));
+    add_event(&db, "misc", 6, 1, "assistant", &long("narwhal"), None);
+
+    let mut mcp = McpClient::spawn(&mut env.rem(&repo));
+    let mut search = |args: Value| found(&mcp.call("memory_search", args, None));
+
+    // Two hits per session come first, then the rest. Enough prose hits leave tool logs out entirely.
+    assert_eq!(search(json!({"query":"walrus","limit":5})), ["chatty#0", "chatty#1", "quiet#0", "chatty#2", "chatty#3"]);
+    // Tool hits follow all prose hits, even though their raw scores are better.
+    let all = search(json!({"query":"walrus","limit":9}));
+    assert_eq!(all.len(), 9);
+    assert!(all[..7].iter().all(|h| !h.starts_with("tools")) && all[7..].iter().all(|h| h.starts_with("tools")));
+    assert_eq!(search(json!({"query":"walrus","role":"tool_result","limit":2})), ["tools#0", "tools#1"]);
+    assert_eq!(search(json!({"query":"walrus","role":"user"})).len(), 7);
+
+    // An exact tool match beats partial prose matches, which then only top the page up to five.
+    let mixed = search(json!({"query":"E0499 borrowck"}));
+    assert_eq!(mixed[0], "misc#0");
+    assert_eq!(mixed.len(), 5);
+    assert_eq!(search(json!({"query":"E0499 borrowck","limit":1})), ["misc#0"]);
+    // Three exact hits are enough, so nothing partial is added.
+    assert_eq!(search(json!({"query":"borrowck borrowck","limit":3})).len(), 3);
+
+    // Filler words are dropped from partial matching, unless the query has nothing else.
+    assert_eq!(search(json!({"query":"What did we have about the narwhal?"})), ["misc#6"]);
+    assert_eq!(search(json!({"query":"why what"})), ["misc#5"]);
+    // Code keywords are not filler.
+    assert_eq!(search(json!({"query":"for unseenterm"})), ["misc#6"]);
+    mcp.finish();
+}
+
+#[test]
+fn search_time_and_file_filters() {
+    let env = Env::new("filters");
+    let repo = env.init_repo("repo", None);
+    env.run_ok(&repo, &["init"]);
+    let db = open_db(&repo.join(".git/rem.db"));
+    let hour = 3_600_000;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    for sid in ["a", "b", "peer"] {
+        add_session(&db, sid);
+    }
+    // Ids and timestamps disagree: a recent row sits below old ones, as after a late peer import.
+    add_event(&db, "a", 0, now - 90 * hour, "user", "ibex old", None);
+    add_event(&db, "a", 1, now - hour, "user", "ibex recent", None);
+    add_event(&db, "peer", 0, now - 80 * hour, "user", "ibex imported late", None);
+    add_event(&db, "peer", 1, now - 2 * hour, "tool_result", "ibex recent log", None);
+    add_event(&db, "peer", 2, now - 70 * hour, "user", "ibex imported last", None);
+
+    // A call that touched the file, its result, and two decoys: the next row by id, and a later turn.
+    add_event(&db, "b", 0, 1, "tool_call", "edit", Some("src/okapi.rs"));
+    add_event(&db, "a", 2, 1, "tool_result", "gazelle from another session", None);
+    add_event(&db, "b", 1, 1, "tool_result", "gazelle result", None);
+    add_event(&db, "b", 2, 1, "tool_result", "gazelle later turn", None);
+    add_event(&db, "b", 3, 1, "tool_call", "gazelle in okapi", Some("lib/src/okapi.rs"));
+    add_event(&db, "b", 4, 1, "tool_result", "gazelle output", Some("src/okapi.rs"));
+
+    let mut mcp = McpClient::spawn(&mut env.rem(&repo));
+    let mut search = |args: Value| found(&mcp.call("memory_search", args, None));
+    assert_eq!(search(json!({"query":"ibex","since_hours":24})), ["a#1", "peer#1"]);
+    assert_eq!(search(json!({"query":"ibex","since_hours":24,"role":"user"})), ["a#1"]);
+    assert_eq!(search(json!({"query":"ibex"})).len(), 5);
+    assert!(search(json!({"query":"ibex","since_hours":0})).is_empty());
+
+    // Direct hits first (b#4 also qualifies as a follower, but appears once), then the inferred result.
+    let mut hits = search(json!({"query":"gazelle","file":"okapi"}));
+    assert_eq!(hits.pop().unwrap(), "b#1");
+    hits.sort();
+    assert_eq!(hits, ["b#3", "b#4"]);
+    assert_eq!(search(json!({"query":"gazelle","file":"okapi","role":"tool_call"})), ["b#3"]);
+    assert_eq!(search(json!({"query":"gazelle","file":"okapi","role":"tool_result"})), ["b#4", "b#1"]);
+    assert!(search(json!({"query":"gazelle","file":"nomatch"})).is_empty());
+    // The branch hint counts inferred matches too.
+    let hint = mcp.call("memory_search", json!({"query":"result","file":"src/okapi","branch":"nope"}), None);
+    assert!(hint["hits"].as_array().unwrap().is_empty() && hint["hint"].is_string());
+    mcp.finish();
+}
+
+/// Machines that share one project and one memory repository.
+struct Fleet<'a> {
+    env: &'a Env,
+    origin: PathBuf,
+    memory: PathBuf,
+}
+
+impl<'a> Fleet<'a> {
+    fn new(env: &'a Env) -> Self {
+        let (origin, memory) = (env.0.join("origin.git"), env.0.join("memory.git"));
+        env.git(&origin, &["init", "--bare", "-q"]);
+        env.git(&memory, &["init", "--bare", "-q"]);
+        Self { env, origin, memory }
     }
 
-    write_codex(&env.0, "post", "post", &repo, &[
-        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"new v10 memory"}]}}),
-    ]);
-    env.run_ok(&repo, &["sync"]);
+    fn machine(&self, name: &str) -> PathBuf {
+        let repo = self.env.init_repo(name, Some(self.origin.to_str().unwrap()));
+        assert!(self.rem(&repo, &["init"]).env("REM_REMOTE", "").output().unwrap().status.success());
+        repo
+    }
 
-    let db = Connection::open(&db_path).unwrap();
-    let ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(ver, 10);
-    assert!(env.run_ok(&repo, &["search", "preserved"]).contains("[preserved] v9 memory"));
-    assert!(env.run_ok(&repo, &["search", "v10"]).contains("new [v10] memory"));
-    let has_fp: bool = db.query_row("SELECT fingerprint IS NOT NULL FROM ingest_cursors LIMIT 1", [], |r| r.get(0)).unwrap();
-    assert!(has_fp);
+    fn rem(&self, repo: &Path, args: &[&str]) -> Command {
+        let mut cmd = self.env.rem(repo);
+        cmd.env("REM_DATA_DIR", repo.join("data")).env("REM_REMOTE", &self.memory).args(args);
+        cmd
+    }
+
+    fn sync(&self, repo: &Path) -> Result<String, String> {
+        let out = self.rem(repo, &["sync"]).output().unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        if out.status.success() { Ok(text(&out.stdout)) } else { Err(text(&out.stderr)) }
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let out = Command::new("git").current_dir(&self.memory).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().into()
+    }
+
+    fn refs(&self) -> Vec<String> {
+        self.git(&["for-each-ref", "--format=%(refname)", "refs/rem"]).lines().map(String::from).collect()
+    }
+}
+
+#[test]
+fn batched_push_and_bounded_explorer() {
+    use std::io::Read;
+    let env = Env::new("batches");
+    let fleet = Fleet::new(&env);
+    let m1 = fleet.machine("m1");
+    let db = open_db(&m1.join(".git/rem.db"));
+    add_session(&db, "big");
+    // About 70 MB on the wire: three batches of eight 4 MiB chunks.
+    db.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 2199)
+         INSERT INTO events (session_id, seq, ts, role, payload) SELECT 'big', i, i, 'tool_result', printf('turn%d %.*c', i, 32000, 'x') FROM n",
+        [],
+    ).unwrap();
+
+    // Background-style callers stop after two batches and leave a valid, resumable prefix.
+    let mut ui = fleet.rem(&m1, &["explorer", "--no-open"]).stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(ui.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
+    let addr = line.trim().rsplit_once("http://").unwrap().1.to_owned();
+    let get = |path: &str| -> (usize, Value) {
+        let mut conn = std::net::TcpStream::connect(&addr).unwrap();
+        write!(conn, "GET {path} HTTP/1.1\r\n\r\n").unwrap();
+        let mut res = String::new();
+        conn.read_to_string(&mut res).unwrap();
+        let body = res.split_once("\r\n\r\n").unwrap().1;
+        (body.len(), serde_json::from_str(body).unwrap())
+    };
+    let name = fleet.refs().pop().unwrap();
+    let commits = || fleet.git(&["rev-list", "--count", &name]);
+    assert_eq!(commits(), "2");
+    let sent = count(&db, "SELECT export_seq FROM remote_state WHERE pending_oid IS NULL AND export_seq = last_exported_id");
+    assert!(sent > 1500 && sent < 2200, "{sent}");
+
+    // Explorer pages stay within the response budget and chain through next_start without gaps.
+    let (mut start, mut seen, mut pages) = (0, 0, 0);
+    while pages < 5 {
+        let (bytes, page) = get(&format!("/api/read?session_id=big&start={start}"));
+        assert!(bytes <= 256 * 1024 && page["truncated"] == true, "{bytes}");
+        for ev in page["events"].as_array().unwrap() {
+            assert_eq!(ev["seq"], seen);
+            seen += 1;
+        }
+        start = page["next_start"].as_i64().unwrap();
+        assert_eq!(start, seen);
+        pages += 1;
+    }
+    let (_, last) = get("/api/read?session_id=big&start=2195");
+    assert_eq!(last["events"].as_array().unwrap().len(), 5);
+    assert!(last["next_start"].is_null() && last["truncated"] == false);
+    ui.kill().unwrap();
+    ui.wait().unwrap();
+
+    // The CLI drains the rest, and the wire format is still plain JSONL.
+    assert!(fleet.sync(&m1).unwrap().contains(&format!("exported {} events [pushed]", 2200 - sent)));
+    assert_eq!(commits(), "3");
+    assert!(!fleet.sync(&m1).unwrap().contains("[pushed]"));
+    let files = fleet.git(&["ls-tree", "-r", "--name-only", &name]);
+    let tail = files.lines().rfind(|f| f.starts_with("chunks/")).unwrap();
+    assert!(tail.ends_with("-000000002200.jsonl"));
+    let chunk = fleet.git(&["show", &format!("{name}:{tail}")]);
+    let ev: Value = serde_json::from_str(chunk.lines().last().unwrap()).unwrap();
+    assert!(ev["wire_seq"] == 2200 && ev["content"].as_str().unwrap().starts_with("turn2199 xxx") && ev.get("payload").is_none());
+
+    let m2 = fleet.machine("m2");
+    assert!(fleet.sync(&m2).unwrap().contains("imported 2200 events (1 peers)"));
+    let peer = open_db(&m2.join(".git/rem.db"));
+    assert_eq!(count(&peer, "SELECT COUNT(*) FROM events WHERE typeof(payload) = 'blob' AND length(content) > 32000"), 2200);
+    check_fts(&peer);
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_push_recovers_without_forking() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new("pending");
+    let fleet = Fleet::new(&env);
+    let m1 = fleet.machine("m1");
+    let db = open_db(&m1.join(".git/rem.db"));
+    let hook = |name: &str, body: &str| {
+        let path = fleet.memory.join("hooks").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let state = |col: &str| -> Option<String> {
+        db.query_row(&format!("SELECT CAST({col} AS TEXT) FROM remote_state"), [], |r| r.get(0)).unwrap()
+    };
+    add_session(&db, "s");
+
+    // The remote accepts each push, but rem dies before hearing back: once on the first push ever, once later.
+    for round in 0..2 {
+        add_event(&db, "s", round * 2, 1, "user", &format!("in flight {round}"), None);
+        let published = state("published_oid");
+        assert_eq!(published.is_some(), round > 0);
+        let slow = hook("post-receive", "sleep 3");
+        let mut child = fleet.rem(&m1, &["sync"]).stdout(Stdio::null()).spawn().unwrap();
+        let before = std::time::Instant::now();
+        let accepted = loop {
+            let head = fleet.refs().first().map(|r| fleet.git(&["rev-parse", r]));
+            if head.is_some() && head != published {
+                break head;
+            }
+            assert!(before.elapsed().as_secs() < 20, "push never landed");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        child.kill().unwrap();
+        child.wait().unwrap();
+        fs::remove_file(slow).unwrap();
+        assert_eq!((state("published_oid"), state("pending_oid")), (published, accepted));
+        let replica = state("replica_id");
+
+        // A turn recorded in between must be exported exactly once, after recovery.
+        add_event(&db, "s", round * 2 + 1, 1, "user", &format!("while down {round}"), None);
+        assert!(fleet.sync(&m1).unwrap().contains("exported 1 events [pushed]"));
+        assert_eq!((state("replica_id"), state("pending_oid")), (replica, None));
+        assert_eq!(fleet.refs().len(), 1);
+        assert_eq!(state("export_seq"), Some((round * 2 + 2).to_string()));
+        assert_eq!(state("export_seq"), state("last_exported_id"));
+    }
+
+    // A rejected push is resent as the very same commit, so a late arrival cannot conflict with it.
+    let deny = hook("pre-receive", "exit 1");
+    add_event(&db, "s", 20, 1, "user", "rejected once", None);
+    assert!(fleet.sync(&m1).is_err());
+    let pending = state("pending_oid").unwrap();
+    add_event(&db, "s", 21, 1, "user", "queued behind it", None);
+    assert!(fleet.sync(&m1).is_err());
+    assert_eq!(state("pending_oid").unwrap(), pending);
+    fs::remove_file(deny).unwrap();
+    assert!(fleet.sync(&m1).unwrap().contains("exported 2 events [pushed]"));
+    let refs = fleet.refs();
+    assert_eq!(refs.len(), 1);
+    assert_eq!(fleet.git(&["rev-parse", &format!("{}~1", refs[0])]), pending);
+
+    // A commit rem did not write still forks, so copied databases never share a ref.
+    let tree = fleet.git(&["rev-parse", &format!("{}^{{tree}}", refs[0])]);
+    let foreign = fleet.git(&["-c", "user.name=x", "-c", "user.email=x@x", "commit-tree", &tree, "-p", &refs[0], "-m", "copy"]);
+    fleet.git(&["update-ref", &refs[0], &foreign]);
+    fleet.sync(&m1).unwrap();
+    assert_eq!(fleet.refs().len(), 2);
+}
+
+#[test]
+fn one_broken_peer_does_not_block_the_rest() {
+    let env = Env::new("peers");
+    let fleet = Fleet::new(&env);
+    let machines = ["m1", "m2", "m3"].map(|m| fleet.machine(m));
+    for (m, name) in machines.iter().zip(["m1", "m2", "m3"]) {
+        let db = open_db(&m.join(".git/rem.db"));
+        add_session(&db, name);
+        add_event(&db, name, 0, 1, "user", &format!("from {name}"), None);
+    }
+    fleet.sync(&machines[0]).unwrap();
+    fleet.sync(&machines[1]).unwrap();
+
+    // Publish a ref that sorts first and whose blob is gone, so fetching it fails on the remote.
+    fs::write(env.0.join("lost"), "lost").unwrap();
+    let blob = fleet.git(&["hash-object", "-w", env.0.join("lost").to_str().unwrap()]);
+    let index = env.0.join("index");
+    let with_index = |args: &[&str]| {
+        let out = Command::new("git").current_dir(&fleet.memory).env("GIT_INDEX_FILE", &index).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    with_index(&["update-index", "--add", "--cacheinfo", &format!("100644,{blob},meta.json")]);
+    let tree = with_index(&["write-tree"]);
+    let commit = fleet.git(&["-c", "user.name=x", "-c", "user.email=x@x", "commit-tree", &tree, "-m", "broken"]);
+    let first = fleet.refs()[0].clone();
+    let broken = format!("{}/0000000000000000", first.rsplit_once('/').unwrap().0);
+    fleet.git(&["update-ref", &broken, &commit]);
+    let object = fleet.memory.join("objects").join(&blob[..2]).join(&blob[2..]);
+    fs::remove_file(object).unwrap();
+
+    let err = fleet.sync(&machines[2]).unwrap_err();
+    assert!(err.contains("peer 0000000000000000"), "{err}");
+    let db = open_db(&machines[2].join(".git/rem.db"));
+    assert_eq!(strings(&db, "SELECT content FROM events ORDER BY content"), ["from m1", "from m2", "from m3"]);
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM remote_peers WHERE ref_oid IS NOT NULL"), 2);
+    assert!(db.query_row("SELECT published_oid IS NOT NULL FROM remote_state", [], |r| r.get::<_, bool>(0)).unwrap());
+
+    fleet.git(&["update-ref", "-d", &broken]);
+    assert!(fleet.sync(&machines[2]).unwrap().contains("imported 0 events (0 peers)"));
 }
 
 #[cfg(windows)]

@@ -1,6 +1,7 @@
 mod antigravity;
 mod db;
 mod explorer;
+mod lz4;
 mod mcp;
 mod project;
 mod remote;
@@ -16,7 +17,7 @@ use std::process;
 use std::time::Duration;
 use sync::sync_project_transcripts;
 
-const CLI_REMOTE_TIMEOUT: Duration = Duration::from_secs(15);
+const CLI_REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -64,7 +65,7 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
     let mut ctx = ProjectContext::resolve(dir.as_deref())?;
     let mut store = open_or_init_verified(&ctx)?;
     let sync_stats = sync_project_transcripts(&mut store, &mut ctx)?;
-    let remote_res = remote::sync_remote(&store, &ctx, CLI_REMOTE_TIMEOUT);
+    let remote_res = remote::sync_remote(&store, &ctx, CLI_REMOTE_TIMEOUT, usize::MAX);
     let db_stats = store.stats()?;
     println!(
         "Initialized rem memory pool:\n  project_root : {}\n  db_path      : {}\n  worktrees    : {}\n  synced       : {} files ingested, {} new events (total: {} sessions, {} events)",
@@ -88,7 +89,7 @@ fn cmd_sync(args: &[String]) -> Result<(), String> {
         "Synced {}: scanned {} files, ingested {} files, added {} events",
         ctx.db_path.display(), stats.files_scanned, stats.files_ingested, stats.events_added
     );
-    if let Some(rs) = remote::sync_remote(&store, &ctx, CLI_REMOTE_TIMEOUT)? {
+    if let Some(rs) = remote::sync_remote(&store, &ctx, CLI_REMOTE_TIMEOUT, usize::MAX)? {
         if rs.busy {
             return Err("another remote sync is in progress, retry when it finishes".into());
         }

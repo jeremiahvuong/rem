@@ -1,4 +1,4 @@
-use crate::db::{open_existing_verified, ReadOptions, Store};
+use crate::db::{open_existing_verified, ReadOptions, Store, RESPONSE_BUDGET, RESPONSE_RESERVE};
 use crate::project::{percent_decode, ProjectContext};
 use crate::remote;
 use crate::sync::sync_project_transcripts;
@@ -30,7 +30,7 @@ pub fn cmd_explorer(args: &[String]) -> Result<(), String> {
     let mut ctx = ProjectContext::resolve(dir.as_deref())?;
     let mut store = open_existing_verified(&ctx)?;
     let _ = sync_project_transcripts(&mut store, &mut ctx);
-    if let Err(err) = remote::sync_remote(&store, &ctx, Duration::from_secs(10)) {
+    if let Err(err) = remote::sync_remote(&store, &ctx, Duration::from_secs(10), remote::BG_PUSH_BATCHES) {
         eprintln!("rem remote warning: {err}");
     }
 
@@ -114,8 +114,8 @@ fn handle_connection(mut stream: TcpStream, ctx: &mut ProjectContext, store: &mu
         }
         ("GET", "/api/read") => {
             let start = params.get("start").and_then(|s| s.parse().ok()).unwrap_or(0);
-            let end = params.get("end").and_then(|s| s.parse().ok()).unwrap_or(start + 200);
-            let opts = ReadOptions { max_chars_per_event: Some(16_384), max_bytes: None };
+            let end = params.get("end").and_then(|s| s.parse().ok()).unwrap_or(i64::MAX);
+            let opts = ReadOptions { max_chars_per_event: Some(16_384), max_bytes: Some(RESPONSE_BUDGET - RESPONSE_RESERVE) };
             let res = if let Some(tid) = params.get("thread_id") {
                 store.read_thread(tid, start, Some(end), opts, &[])
             } else if let Some(sid) = params.get("session_id") {
@@ -124,12 +124,12 @@ fn handle_connection(mut stream: TcpStream, ctx: &mut ProjectContext, store: &mu
                 Err("missing session_id or thread_id".into())
             };
             match res {
-                Ok(p) => write_json(&mut stream, "200 OK", &json!({"events": p.events})),
+                Ok(p) => write_json(&mut stream, "200 OK", &json!({"events": p.events, "next_start": p.next_start, "truncated": p.truncated})),
                 Err(e) => write_json(&mut stream, "400 Bad Request", &json!({"error": e})),
             }
         }
         ("POST", "/api/sync") => match sync_project_transcripts(store, ctx) {
-            Ok(stats) => match remote::sync_remote(store, ctx, Duration::from_secs(15)) {
+            Ok(stats) => match remote::sync_remote(store, ctx, Duration::from_secs(15), remote::BG_PUSH_BATCHES) {
                 Ok(rem) => write_json(
                     &mut stream,
                     "200 OK",

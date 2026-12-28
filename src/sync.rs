@@ -101,6 +101,7 @@ pub fn sync_project_transcripts(
         eprintln!("rem sync warning: {w}. The transcript will be retried.");
     }
     store.cursor_cache = Some((stamp, cursors));
+    store.merge_fts(stats.events_added);
     Ok(stats)
 }
 

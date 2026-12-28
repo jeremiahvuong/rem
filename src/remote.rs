@@ -3,7 +3,7 @@
 //!   meta.json                            local session metadata + adopted_threads
 //!   chunks/<first:012>-<last:012>.jsonl  redacted events, numbered by wire_seq
 
-use crate::db::{now_ms, redact_secrets_cow, EventText, Store};
+use crate::db::{encode_payload, now_ms, redact_secrets_cow, EventText, Store};
 use crate::project::{fnv1a_64, git_for_dir, ProjectContext, ProjectRemotes};
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CHUNK_BYTES: usize = 4 << 20;
+const MAX_PUSH_CHUNKS: usize = 8;
+/// Pushes per sync for background callers, so a large backlog never holds the sync lock for long.
+pub const BG_PUSH_BATCHES: usize = 2;
 const COMPACT_THRESHOLD: usize = 64;
 const COMPACT_BATCH: usize = 48;
 
@@ -38,6 +41,8 @@ pub struct RemoteSyncStats {
     pub peers_synced: usize,
     pub pushed: bool,
     pub busy: bool,
+    /// The batch limit left events unpublished.
+    pub more: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -93,6 +98,8 @@ struct State {
     meta_gen: i64,
     exported_meta_gen: i64,
     exported_label: Option<String>,
+    /// Commit handed to `git push` whose outcome was never recorded.
+    pending_oid: Option<String>,
 }
 
 pub fn data_dir() -> PathBuf {
@@ -200,8 +207,8 @@ pub(crate) struct Remote {
     timeout: Duration,
 }
 
-pub fn sync_remote(store: &Store, ctx: &ProjectContext, timeout: Duration) -> Result<Option<RemoteSyncStats>, String> {
-    Remote::configured(ctx, timeout).map(|r| r.sync(store, true)).transpose()
+pub fn sync_remote(store: &Store, ctx: &ProjectContext, timeout: Duration, batches: usize) -> Result<Option<RemoteSyncStats>, String> {
+    Remote::configured(ctx, timeout).map(|r| r.sync(store, true, batches)).transpose()
 }
 
 impl Remote {
@@ -214,7 +221,7 @@ impl Remote {
         })
     }
 
-    pub fn sync(&self, store: &Store, pull: bool) -> Result<RemoteSyncStats, String> {
+    pub fn sync(&self, store: &Store, pull: bool, batches: usize) -> Result<RemoteSyncStats, String> {
         let path = store.path().with_extension("sync.lock");
         let lock = OpenOptions::new()
             .create(true)
@@ -227,7 +234,7 @@ impl Remote {
             Err(TryLockError::WouldBlock) => return Ok(RemoteSyncStats { busy: true, ..Default::default() }),
             Err(TryLockError::Error(e)) => return Err(format!("failed to lock {}: {e}", path.display())),
         }
-        let result = self.sync_locked(store, pull);
+        let result = self.sync_locked(store, pull, batches);
         let error = result.as_ref().err();
         let conn = store.conn();
         let recorded = conn.query_row(
@@ -245,7 +252,7 @@ impl Remote {
         result
     }
 
-    fn sync_locked(&self, store: &Store, pull: bool) -> Result<RemoteSyncStats, String> {
+    fn sync_locked(&self, store: &Store, pull: bool, batches: usize) -> Result<RemoteSyncStats, String> {
         if !self.git.join("HEAD").is_file() {
             fs::create_dir_all(&self.git).map_err(|e| format!("failed to create {}: {e}", self.git.display()))?;
             local_git(&self.git, &["init", "--bare", "-q"], None)?;
@@ -261,8 +268,9 @@ impl Remote {
         loop {
             let changed = self.fetch(store, &mut state, &target, pull, ssh)?;
             let mut peer_error = None;
-            for (peer, oid) in changed {
-                match pull_peer(store, &self.git, &peer, &oid) {
+            // One fetch per peer: each import is recorded, so a slow peer costs only its own progress.
+            for peer in changed {
+                match self.fetch_ref(&peer, ssh).and_then(|oid| pull_peer(store, &self.git, &peer, &oid)) {
                     Ok(n) => {
                         stats.imported_events += n;
                         stats.peers_synced += 1;
@@ -272,22 +280,27 @@ impl Remote {
                     }
                 }
             }
-            match self.push(store, &state, ssh)? {
-                Publish::Unchanged => {}
-                Publish::Pushed(n) => {
-                    stats.pushed = true;
-                    stats.exported_events = n;
-                }
-                Publish::StaleCursor => {
-                    state = reset_namespace(store, self.project.key()?, &target, true)?;
-                    stats.peers_synced = 0;
-                    continue;
-                }
+            store.merge_fts(stats.imported_events);
+            if self.push(store, &mut state, batches, ssh, &mut stats)? {
+                return peer_error.map_or(Ok(stats), Err);
             }
-            return peer_error.map_or(Ok(stats), Err);
+            state = reset_namespace(store, self.project.key()?, &target, true)?;
+            stats.peers_synced = 0;
         }
     }
 
+    fn ref_name(&self, replica: &str) -> Result<String, String> {
+        Ok(format!("refs/rem/{}/{replica}", self.project.key()?))
+    }
+
+    fn fetch_ref(&self, replica: &str, ssh: Option<&str>) -> Result<String, String> {
+        let name = self.ref_name(replica)?;
+        let spec = format!("+{name}:{name}");
+        git(&self.git, &["fetch", "--depth=1", "--no-tags", "--no-write-fetch-head", "-q", "--", &self.url, &spec], None, self.timeout, ssh)?;
+        rev_parse(&self.git, &name).ok_or_else(|| format!("missing fetched ref for {replica}"))
+    }
+
+    /// Settles this replica's own ref and lists the peers that changed.
     fn fetch(
         &self,
         store: &Store,
@@ -295,12 +308,12 @@ impl Remote {
         target: &str,
         pull: bool,
         ssh: Option<&str>,
-    ) -> Result<Vec<(String, String)>, String> {
+    ) -> Result<Vec<String>, String> {
         let key = self.project.key()?;
-        let prefix = format!("refs/rem/{key}/");
+        let prefix = self.ref_name("")?;
         let same = state.target_hash.as_deref() == Some(target) && state.project_key.as_deref() == Some(key);
-        let cached = state.published_oid.as_ref().and_then(|_| rev_parse(&self.git, &format!("{prefix}{}", state.replica)));
-        if !pull && same && state.last_error.is_none() && cached.is_some() && cached == state.published_oid {
+        let cached = |st: &State| st.published_oid.is_some() && rev_parse(&self.git, &format!("{prefix}{}", st.replica)) == st.published_oid;
+        if !pull && same && state.last_error.is_none() && state.pending_oid.is_none() && cached(state) {
             return Ok(Vec::new());
         }
         let raw = git(&self.git, &["ls-remote", "--refs", "--", &self.url, &format!("{prefix}*")], None, self.timeout, ssh)?;
@@ -310,100 +323,153 @@ impl Remote {
             Some((name.strip_prefix(&prefix)?, oid))
         });
         let own = refs.clone().find(|(id, _)| *id == state.replica).map(|(_, oid)| oid);
-        if !same || own != state.published_oid.as_deref() {
+        if let Some(oid) = own.filter(|oid| same && state.pending_oid.as_deref() == Some(oid)) {
+            // The remote accepted the last push, but rem never saw the reply.
+            if !has_object(&self.git, oid) {
+                self.fetch_ref(&state.replica, ssh)?;
+            }
+            self.record_pending(store, state)?;
+        } else if !same || own != state.published_oid.as_deref() {
             *state = reset_namespace(store, key, target, own.is_some())?;
+        }
+        if state.published_oid.is_some() && !cached(state) && Some(self.fetch_ref(&state.replica, ssh)?) != state.published_oid {
+            return Err("replica advanced during fetch, retry sync".into());
         }
         let err = |e: rusqlite::Error| format!("failed to check peer revision: {e}");
         let mut seen = store.conn().prepare_cached("SELECT 1 FROM remote_peers WHERE machine_id = ?1 AND ref_oid = ?2").map_err(err)?;
         let mut changed = Vec::new();
         for (id, oid) in refs {
-            let current = if id == state.replica { cached.as_deref() == Some(oid) } else { seen.exists([id, oid]).map_err(err)? };
-            if !current {
-                changed.push(id);
+            if id != state.replica && !seen.exists([id, oid]).map_err(err)? {
+                changed.push(id.to_owned());
             }
         }
-        if changed.is_empty() {
-            return Ok(Vec::new());
-        }
-        let specs: Vec<_> = changed.iter().map(|id| format!("+{prefix}{id}:{prefix}{id}")).collect();
-        let mut args = vec!["fetch", "--depth=1", "--no-tags", "--no-write-fetch-head", "-q", "--", &self.url];
-        args.extend(specs.iter().map(String::as_str));
-        git(&self.git, &args, None, self.timeout, ssh)?;
-        let mut peers = Vec::new();
-        for id in changed {
-            let oid = rev_parse(&self.git, &format!("{prefix}{id}")).ok_or_else(|| format!("missing fetched ref for {id}"))?;
-            if id != state.replica {
-                peers.push((id.to_owned(), oid));
-            } else if Some(&oid) != state.published_oid.as_ref() {
-                return Err("replica advanced during fetch, retry sync".into());
-            }
-        }
-        Ok(peers)
+        Ok(changed)
     }
 
-    fn push(&self, store: &Store, st: &State, ssh: Option<&str>) -> Result<Publish, String> {
-        if st.exported(store)? {
-            return Ok(Publish::Unchanged);
-        }
+    /// Publishes up to `batches` commits. Returns false when the published tree contradicts the export cursor.
+    fn push(&self, store: &Store, st: &mut State, mut batches: usize, ssh: Option<&str>, stats: &mut RemoteSyncStats) -> Result<bool, String> {
         let dir = &self.git;
-        let ex = prepare_export(store, dir, st)?;
-        let events = (ex.export_seq - st.export_seq) as usize;
-        let changed = st.meta_hash.as_ref() != Some(&ex.meta_hash);
-        if !changed && events == 0 {
-            store.conn().execute(
-                "UPDATE remote_state SET exported_meta_gen = ?1, exported_label = ?2
-                 WHERE id = 1 AND (exported_meta_gen IS NOT ?1 OR exported_label IS NOT ?2)",
-                params![ex.meta_gen, ex.label],
-            ).map_err(|e| format!("failed to record metadata generation: {e}"))?;
-            return Ok(Publish::Unchanged);
+        let mut tree = None;
+        if let Some(oid) = st.pending_oid.clone().filter(|oid| has_object(dir, oid)) {
+            // Resend an unconfirmed commit unchanged: if the first push lands late, both are the same commit.
+            self.send(st, &oid, ssh)?;
+            stats.exported_events += self.record_pending(store, st)?;
+            stats.pushed = true;
+            batches -= 1;
         }
-        let Tree { meta, mut chunks } = st.published_oid.as_deref().map(|b| read_tree(dir, b)).transpose()?.unwrap_or_default();
-        if st.published_oid.is_some() && chunks.last().map_or(0, |c| c.last) != st.export_seq {
-            return Ok(Publish::StaleCursor);
-        }
-        chunks.extend(ex.chunks);
-        let mut last = 0;
-        for c in &chunks {
-            if c.first != last + 1 || c.last < c.first {
-                return Err("inconsistent published chunk ranges".into());
+        for _ in 0..batches {
+            if st.exported(store)? {
+                return Ok(true);
             }
-            last = c.last;
+            let ex = prepare_export(store, dir, st)?;
+            let events = (ex.export_seq - st.export_seq) as usize;
+            let changed = ex.meta.as_ref().is_some_and(|(_, hash)| st.meta_hash.as_ref() != Some(hash));
+            if !changed && events == 0 {
+                store.conn().execute(
+                    "UPDATE remote_state SET exported_meta_gen = ?1, exported_label = ?2
+                     WHERE id = 1 AND (exported_meta_gen IS NOT ?1 OR exported_label IS NOT ?2)",
+                    params![ex.meta_gen, ex.label],
+                ).map_err(|e| format!("failed to record metadata generation: {e}"))?;
+                return Ok(true);
+            }
+            let Tree { meta, mut chunks } = match tree.take() {
+                Some(t) => t,
+                None => st.published_oid.as_deref().map(|b| read_tree(dir, b)).transpose()?.unwrap_or_default(),
+            };
+            if st.published_oid.is_some() && chunks.last().map_or(0, |c| c.last) != st.export_seq {
+                return Ok(false);
+            }
+            chunks.extend(ex.chunks);
+            let mut last = 0;
+            for c in &chunks {
+                if c.first != last + 1 || c.last < c.first {
+                    return Err("inconsistent published chunk ranges".into());
+                }
+                last = c.last;
+            }
+            if last != ex.export_seq {
+                return Err("published chunks do not match export cursor".into());
+            }
+            compact(dir, &mut chunks)?;
+            let (meta_oid, meta_hash) = match (meta, ex.meta) {
+                (Some(oid), _) if !changed => (oid, st.meta_hash.clone()),
+                (_, Some((bytes, hash))) => (hash_object(dir, &bytes)?, Some(hash)),
+                _ => return Err("published tree has no meta.json".into()),
+            };
+            let mut root = format!("100644 blob {meta_oid}\tmeta.json\n");
+            if !chunks.is_empty() {
+                let listing: String = chunks.iter().map(|c| format!("100644 blob {}\t{}\n", c.oid, c.name())).collect();
+                let oid = git_line(dir, &["mktree"], Some(listing.as_bytes()))?;
+                root.push_str(&format!("040000 tree {oid}\tchunks\n"));
+            }
+            let root = git_line(dir, &["mktree"], Some(root.as_bytes()))?;
+            let mut args = vec!["-c", "user.name=rem", "-c", "user.email=rem@localhost", "commit-tree", &root, "-m", "rem sync"];
+            if let Some(base) = &st.published_oid {
+                args.extend(["-p", base]);
+            }
+            let commit = git_line(dir, &args, None)?;
+            store.conn().execute("UPDATE remote_state SET pending_oid = ?1 WHERE id = 1", [&commit])
+                .map_err(|e| format!("failed to record pending commit: {e}"))?;
+            self.send(st, &commit, ssh)?;
+            self.record(store, st, &commit, ex.last_id, ex.export_seq, meta_hash, ex.meta_gen, ex.label)?;
+            tree = Some(Tree { meta: Some(meta_oid), chunks });
+            stats.pushed = true;
+            stats.exported_events += events;
         }
-        if last != ex.export_seq {
-            return Err("published chunks do not match export cursor".into());
-        }
-        compact(dir, &mut chunks)?;
-        let meta_oid = match meta {
-            Some(oid) if !changed => oid,
-            _ => hash_object(dir, &ex.meta)?,
-        };
-        let mut root = format!("100644 blob {meta_oid}\tmeta.json\n");
-        if !chunks.is_empty() {
-            let listing: String = chunks.iter().map(|c| format!("100644 blob {}\t{}\n", c.oid, c.name())).collect();
-            let oid = git_line(dir, &["mktree"], Some(listing.as_bytes()))?;
-            root.push_str(&format!("040000 tree {oid}\tchunks\n"));
-        }
-        let tree = git_line(dir, &["mktree"], Some(root.as_bytes()))?;
-        let mut args = vec!["-c", "user.name=rem", "-c", "user.email=rem@localhost", "commit-tree", &tree, "-m", "rem sync"];
-        if let Some(base) = &st.published_oid {
-            args.extend(["-p", base]);
-        }
-        let commit = git_line(dir, &args, None)?;
-        let name = format!("refs/rem/{}/{}", self.project.key()?, st.replica);
+        stats.more = !st.exported(store)?;
+        Ok(true)
+    }
+
+    fn send(&self, st: &State, commit: &str, ssh: Option<&str>) -> Result<(), String> {
+        let name = self.ref_name(&st.replica)?;
         let lease = format!("--force-with-lease={name}:{}", st.published_oid.as_deref().unwrap_or(""));
-        git(dir, &["push", "--no-verify", "-q", &lease, "--", &self.url, &format!("{commit}:{name}")], None, self.timeout, ssh)?;
+        git(&self.git, &["push", "--no-verify", "-q", &lease, "--", &self.url, &format!("{commit}:{name}")], None, self.timeout, ssh).map(drop)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &self, store: &Store, st: &mut State, commit: &str, last_id: i64, export_seq: i64,
+        meta_hash: Option<String>, meta_gen: i64, label: Option<String>,
+    ) -> Result<(), String> {
         store.conn().execute(
-            "UPDATE remote_state SET last_exported_id = ?1, export_seq = ?2, meta_hash = ?3,
-             published_oid = ?4, exported_meta_gen = ?5, exported_label = ?6 WHERE id = 1",
-            params![ex.last_id, ex.export_seq, ex.meta_hash, commit, ex.meta_gen, ex.label],
+            "UPDATE remote_state SET last_exported_id = ?1, export_seq = ?2, meta_hash = ?3, published_oid = ?4,
+             exported_meta_gen = ?5, exported_label = ?6, pending_oid = NULL WHERE id = 1",
+            params![last_id, export_seq, meta_hash, commit, meta_gen, label],
         ).map_err(|e| format!("failed to record published commit: {e}"))?;
-        local_git(dir, &["update-ref", &name, &commit], None)?;
-        Ok(Publish::Pushed(events))
+        local_git(&self.git, &["update-ref", &self.ref_name(&st.replica)?, commit], None)?;
+        *st = load_state(store)?;
+        Ok(())
+    }
+
+    /// Rebuilds the export cursor from the pending commit itself, now known to be published.
+    fn record_pending(&self, store: &Store, st: &mut State) -> Result<usize, String> {
+        let commit = st.pending_oid.clone().ok_or("no pending commit")?;
+        let Tree { meta, chunks } = read_tree(&self.git, &commit)?;
+        let (mut last_id, mut export_seq) = (st.last_exported_id, st.export_seq);
+        if let Some(chunk) = chunks.last().filter(|c| c.last > export_seq) {
+            let blob = read_chunks(&self.git, std::slice::from_ref(chunk))?.concat();
+            let line = blob.trim_ascii_end().rsplit(|&b| b == b'\n').next().unwrap_or_default();
+            let ev: WireEvent = serde_json::from_slice(line).map_err(|e| format!("invalid chunk line: {e}"))?;
+            last_id = store.conn()
+                .query_row("SELECT id FROM events WHERE session_id = ?1 AND seq = ?2", params![ev.session_id, ev.seq], |r| r.get(0))
+                .map_err(|e| format!("failed to locate the last published event: {e}"))?;
+            export_seq = chunk.last;
+        }
+        let meta = meta.ok_or("published tree has no meta.json")?;
+        let hash = meta_hash(&local_git(&self.git, &["cat-file", "blob", &meta], None)?);
+        let events = (export_seq - st.export_seq) as usize;
+        let (meta_gen, label) = (st.exported_meta_gen, st.exported_label.clone());
+        self.record(store, st, &commit, last_id, export_seq, Some(hash), meta_gen, label)?;
+        Ok(events)
     }
 }
 
 fn target_hash(url: &str) -> String {
     format!("{:016x}", fnv1a_64(display_target(url).as_bytes()))
+}
+
+fn meta_hash(meta: &[u8]) -> String {
+    format!("{:016x}", fnv1a_64(meta))
 }
 
 impl State {
@@ -444,12 +510,11 @@ fn reset_namespace(store: &Store, key: &str, target: &str, fork: bool) -> Result
         "UPDATE remote_state SET project_key = ?1, target_hash = ?2,
            replica_id = CASE WHEN ?3 THEN lower(hex(randomblob(8))) ELSE replica_id END,
            published_oid = NULL, last_exported_id = 0, export_seq = 0, meta_hash = NULL,
-           exported_meta_gen = 0, exported_label = NULL, meta_gen = MAX(meta_gen, 1) WHERE id = 1",
+           exported_meta_gen = 0, exported_label = NULL, pending_oid = NULL, meta_gen = MAX(meta_gen, 1) WHERE id = 1",
         params![key, target, fork],
     ).map_err(err)?;
     tx.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_events_local ON events(id) WHERE is_remote = 0;
-         DELETE FROM remote_peers; DELETE FROM remote_duplicates; DELETE FROM remote_conflicts;",
+        "DELETE FROM remote_peers; DELETE FROM remote_duplicates; DELETE FROM remote_conflicts;",
     ).map_err(err)?;
     tx.commit().map_err(err)?;
     load_state(store)
@@ -458,7 +523,7 @@ fn reset_namespace(store: &Store, key: &str, target: &str, fork: bool) -> Result
 fn load_state(store: &Store) -> Result<State, String> {
     store.conn().query_row(
         "SELECT replica_id, project_key, target_hash, published_oid, last_exported_id,
-                export_seq, meta_hash, last_error, meta_gen, exported_meta_gen, exported_label
+                export_seq, meta_hash, last_error, meta_gen, exported_meta_gen, exported_label, pending_oid
          FROM remote_state WHERE id = 1",
         [],
         |r| Ok(State {
@@ -473,6 +538,7 @@ fn load_state(store: &Store) -> Result<State, String> {
             meta_gen: r.get(8)?,
             exported_meta_gen: r.get(9)?,
             exported_label: r.get(10)?,
+            pending_oid: r.get(11)?,
         }),
     ).map_err(|e| format!("failed to read remote state: {e}"))
 }
@@ -513,9 +579,9 @@ impl WireEvent {
         let db = store.conn();
         let text = EventText::new(self.tool_name.as_deref(), &self.content, self.files_touched.as_deref());
         let inserted = db.prepare_cached(
-            "INSERT OR IGNORE INTO events (session_id, seq, ts, role, tool_name, content, files_touched, is_remote)
+            "INSERT OR IGNORE INTO events (session_id, seq, ts, role, tool_name, payload, files_touched, is_remote)
              SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, 1 FROM sessions WHERE session_id = ?1 AND machine_id = ?8",
-        )?.execute(params![sid, self.seq, self.ts, self.role, text.tool, text.content, text.files, peer])?;
+        )?.execute(params![sid, self.seq, self.ts, self.role, text.tool, encode_payload(&text.content), text.files, peer])?;
         if inserted > 0 {
             return Ok(Import::Inserted);
         }
@@ -676,8 +742,8 @@ fn pull_peer(store: &Store, sync_git: &Path, peer: &str, ref_oid: &str) -> Resul
 struct Export {
     meta_gen: i64,
     label: Option<String>,
-    meta: Vec<u8>,
-    meta_hash: String,
+    /// Bytes and hash, or `None` when nothing changed since the last export.
+    meta: Option<(Vec<u8>, String)>,
     chunks: Vec<Chunk>,
     last_id: i64,
     export_seq: i64,
@@ -690,11 +756,8 @@ fn redacted(s: String) -> String {
     }
 }
 
-fn prepare_export(store: &Store, dir: &Path, st: &State) -> Result<Export, String> {
+fn export_meta(tx: &Transaction, label: Option<String>) -> Result<(Vec<u8>, String), String> {
     let err = |e: rusqlite::Error| format!("export query failed: {e}");
-    let _guard = MmapGuard::new(store);
-    let tx = store.conn().unchecked_transaction().map_err(err)?;
-    let meta_gen: i64 = tx.query_row("SELECT meta_gen FROM remote_state WHERE id = 1", [], |r| r.get(0)).map_err(err)?;
     let sessions = tx.prepare_cached(
         "SELECT session_id, thread_id, agent, branch, git_sha, started_at, updated_at, title, title_custom
          FROM sessions WHERE machine_id IS NULL AND (session_id NOT GLOB '*:local:????????'
@@ -714,10 +777,20 @@ fn prepare_export(store: &Store, dir: &Path, st: &State) -> Result<Export, Strin
     let adopted = tx.prepare_cached(
         "SELECT thread_id, origin_root FROM adopted_threads WHERE is_remote = 0 ORDER BY thread_id",
     ).and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()).map_err(err)?;
-    let snapshot = WireMeta { label: machine_label(), sessions, adopted };
-    let meta = serde_json::to_vec(&snapshot).map_err(|e| e.to_string())?;
-    let meta_hash = format!("{:016x}", fnv1a_64(&meta));
+    let meta = serde_json::to_vec(&WireMeta { label, sessions, adopted }).map_err(|e| e.to_string())?;
+    let hash = meta_hash(&meta);
+    Ok((meta, hash))
+}
 
+/// Writes the next `MAX_PUSH_CHUNKS` chunks of unpublished events, plus meta.json if it may have changed.
+fn prepare_export(store: &Store, dir: &Path, st: &State) -> Result<Export, String> {
+    let err = |e: rusqlite::Error| format!("export query failed: {e}");
+    let _guard = MmapGuard::new(store);
+    let tx = store.conn().unchecked_transaction().map_err(err)?;
+    let meta_gen: i64 = tx.query_row("SELECT meta_gen FROM remote_state WHERE id = 1", [], |r| r.get(0)).map_err(err)?;
+    let label = machine_label();
+    let fresh = st.meta_hash.is_some() && st.exported_meta_gen == meta_gen && st.exported_label == label;
+    let meta = if fresh { None } else { Some(export_meta(&tx, label.clone())?) };
     let mut stmt = tx.prepare_cached(
         "SELECT id, session_id, seq, ts, role, tool_name, content, files_touched
          FROM events WHERE id > ?1 AND is_remote = 0
@@ -739,28 +812,25 @@ fn prepare_export(store: &Store, dir: &Path, st: &State) -> Result<Export, Strin
         }))
     }).map_err(err)?;
     let (mut chunks, mut buf) = (Vec::new(), Vec::new());
-    let (mut first, mut last_id) = (st.export_seq + 1, st.last_exported_id);
+    let (mut first, mut last_id, mut export_seq) = (st.export_seq + 1, st.last_exported_id, st.export_seq);
     for row in rows {
         let (id, ev) = row.map_err(err)?;
-        last_id = id;
+        (last_id, export_seq) = (id, ev.wire_seq);
         serde_json::to_writer(&mut buf, &ev).map_err(|e| e.to_string())?;
         buf.push(b'\n');
         if buf.len() >= MAX_CHUNK_BYTES {
             chunks.push(Chunk::write(dir, first, ev.wire_seq, &buf)?);
             buf.clear();
             first = ev.wire_seq + 1;
+            if chunks.len() == MAX_PUSH_CHUNKS {
+                break;
+            }
         }
     }
     if !buf.is_empty() {
-        chunks.push(Chunk::write(dir, first, seq, &buf)?);
+        chunks.push(Chunk::write(dir, first, export_seq, &buf)?);
     }
-    Ok(Export { meta_gen, label: snapshot.label, meta, meta_hash, chunks, last_id, export_seq: seq })
-}
-
-enum Publish {
-    Unchanged,
-    Pushed(usize),
-    StaleCursor,
+    Ok(Export { meta_gen, label, meta, chunks, last_id, export_seq })
 }
 
 fn compact(sync_git: &Path, chunks: &mut Vec<Chunk>) -> Result<(), String> {
@@ -852,6 +922,10 @@ fn rev_parse(sync_git: &Path, refname: &str) -> Option<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| s.len() == 40)
         .or_else(|| git_line(sync_git, &["rev-parse", "--verify", "-q", refname], None).ok())
+}
+
+fn has_object(dir: &Path, oid: &str) -> bool {
+    local_git(dir, &["cat-file", "-e", oid], None).is_ok()
 }
 
 fn hash_object(dir: &Path, bytes: &[u8]) -> Result<String, String> {

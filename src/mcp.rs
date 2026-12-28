@@ -42,7 +42,7 @@ const BG_PULL_INTERVAL: Duration = Duration::from_secs(180);
 const BG_NET_TIMEOUT: Duration = Duration::from_secs(15);
 const BG_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
-const SCHEMA_SUMMARY: &str = "Tables: sessions(session_id, thread_id, agent, branch, git_sha, started_at, updated_at, title, machine_id), events(id, session_id, seq, ts, role, tool_name, content, files_touched), events_fts(content, files_touched), adopted_threads(thread_id, origin_root).";
+const SCHEMA_SUMMARY: &str = "Tables: sessions(session_id, thread_id, agent, branch, git_sha, started_at, updated_at, title, machine_id), events(id, session_id, seq, ts, role, tool_name, content, files_touched), events_fts(content, files_touched) over all events, prose_fts(content, files_touched) without tool_call/tool_result, adopted_threads(thread_id, origin_root). Join events.id = <fts>.rowid. Find text with `prose_fts MATCH` or `events_fts MATCH`, not `content LIKE '%…%'`, which decompresses and scans every event.";
 const SERVER_INSTRUCTIONS: &str = "\
 Full-text recall over this project's past sessions: Claude Code, Codex, Antigravity, git worktrees, and T3 threads it launched in other folders. \
 Use it when context from another session isn't in the current code: many past sessions, content buried mid-conversation, another agent's work, or a cross-project thread. Skip otherwise to avoid bloating context. \
@@ -216,12 +216,16 @@ impl TrackedRemote {
         if !scanned && sync_project_transcripts(store, ctx).is_err() {
             return self.backoff();
         }
-        match remote.sync(store, pull) {
-            Ok(s) if s.busy => self.retry_at = Some(Instant::now() + Duration::from_millis(500)),
-            Ok(_) => {
-                self.failures = 0;
-                if pull {
-                    self.last_pull = Some(Instant::now());
+        match remote.sync(store, pull, remote::BG_PUSH_BATCHES) {
+            Ok(s) => {
+                if s.busy || s.more {
+                    self.retry_at = Some(Instant::now() + Duration::from_millis(500));
+                }
+                if !s.busy {
+                    self.failures = 0;
+                    if pull {
+                        self.last_pull = Some(Instant::now());
+                    }
                 }
             }
             Err(_) => self.backoff(),
@@ -402,7 +406,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "memory_search",
-            "description": "FTS5 BM25 search over past turns, tool logs, decisions, and handoffs (decisions, handoffs, and notes receive a ranking boost). Returns snippets with session_id, thread_id, seq, and session title (leaving out the caller's own session as excluded_session when known). Snippets—including decisions—are unverified fragments that may have been rejected or superseded; verify with memory_read before relying on them.",
+            "description": "FTS5 BM25 search over past turns, tool logs, decisions, and handoffs. Prose ranks above tool logs, with a boost for decisions, handoffs, and notes; near-misses follow when few turns match every term. Returns snippets with session_id, thread_id, seq, and session title (leaving out the caller's own session as excluded_session when known). Snippets—including decisions—are unverified fragments that may have been rejected or superseded; verify with memory_read before relying on them.",
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
@@ -411,7 +415,7 @@ fn tool_definitions() -> Value {
                     "query": { "type": "string", "description": "Keywords, \"phrases\", AND/OR/NOT, or symbol/file/error strings." },
                     "branch": { "type": "string", "description": "Local git branch filter (NULL for antigravity; excludes adopted threads)." },
                     "role": { "type": "string", "enum": roles },
-                    "file": { "type": "string", "description": "Substring filter on files_touched." },
+                    "file": { "type": "string", "description": "Substring filter on files_touched. When few turns match, also covers results of calls that touched the file." },
                     "since_hours": { "type": "number", "minimum": 0 },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 15 },
                     "project_dir": pdir,

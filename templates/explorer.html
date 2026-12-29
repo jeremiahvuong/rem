@@ -89,6 +89,8 @@
 const $ = (id) => document.getElementById(id);
 let activeRole = "";
 let selectedKey = null;
+// Bumped by every navigation. A response that finds it changed belongs to an older view and is dropped.
+let viewSeq = 0;
 
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
 const fmtTs = (ms) => ms ? new Date(ms).toLocaleString() : "";
@@ -132,13 +134,39 @@ async function loadSessions() {
   });
 }
 
-function renderEvents(header, events) {
-  const filtered = activeRole ? events.filter(e => e.role === activeRole) : events;
-  if (!filtered.length) {
-    $("view").innerHTML = `<div class="meta" style="margin-bottom:10px">${header}</div><div class="empty">No matching events</div>`;
-    return;
+async function openEvents(key, header, param, start, focusSeq) {
+  const view = ++viewSeq;
+  selectedKey = key;
+  await loadSessions();
+  if (view !== viewSeq) return;
+  const page = (at) => api(`/api/read?${param}&start=${at}`);
+  const { events, next_start } = await page(start);
+  if (view !== viewSeq) return;
+  let next = next_start;
+  const render = () => {
+    renderEvents(header, events, next != null);
+    if (next == null) return;
+    $("more").onclick = async () => {
+      const button = $("more");
+      button.disabled = true;
+      const data = await page(next).catch(err => { button.disabled = false; button.textContent = err.message; });
+      if (!data || view !== viewSeq) return;
+      events.push(...data.events);
+      next = data.next_start;
+      render();
+    };
+  };
+  render();
+  if (focusSeq != null) {
+    const target = document.getElementById("seq-" + focusSeq);
+    if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
   }
-  $("view").innerHTML = `<div class="meta" style="margin-bottom:10px">${header} (${filtered.length} events)</div>` +
+}
+
+function renderEvents(header, events, more) {
+  const filtered = activeRole ? events.filter(e => e.role === activeRole) : events;
+  $("view").innerHTML = `<div class="meta" style="margin-bottom:10px">${header} (${filtered.length} events${more ? " loaded" : ""})</div>` +
+    (filtered.length ? "" : `<div class="empty">No matching events</div>`) +
     filtered.map(e => `
       <div class="event" id="seq-${e.seq}">
         <div class="event-head">
@@ -147,35 +175,27 @@ function renderEvents(header, events) {
         </div>
         <pre class="event-body">${esc(e.content)}</pre>
       </div>
-    `).join("");
+    `).join("") + (more ? `<button id="more">Load more</button>` : "");
 }
 
 async function openSession(sid, focusSeq) {
-  selectedKey = "s:" + sid;
-  await loadSessions();
-  const start = focusSeq != null ? Math.max(0, focusSeq - 10) : 0;
-  const end = focusSeq != null ? focusSeq + 30 : 200;
-  const data = await api(`/api/read?session_id=${encodeURIComponent(sid)}&start=${start}&end=${end}`);
-  renderEvents(`Session <code>${esc(sid)}</code>`, data.events);
-  if (focusSeq != null) {
-    const target = document.getElementById("seq-" + focusSeq);
-    if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
-  }
+  // One event of context: two 16 KiB events fit the first 256 KiB page however heavily JSON escapes them.
+  await openEvents("s:" + sid, `Session <code>${esc(sid)}</code>`, `session_id=${encodeURIComponent(sid)}`, Math.max(0, (focusSeq ?? 0) - 1), focusSeq);
 }
 
 async function openThread(tid) {
-  selectedKey = "t:" + tid;
-  await loadSessions();
-  const data = await api(`/api/read?thread_id=${encodeURIComponent(tid)}&start=0&end=200`);
-  renderEvents(`Thread <code>${esc(tid)}</code> (all handed-off providers)`, data.events);
+  await openEvents("t:" + tid, `Thread <code>${esc(tid)}</code> (all handed-off providers)`, `thread_id=${encodeURIComponent(tid)}`, 0);
 }
 
 async function runSearch() {
   const q = $("q").value.trim();
   if (!q) return;
+  const view = ++viewSeq;
   selectedKey = null;
   const url = `/api/search?q=${encodeURIComponent(q)}${activeRole ? `&role=${encodeURIComponent(activeRole)}` : ""}`;
-  const hits = await api(url);
+  const hits = await api(url).catch(err => ({ error: err.message }));
+  if (view !== viewSeq) return;
+  if (hits.error) { $("view").innerHTML = `<div class="empty">${esc(hits.error)}</div>`; return; }
   if (!hits.length) { $("view").innerHTML = `<div class="empty">No FTS5 hits for "${esc(q)}"</div>`; return; }
   $("view").innerHTML = `<div class="meta" style="margin-bottom:10px">${hits.length} hits for <code>${esc(q)}</code></div>` +
     hits.map(h => `
@@ -232,7 +252,7 @@ $("btn-sync").onclick = async () => {
   status.textContent = "Syncing…";
   try {
     const result = await api("/api/sync", { method: "POST" });
-    status.textContent = result.warning || (result.remote?.busy ? "Another sync is in progress" : "");
+    status.textContent = result.warning || (result.remote?.busy ? "Another sync is in progress" : result.remote?.more ? "More to push, sync again" : "");
     await loadInfo();
     await loadSessions();
   } catch (err) {
@@ -248,7 +268,7 @@ $("btn-sync").onclick = async () => {
   await loadInfo();
   await loadSessions();
   const first = document.querySelector(".sess");
-  if (first) openSession(first.dataset.sid);
+  if (first && !viewSeq) openSession(first.dataset.sid);
 })();
 </script>
 </body>

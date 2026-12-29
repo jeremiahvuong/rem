@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "rem"
-version = "1.4.4"
+version = "2.0.0"
 dependencies = [
  "rusqlite",
  "serde",

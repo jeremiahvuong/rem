@@ -1,6 +1,6 @@
 use crate::db::{
     exec_read_only_query, is_manual_session_id, native_session_id, now_ms, open_existing_verified,
-    open_read_only_verified, serialized_json_len, truncate_utf8, EventRecord, ReadOptions, Store,
+    open_read_only_verified, schema_version, serialized_json_len, truncate_utf8, EventRecord, ReadOptions, Store,
     RESPONSE_BUDGET, RESPONSE_RESERVE,
 };
 use crate::project::ProjectContext;
@@ -42,7 +42,7 @@ const BG_PULL_INTERVAL: Duration = Duration::from_secs(180);
 const BG_NET_TIMEOUT: Duration = Duration::from_secs(15);
 const BG_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
-const SCHEMA_SUMMARY: &str = "Tables: sessions(session_id, thread_id, agent, branch, git_sha, started_at, updated_at, title, machine_id), events(id, session_id, seq, ts, role, tool_name, content, files_touched), events_fts(content, files_touched) over all events, prose_fts(content, files_touched) without tool_call/tool_result, adopted_threads(thread_id, origin_root). Join events.id = <fts>.rowid. Find text with `prose_fts MATCH` or `events_fts MATCH`, not `content LIKE '%…%'`, which decompresses and scans every event.";
+const SCHEMA_SUMMARY: &str = "Tables: sessions(session_id, thread_id, agent, branch, git_sha, started_at, updated_at, title, machine_id), events(id, session_id, seq, ts, role, tool_name, content, files_touched), events_fts(content, files_touched) over all events, prose_fts(content, files_touched) without tool_call/tool_result (missing until any other tool upgrades a pre-2.0 database), adopted_threads(thread_id, origin_root). Join events.id = <fts>.rowid. Find text with `prose_fts MATCH` or `events_fts MATCH`, not `content LIKE '%…%'`, which decompresses and scans every event.";
 const SERVER_INSTRUCTIONS: &str = "\
 Full-text recall over this project's past sessions: Claude Code, Codex, Antigravity, git worktrees, and T3 threads it launched in other folders. \
 Use it when context from another session isn't in the current code: many past sessions, content buried mid-conversation, another agent's work, or a cross-project thread. Skip otherwise to avoid bloating context. \
@@ -65,20 +65,23 @@ struct Cached<T> {
 fn cached<'a, T>(
     entries: &'a mut Vec<Cached<T>>,
     ctx: &ProjectContext,
+    conn: impl Fn(&T) -> &Connection,
     open: impl FnOnce(&ProjectContext) -> Result<T, String>,
 ) -> Result<&'a mut T, String> {
     let identity = db_identity(&ctx.db_path);
     let idx = entries
         .iter()
         .position(|e| e.path == ctx.db_path && e.is_override == ctx.db_is_override);
-    if let Some(i) = idx.filter(|&i| identity.is_some() && entries[i].identity == identity) {
-        entries[i..].rotate_left(1);
-        return Ok(&mut entries.last_mut().unwrap().value);
+    if let Some(i) = idx {
+        let entry = entries.remove(i);
+        // A newer rem may have upgraded the database since. Reopening then reports that.
+        if identity.is_some() && entry.identity == identity && schema_version(conn(&entry.value)).is_ok() {
+            entries.push(entry);
+            return Ok(&mut entries.last_mut().unwrap().value);
+        }
     }
     let value = open(ctx)?;
-    if let Some(i) = idx {
-        entries.remove(i);
-    } else if entries.len() == MAX_PROJECTS {
+    if entries.len() == MAX_PROJECTS {
         entries.remove(0);
     }
     entries.push(Cached {
@@ -119,7 +122,7 @@ impl McpServer {
     }
 
     fn open_store(&mut self, ctx: &mut ProjectContext, sync_mode: SyncMode) -> Result<&mut Store, String> {
-        let (store, last_sync) = cached(&mut self.writers, ctx, |c| Ok((open_existing_verified(c)?, None)))?;
+        let (store, last_sync) = cached(&mut self.writers, ctx, |(s, _)| s.conn(), |c| Ok((open_existing_verified(c)?, None)))?;
         let should_sync = match sync_mode {
             SyncMode::Skip => false,
             SyncMode::Force => true,
@@ -170,7 +173,7 @@ impl TrackedRemote {
             return;
         }
         let identity = db_identity(&ctx.db_path);
-        if self.store.as_ref().is_some_and(|(s, _)| identity.is_none() || *s != identity) {
+        if self.store.as_ref().is_some_and(|(id, s)| identity.is_none() || *id != identity || schema_version(s.conn()).is_err()) {
             *self = Self { pull: self.pull, push: self.push, ..Self::default() };
         }
         if identity.is_none() && !ctx.db_path.is_file() {
@@ -406,7 +409,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "memory_search",
-            "description": "FTS5 BM25 search over past turns, tool logs, decisions, and handoffs. Prose ranks above tool logs, with a boost for decisions, handoffs, and notes; near-misses follow when few turns match every term. Returns snippets with session_id, thread_id, seq, and session title (leaving out the caller's own session as excluded_session when known). Snippets—including decisions—are unverified fragments that may have been rejected or superseded; verify with memory_read before relying on them.",
+            "description": "FTS5 BM25 search over past turns, tool logs, decisions, and handoffs. Prose ranks above tool logs, with a boost for decisions, handoffs, and notes; near-misses follow when few turns match every term. Within each of these tiers, a session's third and later hits rank below other sessions' first two. Returns snippets with session_id, thread_id, seq, and session title (leaving out the caller's own session as excluded_session when known). Snippets—including decisions—are unverified fragments that may have been rejected or superseded; verify with memory_read before relying on them.",
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
                 "type": "object",
@@ -415,7 +418,7 @@ fn tool_definitions() -> Value {
                     "query": { "type": "string", "description": "Keywords, \"phrases\", AND/OR/NOT, or symbol/file/error strings." },
                     "branch": { "type": "string", "description": "Local git branch filter (NULL for antigravity; excludes adopted threads)." },
                     "role": { "type": "string", "enum": roles },
-                    "file": { "type": "string", "description": "Substring filter on files_touched. When few turns match, also covers results of calls that touched the file." },
+                    "file": { "type": "string", "description": "Substring filter on files_touched. When few turns match, also covers results directly following a lone call that touched the file." },
                     "since_hours": { "type": "number", "minimum": 0 },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 15 },
                     "project_dir": pdir,
@@ -665,7 +668,7 @@ fn dispatch_tool(
         }
         "memory_query" => {
             let sql = args["sql"].as_str().ok_or("missing required argument: sql")?;
-            let conn = cached(&mut server.readers, ctx, open_read_only_verified)?;
+            let conn = cached(&mut server.readers, ctx, |c| c, open_read_only_verified)?;
             let res = exec_read_only_query(conn, sql, args["max_rows"].as_u64().unwrap_or(100) as usize)
                 .map_err(|e| format!("{e}. {SCHEMA_SUMMARY}"))?;
             let mut out = json!({"row_count": res.rows.len(), "rows": res.rows});

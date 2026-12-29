@@ -89,6 +89,8 @@
 const $ = (id) => document.getElementById(id);
 let activeRole = "";
 let selectedKey = null;
+// Bumped by every navigation. A response that finds it changed belongs to an older view and is dropped.
+let viewSeq = 0;
 
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
 const fmtTs = (ms) => ms ? new Date(ms).toLocaleString() : "";
@@ -132,10 +134,10 @@ async function loadSessions() {
   });
 }
 
-async function openEvents(header, param, start) {
-  const key = selectedKey;
+async function openEvents(view, header, param, start) {
   const page = (at) => api(`/api/read?${param}&start=${at}`);
   const { events, next_start } = await page(start);
+  if (view !== viewSeq) return;
   let next = next_start;
   const render = () => {
     renderEvents(header, events, next != null);
@@ -144,13 +146,13 @@ async function openEvents(header, param, start) {
       const button = $("more");
       button.disabled = true;
       const data = await page(next).catch(err => { button.disabled = false; button.textContent = err.message; });
-      if (!data || selectedKey !== key) return;
+      if (!data || view !== viewSeq) return;
       events.push(...data.events);
       next = data.next_start;
       render();
     };
   };
-  if (selectedKey === key) render();
+  render();
 }
 
 function renderEvents(header, events, more) {
@@ -169,27 +171,35 @@ function renderEvents(header, events, more) {
 }
 
 async function openSession(sid, focusSeq) {
+  const view = ++viewSeq;
   selectedKey = "s:" + sid;
   await loadSessions();
-  await openEvents(`Session <code>${esc(sid)}</code>`, `session_id=${encodeURIComponent(sid)}`, Math.max(0, (focusSeq ?? 0) - 10));
-  if (focusSeq != null) {
+  if (view !== viewSeq) return;
+  // One event of context: two 16 KiB events fit the first 256 KiB page however heavily JSON escapes them.
+  await openEvents(view, `Session <code>${esc(sid)}</code>`, `session_id=${encodeURIComponent(sid)}`, Math.max(0, (focusSeq ?? 0) - 1));
+  if (focusSeq != null && view === viewSeq) {
     const target = document.getElementById("seq-" + focusSeq);
     if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
   }
 }
 
 async function openThread(tid) {
+  const view = ++viewSeq;
   selectedKey = "t:" + tid;
   await loadSessions();
-  await openEvents(`Thread <code>${esc(tid)}</code> (all handed-off providers)`, `thread_id=${encodeURIComponent(tid)}`, 0);
+  if (view !== viewSeq) return;
+  await openEvents(view, `Thread <code>${esc(tid)}</code> (all handed-off providers)`, `thread_id=${encodeURIComponent(tid)}`, 0);
 }
 
 async function runSearch() {
   const q = $("q").value.trim();
   if (!q) return;
+  const view = ++viewSeq;
   selectedKey = null;
   const url = `/api/search?q=${encodeURIComponent(q)}${activeRole ? `&role=${encodeURIComponent(activeRole)}` : ""}`;
-  const hits = await api(url);
+  const hits = await api(url).catch(err => ({ error: err.message }));
+  if (view !== viewSeq) return;
+  if (hits.error) { $("view").innerHTML = `<div class="empty">${esc(hits.error)}</div>`; return; }
   if (!hits.length) { $("view").innerHTML = `<div class="empty">No FTS5 hits for "${esc(q)}"</div>`; return; }
   $("view").innerHTML = `<div class="meta" style="margin-bottom:10px">${hits.length} hits for <code>${esc(q)}</code></div>` +
     hits.map(h => `
@@ -262,7 +272,7 @@ $("btn-sync").onclick = async () => {
   await loadInfo();
   await loadSessions();
   const first = document.querySelector(".sess");
-  if (first) openSession(first.dataset.sid);
+  if (first && !viewSeq) openSession(first.dataset.sid);
 })();
 </script>
 </body>

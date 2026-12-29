@@ -18,11 +18,11 @@ Specifically made in mind for [T3 Code](https://t3.codes/), however works with v
 
 ### Storage and ranking in 2.0
 
-- **Compressed payloads:** content of 512 bytes or more is stored as LZ4 when that saves space, and decompressed on read. Nothing is dropped or summarized, and `events.content` still reads as plain text through `memory_query` and the explorer. The `sqlite3` shell lacks the decoder and cannot read `events`.
-- **Prose first:** `prose_fts` indexes conversation turns and notes without tool logs, and `events_fts` still covers everything. Search ranks prose above tool hits, and turns matching every term above partial matches. After two hits from one session, other sessions come first. `score` is only comparable within a table.
+- **Compressed payloads:** content from 512 bytes to 64 KiB is stored as LZ4 when that saves at least 32 bytes, and decompressed on read. Anything else stays plain text. Nothing is dropped or summarized, and `events.content` still reads as plain text through `memory_query` and the explorer. The `sqlite3` shell lacks the decoder and cannot read `events`.
+- **Prose first:** `prose_fts` indexes conversation turns and notes without tool logs, and `events_fts` still covers everything. Search fills results tier by tier: turns matching every term before partial matches, and prose before tool hits within each. Inside a tier, a session's third and later hits rank below other sessions' first two. The count restarts in each tier, so one session can still lead several tiers. `score` is only comparable within a table.
 - **Resumable sync:** history is pushed in batches of about 32 MiB and fetched one machine at a time, so an interrupted sync continues where it stopped.
 
-**Upgrading:** the first command that opens a project migrates its database (schema v11) in place, which needs free disk space for a temporary copy. Databases used by rem 2.0 require rem 2.0 or later, so restart every agent still running an older `rem mcp`. Machines on 1.4 and 2.0 can still sync with each other.
+**Upgrading:** the first command that can write to a project (any command or tool except `memory_query`) migrates its database (schema v11) in place, which needs free disk space for a temporary copy. `memory_query` is read-only: it still reads an older database, but `prose_fts` is missing until something else migrates it. Databases used by rem 2.0 require rem 2.0 or later, so restart every agent still running an older `rem mcp`. Machines on 1.4 and 2.0 can still sync with each other.
 
 ## MCP
 

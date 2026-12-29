@@ -2,7 +2,7 @@ use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -184,6 +184,40 @@ impl McpClient {
     fn finish(mut self) {
         drop(self.child.stdin.take());
         assert!(self.child.wait().unwrap().success());
+    }
+}
+
+struct Explorer {
+    child: Child,
+    addr: String,
+}
+
+impl Explorer {
+    fn spawn(cmd: &mut Command) -> Self {
+        let mut child = cmd.args(["explorer", "--no-open"]).stdout(Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
+        let addr = line.trim().rsplit_once("http://").unwrap().1.to_owned();
+        Self { child, addr }
+    }
+
+    fn get_raw(&self, path: &str) -> String {
+        let mut conn = std::net::TcpStream::connect(&self.addr).unwrap();
+        write!(conn, "GET {path} HTTP/1.1\r\n\r\n").unwrap();
+        let mut res = String::new();
+        conn.read_to_string(&mut res).unwrap();
+        res.split_once("\r\n\r\n").unwrap().1.to_owned()
+    }
+
+    fn get(&self, path: &str) -> Value {
+        serde_json::from_str(&self.get_raw(path)).unwrap()
+    }
+}
+
+impl Drop for Explorer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -737,6 +771,8 @@ fn lz4_codec_roundtrips_and_rejects_corruption() {
         }
     }
     assert!(lz4::compress(&vec![0; lz4::MAX_DECOMPRESSED_BYTES + 1]).is_none());
+    // A length run past the output bound stops there instead of scanning (or overflowing on) the whole blob.
+    assert_eq!(lz4::decompress(&[&[1, 0, 0, 1, 0, 0xf0][..], &[0xff; 4 << 20]].concat()), Err("LZ4 payload exceeds 64 KiB"));
     // Arbitrary corruption may decode to other bytes, but must never panic or exceed the bound.
     let blob = lz4::compress(&cases[3]).unwrap();
     for i in 0..blob.len() {
@@ -897,7 +933,68 @@ fn newer_schema_is_refused_untouched() {
         assert!(mcp.call_raw(tool, args, None)["content"][0]["text"].as_str().unwrap().contains("upgrade rem"), "{tool}");
     }
     mcp.finish();
-    assert_eq!(count(&Connection::open(&path).unwrap(), "PRAGMA user_version"), 12);
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(count(&db, "PRAGMA user_version"), 12);
+    // Refusing must not even switch the journal mode, which is stored in the file.
+    assert_eq!(strings(&db, "PRAGMA journal_mode = DELETE"), ["delete"]);
+    drop(db);
+    let before = fs::read(&path).unwrap();
+    assert!(!env.rem(&repo).arg("sync").output().unwrap().status.success());
+    assert!(before == fs::read(&path).unwrap());
+}
+
+#[test]
+fn empty_legacy_database_migrates() {
+    let env = Env::new("migrate-empty");
+    let repo = env.init_repo("repo", None);
+    let path = repo.join(".git/rem.db");
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch(include_str!("schema_v10.sql")).unwrap();
+    assert_eq!((count(&old, "PRAGMA user_version"), count(&old, "SELECT COUNT(*) FROM events")), (10, 0));
+    drop(old);
+    // `memory_query` is read-only, so it neither migrates nor fails.
+    let mut mcp = McpClient::spawn(&mut env.rem(&repo));
+    let version = |mcp: &mut McpClient| mcp.call("memory_query", json!({"sql":"SELECT * FROM pragma_user_version"}), None)["rows"][0]["user_version"].clone();
+    assert_eq!(version(&mut mcp), 10);
+    assert_eq!(mcp.call("memory_append", json!({"content":"first note"}), None)["seq"], 0);
+    assert_eq!(version(&mut mcp), 11);
+    mcp.finish();
+    let db = open_db(&path);
+    assert_eq!(strings(&db, "SELECT content FROM events WHERE id = 1"), ["first note"]);
+    check_fts(&db);
+}
+
+#[test]
+fn warm_connections_notice_a_newer_schema() {
+    let env = Env::new("warm-upgrade");
+    let repo = env.init_repo("repo", None);
+    env.run_ok(&repo, &["init"]);
+    let path = repo.join(".git/rem.db");
+    let db = open_db(&path);
+    let ui = Explorer::spawn(&mut env.rem(&repo));
+    assert!(ui.get("/api/info")["error"].is_null());
+
+    let mut mcp = McpClient::spawn(&mut env.rem(&repo));
+    let calls = [("memory_append", json!({"content":"x"})), ("memory_query", json!({"sql":"SELECT 1"})), ("memory_search", json!({"query":"x"}))];
+    for (tool, args) in &calls {
+        mcp.call(tool, args.clone(), None);
+    }
+    db.execute_batch("PRAGMA user_version = 12").unwrap();
+    for (tool, args) in &calls {
+        let res = mcp.call_raw(tool, args.clone(), None);
+        assert!(res["isError"] == true && res["content"][0]["text"].as_str().unwrap().contains("schema v12 is newer"), "{tool}: {res}");
+    }
+    for path in ["/api/info", "/api/sessions", "/api/search?q=x"] {
+        assert!(ui.get(path)["error"].as_str().unwrap().contains("schema v12 is newer"), "{path}");
+    }
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM events"), 1);
+    // The refusal is not sticky.
+    db.execute_batch("PRAGMA user_version = 11").unwrap();
+    for (tool, args) in &calls {
+        mcp.call(tool, args.clone(), None);
+    }
+    assert!(ui.get("/api/info")["error"].is_null());
+    mcp.finish();
 }
 
 #[test]
@@ -975,6 +1072,21 @@ fn search_tiers_and_session_diversity() {
     assert_eq!(search(json!({"query":"why what"})), ["misc#5"]);
     // Code keywords are not filler.
     assert_eq!(search(json!({"query":"for unseenterm"})), ["misc#6"]);
+    for (i, word) in ["Some", "into", "where", "this"].iter().enumerate() {
+        add_event(&db, "misc", 7 + i as i64, 1, "user", &format!("{word}(kakapo{i})"), None);
+        assert_eq!(search(json!({"query": format!("{word} unseenterm")})), [format!("misc#{}", 7 + i)], "{word}");
+    }
+    // Punctuation holds no terms, so it neither counts as a match nor hides that the rest is filler.
+    assert_eq!(search(json!({"query":"the - unseenterm"})), Vec::<String>::new());
+    assert_eq!(search(json!({"query":"the - why"})), ["misc#5"]);
+    assert_eq!(search(json!({"query":"narwhal - unseenterm"})), ["misc#6"]);
+    // Prefix queries rank and highlight like any other.
+    assert_eq!(search(json!({"query":"narw*"})), ["misc#6"]);
+    assert_eq!(search(json!({"query":"walr*","limit":5})), ["chatty#0", "chatty#1", "quiet#0", "chatty#2", "chatty#3"]);
+    let hit = mcp.call("memory_search", json!({"query":"kakap* unseen*"}), None);
+    assert!(hit["hits"].as_array().unwrap().is_empty());
+    let hit = mcp.call("memory_search", json!({"query":"kakapo0*"}), None);
+    assert!(hit["hits"][0]["snippet"].as_str().unwrap().contains("[kakapo0]"), "{hit}");
     mcp.finish();
 }
 
@@ -1019,6 +1131,30 @@ fn search_time_and_file_filters() {
     assert_eq!(search(json!({"query":"gazelle","file":"okapi","role":"tool_call"})), ["b#3"]);
     assert_eq!(search(json!({"query":"gazelle","file":"okapi","role":"tool_result"})), ["b#4", "b#1"]);
     assert!(search(json!({"query":"gazelle","file":"nomatch"})).is_empty());
+
+    // Parallel calls: neither result may be credited to the call that happens to precede it.
+    add_session(&db, "par");
+    add_event(&db, "par", 0, 1, "tool_call", "edit", Some("src/quokka.rs"));
+    add_event(&db, "par", 1, 1, "tool_call", "edit", Some("src/numbat.rs"));
+    add_event(&db, "par", 2, 1, "tool_result", "bilby one", None);
+    add_event(&db, "par", 3, 1, "tool_result", "bilby two", None);
+    for file in ["quokka", "numbat"] {
+        assert!(search(json!({"query":"bilby","file":file})).is_empty(), "{file}");
+    }
+    // The next lone call is unambiguous again.
+    add_event(&db, "par", 4, 1, "tool_call", "edit", Some("src/numbat.rs"));
+    add_event(&db, "par", 5, 1, "tool_result", "bilby three", None);
+    assert_eq!(search(json!({"query":"bilby","file":"numbat"})), ["par#5"]);
+    // An empty filter is no filter, and an unknown file matches nothing whatever the other filters are.
+    assert_eq!(search(json!({"query":"bilby","file":""})).len(), 3);
+    for args in [json!({}), json!({"role":"tool_result"}), json!({"role":"user"}), json!({"since_hours":24})] {
+        let mut args = args;
+        args["query"] = json!("ibex OR bilby");
+        args["file"] = json!("absent.rs");
+        assert!(search(args.clone()).is_empty(), "{args}");
+    }
+    let absent = mcp.call("memory_search", json!({"query":"bilby","file":"absent.rs","branch":"nope"}), None);
+    assert!(absent["hits"].as_array().unwrap().is_empty() && absent.get("hint").is_none());
     // The branch hint counts inferred matches too.
     let hint = mcp.call("memory_search", json!({"query":"result","file":"src/okapi","branch":"nope"}), None);
     assert!(hint["hits"].as_array().unwrap().is_empty() && hint["hint"].is_string());
@@ -1071,7 +1207,6 @@ impl<'a> Fleet<'a> {
 
 #[test]
 fn batched_push_and_bounded_explorer() {
-    use std::io::Read;
     let env = Env::new("batches");
     let fleet = Fleet::new(&env);
     let m1 = fleet.machine("m1");
@@ -1085,18 +1220,7 @@ fn batched_push_and_bounded_explorer() {
     ).unwrap();
 
     // Background-style callers stop after two batches and leave a valid, resumable prefix.
-    let mut ui = fleet.rem(&m1, &["explorer", "--no-open"]).stdout(Stdio::piped()).spawn().unwrap();
-    let mut line = String::new();
-    BufReader::new(ui.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
-    let addr = line.trim().rsplit_once("http://").unwrap().1.to_owned();
-    let get = |path: &str| -> (usize, Value) {
-        let mut conn = std::net::TcpStream::connect(&addr).unwrap();
-        write!(conn, "GET {path} HTTP/1.1\r\n\r\n").unwrap();
-        let mut res = String::new();
-        conn.read_to_string(&mut res).unwrap();
-        let body = res.split_once("\r\n\r\n").unwrap().1;
-        (body.len(), serde_json::from_str(body).unwrap())
-    };
+    let ui = Explorer::spawn(&mut fleet.rem(&m1, &[]));
     let name = fleet.refs().pop().unwrap();
     let commits = || fleet.git(&["rev-list", "--count", &name]);
     assert_eq!(commits(), "2");
@@ -1106,8 +1230,9 @@ fn batched_push_and_bounded_explorer() {
     // Explorer pages stay within the response budget and chain through next_start without gaps.
     let (mut start, mut seen, mut pages) = (0, 0, 0);
     while pages < 5 {
-        let (bytes, page) = get(&format!("/api/read?session_id=big&start={start}"));
-        assert!(bytes <= 256 * 1024 && page["truncated"] == true, "{bytes}");
+        let raw = ui.get_raw(&format!("/api/read?session_id=big&start={start}"));
+        let page: Value = serde_json::from_str(&raw).unwrap();
+        assert!(raw.len() <= 256 * 1024 && page["truncated"] == true, "{}", raw.len());
         for ev in page["events"].as_array().unwrap() {
             assert_eq!(ev["seq"], seen);
             seen += 1;
@@ -1116,11 +1241,10 @@ fn batched_push_and_bounded_explorer() {
         assert_eq!(start, seen);
         pages += 1;
     }
-    let (_, last) = get("/api/read?session_id=big&start=2195");
+    let last = ui.get("/api/read?session_id=big&start=2195");
     assert_eq!(last["events"].as_array().unwrap().len(), 5);
     assert!(last["next_start"].is_null() && last["truncated"] == false);
-    ui.kill().unwrap();
-    ui.wait().unwrap();
+    drop(ui);
 
     // The CLI drains the rest, and the wire format is still plain JSONL.
     assert!(fleet.sync(&m1).unwrap().contains(&format!("exported {} events [pushed]", 2200 - sent)));
@@ -1140,21 +1264,169 @@ fn batched_push_and_bounded_explorer() {
     check_fts(&peer);
 }
 
+#[test]
+fn explorer_pages_through_threads() {
+    let env = Env::new("thread-pages");
+    let repo = env.init_repo("repo", None);
+    env.run_ok(&repo, &["init"]);
+    let db = open_db(&repo.join(".git/rem.db"));
+    // Two sessions of one thread interleave in time, so offsets and per-session seqs differ.
+    for sid in ["x", "y", "other"] {
+        add_session(&db, sid);
+    }
+    db.execute("UPDATE sessions SET thread_id = 't 1' WHERE session_id != 'other'", []).unwrap();
+    add_event(&db, "other", 0, 5, "user", "unrelated", None);
+    for i in 0..60 {
+        let sid = if i % 2 == 0 { "x" } else { "y" };
+        add_event(&db, sid, i / 2, i, "user", &format!("turn {i} {}", "\u{1}".repeat(15_000)), None);
+    }
+    let ui = Explorer::spawn(&mut env.rem(&repo));
+    let (mut start, mut turn, mut pages) = (0, 0, 0);
+    loop {
+        let raw = ui.get_raw(&format!("/api/read?thread_id=t+1&start={start}"));
+        assert!(raw.len() <= 256 * 1024, "{}", raw.len());
+        let page: Value = serde_json::from_str(&raw).unwrap();
+        for ev in page["events"].as_array().unwrap() {
+            assert!(ev["content"].as_str().unwrap().starts_with(&format!("turn {turn} ")));
+            turn += 1;
+        }
+        pages += 1;
+        // Even fully escaped events leave room for two per page, which search focus relies on.
+        let Some(next) = page["next_start"].as_i64() else { break };
+        assert!(next == turn && next >= start + 2, "{next}");
+        start = next;
+    }
+    assert!(turn == 60 && pages > 2, "{turn} {pages}");
+    assert!(ui.get("/api/read?thread_id=missing")["events"].as_array().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+fn write_hook(memory: &Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = memory.join("hooks").join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// Kills `rem sync` after the remote accepted its push but before rem heard back.
+#[cfg(unix)]
+fn interrupt_push(fleet: &Fleet, cmd: &mut Command) {
+    let head = || fleet.refs().first().map(|r| fleet.git(&["rev-parse", r]));
+    let old = head();
+    let slow = write_hook(&fleet.memory, "post-receive", "sleep 3");
+    let mut child = cmd.stdout(Stdio::null()).spawn().unwrap();
+    let start = std::time::Instant::now();
+    while head() == old {
+        assert!(start.elapsed().as_secs() < 20, "push never landed");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    fs::remove_file(slow).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_push_survives_cache_loss_and_label_changes() {
+    let env = Env::new("pending-edge");
+    let fleet = Fleet::new(&env);
+    let m1 = fleet.machine("m1");
+    let db = open_db(&m1.join(".git/rem.db"));
+    let state = |col: &str| -> Option<String> {
+        db.query_row(&format!("SELECT CAST({col} AS TEXT) FROM remote_state"), [], |r| r.get(0)).unwrap()
+    };
+    let named = |host: &str| {
+        let mut cmd = fleet.rem(&m1, &["sync"]);
+        cmd.env("HOSTNAME", host);
+        cmd
+    };
+    let sync = |host: &str| {
+        let out = named(host).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let label = || -> Value {
+        let meta = fleet.git(&["show", &format!("{}:meta.json", fleet.refs()[0])]);
+        serde_json::from_str::<Value>(&meta).unwrap()["label"].clone()
+    };
+    let drop_cache = || fs::remove_dir_all(m1.join("data/sync")).unwrap();
+    add_session(&db, "s");
+    add_event(&db, "s", 0, 1, "user", "first", None);
+    assert!(sync("alpha").0 && label() == "alpha");
+    let replica = state("replica_id");
+
+    // Only the label changed, and it changes back while that push is unconfirmed.
+    interrupt_push(&fleet, &mut named("beta"));
+    assert_eq!((label(), state("pending_oid").is_some()), (json!("beta"), true));
+    assert!(sync("alpha").0);
+    assert_eq!((label(), state("pending_oid")), (json!("alpha"), None));
+
+    // The remote has the commit but the local cache is gone: it is fetched back, not exported twice.
+    add_event(&db, "s", 1, 1, "user", "second", None);
+    interrupt_push(&fleet, &mut named("alpha"));
+    drop_cache();
+    assert!(sync("alpha").0);
+    assert_eq!((state("export_seq"), state("pending_oid")), (Some("2".into()), None));
+
+    // The remote never took it and the only copy is gone: the events are exported again.
+    let deny = write_hook(&fleet.memory, "pre-receive", "exit 1");
+    add_event(&db, "s", 2, 1, "user", "third", None);
+    assert!(!sync("alpha").0 && state("pending_oid").is_some());
+    drop_cache();
+    fs::remove_file(deny).unwrap();
+    let (ok, out) = sync("alpha");
+    assert!(ok && out.contains("exported 1 events [pushed]"), "{out}");
+    assert_eq!((state("export_seq"), state("pending_oid"), state("replica_id")), (Some("3".into()), None, replica));
+    assert_eq!(fleet.refs().len(), 1);
+}
+
+/// Turns recorded while a sync runs wait for the next one, so steady writes cannot hold the sync lock.
+#[cfg(unix)]
+#[test]
+fn sync_stops_at_the_events_it_started_with() {
+    let env = Env::new("bounded-sync");
+    let fleet = Fleet::new(&env);
+    let m1 = fleet.machine("m1");
+    let db = open_db(&m1.join(".git/rem.db"));
+    add_session(&db, "s");
+    add_event(&db, "s", 0, 1, "user", "before", None);
+    // Every push the remote accepts makes one more local turn and metadata change appear.
+    let path = m1.join(".git/rem.db");
+    write_hook(&fleet.memory, "post-receive", &format!("touch '{0}/pushed'; while [ -e '{0}/pushed' ]; do sleep 0.02; done", env.0.display()));
+    let mut child = fleet.rem(&m1, &["sync"]).stdout(Stdio::piped()).spawn().unwrap();
+    let (mut pushes, start) = (0, std::time::Instant::now());
+    while child.try_wait().unwrap().is_none() {
+        if env.0.join("pushed").exists() {
+            pushes += 1;
+            let db = open_db(&path);
+            add_event(&db, "s", pushes, 1, "user", &format!("during push {pushes}"), None);
+            db.execute("UPDATE sessions SET updated_at = updated_at + 1", []).unwrap();
+            if pushes < 5 {
+                fs::remove_file(env.0.join("pushed")).unwrap();
+            } else {
+                child.kill().unwrap();
+            }
+        }
+        assert!(start.elapsed().as_secs() < 30);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let mut out = String::new();
+    child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+    assert_eq!(pushes, 1, "{out}");
+    assert!(out.contains("exported 1 events [pushed]"), "{out}");
+    fs::remove_file(fleet.memory.join("hooks/post-receive")).unwrap();
+    assert!(fleet.sync(&m1).unwrap().contains("exported 1 events [pushed]"));
+    assert_eq!(count(&db, "SELECT export_seq FROM remote_state"), 2);
+}
+
 #[cfg(unix)]
 #[test]
 fn interrupted_push_recovers_without_forking() {
-    use std::os::unix::fs::PermissionsExt;
     let env = Env::new("pending");
     let fleet = Fleet::new(&env);
     let m1 = fleet.machine("m1");
     let db = open_db(&m1.join(".git/rem.db"));
-    let hook = |name: &str, body: &str| {
-        let path = fleet.memory.join("hooks").join(name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    };
     let state = |col: &str| -> Option<String> {
         db.query_row(&format!("SELECT CAST({col} AS TEXT) FROM remote_state"), [], |r| r.get(0)).unwrap()
     };
@@ -1165,20 +1437,8 @@ fn interrupted_push_recovers_without_forking() {
         add_event(&db, "s", round * 2, 1, "user", &format!("in flight {round}"), None);
         let published = state("published_oid");
         assert_eq!(published.is_some(), round > 0);
-        let slow = hook("post-receive", "sleep 3");
-        let mut child = fleet.rem(&m1, &["sync"]).stdout(Stdio::null()).spawn().unwrap();
-        let before = std::time::Instant::now();
-        let accepted = loop {
-            let head = fleet.refs().first().map(|r| fleet.git(&["rev-parse", r]));
-            if head.is_some() && head != published {
-                break head;
-            }
-            assert!(before.elapsed().as_secs() < 20, "push never landed");
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        };
-        child.kill().unwrap();
-        child.wait().unwrap();
-        fs::remove_file(slow).unwrap();
+        interrupt_push(&fleet, &mut fleet.rem(&m1, &["sync"]));
+        let accepted = Some(fleet.git(&["rev-parse", &fleet.refs()[0]]));
         assert_eq!((state("published_oid"), state("pending_oid")), (published, accepted));
         let replica = state("replica_id");
 
@@ -1192,7 +1452,7 @@ fn interrupted_push_recovers_without_forking() {
     }
 
     // A rejected push is resent as the very same commit, so a late arrival cannot conflict with it.
-    let deny = hook("pre-receive", "exit 1");
+    let deny = write_hook(&fleet.memory, "pre-receive", "exit 1");
     add_event(&db, "s", 20, 1, "user", "rejected once", None);
     assert!(fleet.sync(&m1).is_err());
     let pending = state("pending_oid").unwrap();

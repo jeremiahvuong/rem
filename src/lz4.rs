@@ -108,6 +108,9 @@ fn take_length(src: &mut &[u8], nibble: usize) -> Result<usize, &'static str> {
         loop {
             let b = take(src, 1)?[0];
             n += usize::from(b);
+            if n > MAX_DECOMPRESSED_BYTES {
+                return Err("LZ4 payload exceeds 64 KiB");
+            }
             if b != 255 {
                 break;
             }

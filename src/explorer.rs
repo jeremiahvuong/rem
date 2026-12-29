@@ -1,4 +1,4 @@
-use crate::db::{open_existing_verified, ReadOptions, Store, RESPONSE_BUDGET, RESPONSE_RESERVE};
+use crate::db::{open_existing_verified, schema_version, ReadOptions, Store, RESPONSE_BUDGET, RESPONSE_RESERVE};
 use crate::project::{percent_decode, ProjectContext};
 use crate::remote;
 use crate::sync::sync_project_transcripts;
@@ -96,6 +96,11 @@ fn handle_connection(mut stream: TcpStream, ctx: &mut ProjectContext, store: &mu
         })
         .collect();
 
+    if path.starts_with("/api/") {
+        if let Err(e) = schema_version(store.conn()) {
+            return write_json(&mut stream, "409 Conflict", &json!({"error": e}));
+        }
+    }
     match (method, path) {
         ("GET", "/") => write_resp(&mut stream, "200 OK", "text/html; charset=utf-8", EXPLORER_HTML.as_bytes()),
         ("GET", "/api/info") => write_json(

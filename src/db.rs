@@ -469,9 +469,9 @@ macro_rules! parent_and_origin {
 }
 
 macro_rules! fts_matches {
-    ($fts:literal, $only:literal) => {
+    ($from:literal, $fts:literal, $only:literal) => {
         concat!(
-            " FROM ", $fts, " CROSS JOIN events e INDEXED BY idx_events_rank ON e.id = ", $fts, ".rowid
+            " FROM ", $from, $fts, " CROSS JOIN events e INDEXED BY idx_events_rank ON e.id = ", $fts, ".rowid
               WHERE ", $fts, " MATCH ?1 AND ", $fts, ".rowid >= ?6
                 AND (?2 IS NULL OR e.role = ?2)
                 AND (?2 IS NOT NULL OR NOT e.is_echo)
@@ -497,16 +497,23 @@ struct Pass {
 
 macro_rules! pass {
     ($enough:expr, $fts:literal, $only:literal) => {
+        pass!($enough, "", "", $fts, $only)
+    };
+    ($enough:expr, $with:literal, $from:literal, $fts:literal, $only:literal) => {
         Pass {
             enough: $enough,
-            exists: concat!("SELECT EXISTS(SELECT 1", fts_matches!($fts, $only), ")"),
+            exists: concat!(
+                "WITH ", $with, "found AS (SELECT 1", fts_matches!($from, $fts, $only), ")
+                SELECT EXISTS(SELECT 1 FROM found)"
+            ),
+            // The final join reads the FTS index once. Seeking it per row would re-expand `foo*` every time.
             search: concat!(
-                "WITH matches AS MATERIALIZED (
+                "WITH ", $with, "matches AS MATERIALIZED (
                     SELECT e.id, e.session_id, e.ts, bm25(", $fts, ", 1.0, 1.5) * CASE
                         WHEN e.role IN ('decision', 'handoff', 'note') THEN 3.0
                         WHEN e.role IN ('user', 'assistant') THEN 1.3
                         ELSE 0.65 END AS score",
-                fts_matches!($fts, $only),
+                fts_matches!($from, $fts, $only),
                 "AND (?7 IS NULL OR EXISTS (
                         SELECT 1 FROM sessions s",
                 parent_and_origin!(),
@@ -521,7 +528,9 @@ macro_rules! pass {
                 SELECT e.id, e.session_id, s.thread_id, e.seq, e.ts, s.agent, s.branch, e.role, e.tool_name,
                        e.files_touched, snippet(", $fts, ", 0, '[', ']', '...', 28), top.score,
                        a.origin_root, COALESCE(s.title, p.title)
-                FROM top CROSS JOIN ", $fts, " ON ", $fts, ".rowid = top.id
+                FROM (SELECT 1 FROM top LIMIT 1)
+                  CROSS JOIN ", $fts, "
+                  CROSS JOIN top ON top.id = ", $fts, ".rowid
                   CROSS JOIN events e ON e.id = top.id
                   JOIN sessions s ON s.session_id = e.session_id",
                 parent_and_origin!(),
@@ -533,20 +542,27 @@ macro_rules! pass {
 }
 
 const PROSE: Pass = pass!(usize::MAX, "prose_fts", "(?3 IS NULL OR COALESCE(e.files_touched, '') LIKE ?3) ");
+/// `+` keeps `role` out of the index lookup: `id` is unique, so probing once per role only doubles the work.
 const TOOLS: Pass = pass!(
     usize::MAX,
     "events_fts",
-    "e.role IN ('tool_call', 'tool_result') AND (?3 IS NULL OR COALESCE(e.files_touched, '') LIKE ?3) "
+    "+e.role IN ('tool_call', 'tool_result') AND (?3 IS NULL OR COALESCE(e.files_touched, '') LIKE ?3) "
 );
-/// Results carry no path of their own; credit the call directly before them in the same session.
+/// Results carry no path of their own; credit the call directly before them in the same session. After
+/// parallel calls the order of results says nothing about which call each one answers, so skip those.
 const FILE_RESULTS: Pass = pass!(
     5,
+    "targets AS MATERIALIZED (
+        SELECT result.id FROM events call INDEXED BY idx_events_files
+          CROSS JOIN events result ON result.session_id = call.session_id AND result.seq = call.seq + 1
+        WHERE call.files_touched IS NOT NULL AND call.files_touched LIKE ?3
+          AND call.role = 'tool_call' AND result.role = 'tool_result'
+          AND NOT EXISTS (SELECT 1 FROM events prev
+            WHERE prev.session_id = call.session_id AND prev.seq = call.seq - 1 AND prev.role = 'tool_call')
+    ), ",
+    "(SELECT 1 FROM targets LIMIT 1) CROSS JOIN ",
     "events_fts",
-    "e.role = 'tool_result' AND e.id IN (
-        SELECT next.id FROM events rank INDEXED BY idx_events_rank
-          CROSS JOIN events prev ON prev.id = rank.id
-          CROSS JOIN events next ON next.session_id = prev.session_id AND next.seq = prev.seq + 1
-        WHERE rank.role = 'tool_call' AND COALESCE(rank.files_touched, '') LIKE ?3) "
+    "+e.id IN (SELECT id FROM targets) "
 );
 
 fn passes(role: Option<&str>, file: Option<&str>) -> impl Iterator<Item = &'static Pass> {
@@ -622,6 +638,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_events_role ON events(role);
 CREATE INDEX IF NOT EXISTS idx_events_rank ON events(id, role, ts, session_id, is_echo, files_touched);
+CREATE INDEX IF NOT EXISTS idx_events_files ON events(files_touched, id, role, session_id, seq)
+    WHERE files_touched IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_events_thread ON events(session_id, ts, seq, role);
 CREATE INDEX IF NOT EXISTS idx_events_local ON events(id) WHERE is_remote = 0;
 CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at DESC);
@@ -755,7 +773,7 @@ CREATE TABLE IF NOT EXISTS remote_peers (
 "#);
 
 /// Reads `user_version`, refusing databases written by a newer rem.
-fn schema_version(conn: &Connection) -> Result<i64, String> {
+pub(crate) fn schema_version(conn: &Connection) -> Result<i64, String> {
     let ver: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(|e| format!("failed to read schema version: {e}"))?;
@@ -833,6 +851,52 @@ fn upgrade_schema(tx: &Connection) -> Result<(), String> {
     .map_err(|e| format!("upgrading events failed: {e}"))
 }
 
+/// Creates or upgrades the schema. The caller sets the connection's regular pragmas afterwards.
+fn init_schema(conn: &Connection, db_path: &Path) -> Result<(), String> {
+    let err = |e: rusqlite::Error| format!("failed to initialize schema: {e}");
+    // Rebuilding `events` drops a table others reference, and `foreign_keys` is a no-op inside a
+    // transaction. File-backed sorts, no mmap and a small cache keep memory flat however large the database
+    // is. The long timeout waits out another process upgrading the same database.
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 30000; PRAGMA foreign_keys = OFF; PRAGMA temp_store = FILE;
+         PRAGMA mmap_size = 0; PRAGMA cache_size = -2000;",
+    )
+    .map_err(err)?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(err)?;
+    let ver = schema_version(&tx)?;
+    let upgrade = match ver {
+        SCHEMA_VERSION => return Ok(()),
+        0 => false,
+        9 | 10 => true,
+        _ => {
+            return Err(format!(
+                "unsupported rem.db schema v{ver}; remove {} and re-run `rem init`",
+                db_path.display()
+            ))
+        }
+    };
+    if upgrade {
+        upgrade_schema(&tx)?;
+    }
+    create_schema(&tx)?;
+    if upgrade {
+        tx.execute("INSERT INTO prose_fts(prose_fts) VALUES ('rebuild')", []).map_err(err)?;
+        if tx.prepare("PRAGMA foreign_key_check").and_then(|mut s| s.exists([])).map_err(err)? {
+            return Err("rem.db upgrade aborted: foreign key check failed".into());
+        }
+    }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(err)?;
+    tx.commit().map_err(err)?;
+    if upgrade {
+        // The upgrade is already durable, so failing to reclaim space (e.g. a full disk) is harmless.
+        if let Err(e) = conn.execute_batch("VACUUM") {
+            eprintln!("rem warning: upgraded {} but could not reclaim free space: {e}", db_path.display());
+        }
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+    }
+    Ok(())
+}
+
 /// `events.content` is generated from `payload`, so every connection to rem.db needs this function.
 fn register_decoder(conn: &Connection) -> Result<(), String> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_INNOCUOUS;
@@ -868,27 +932,29 @@ impl Store {
     fn open_with_flags(db_path: &Path, flags: OpenFlags) -> Result<Self, String> {
         let conn = Connection::open_with_flags(db_path, flags)
             .map_err(|e| format!("failed to open sqlite db {}: {e}", db_path.display()))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA busy_timeout = 5000;
+        let pragmas = |sql| conn.execute_batch(sql).map_err(|e| format!("failed to configure pragmas: {e}"));
+        // Switching to WAL writes to the file, so a newer database has to be refused first.
+        let ver = schema_version(&conn)?;
+        pragmas("PRAGMA journal_mode = WAL;")?;
+        register_decoder(&conn)?;
+        if ver != SCHEMA_VERSION {
+            init_schema(&conn, db_path)?;
+        }
+        pragmas(
+            "PRAGMA busy_timeout = 5000;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY;
              PRAGMA mmap_size = 268435456;
              PRAGMA cache_size = -16000;",
-        )
-        .map_err(|e| format!("failed to configure pragmas: {e}"))?;
-        register_decoder(&conn)?;
-
-        let store = Self {
+        )?;
+        Ok(Self {
             conn,
             db_path: db_path.to_path_buf(),
             ro_conn: None,
             cursor_cache: None,
             last_t3_sync: None,
-        };
-        store.init_schema()?;
-        Ok(store)
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -897,47 +963,6 @@ impl Store {
 
     pub fn conn(&self) -> &Connection {
         &self.conn
-    }
-
-    fn init_schema(&self) -> Result<(), String> {
-        if schema_version(&self.conn)? == SCHEMA_VERSION {
-            return Ok(());
-        }
-        let err = |e: rusqlite::Error| format!("failed to initialize schema: {e}");
-        // Rebuilding `events` drops a table others reference, and `foreign_keys` is a no-op inside a
-        // transaction. File-backed sorts, no mmap and a small cache keep memory flat however large the database is.
-        self.conn
-            .execute_batch("PRAGMA foreign_keys = OFF; PRAGMA temp_store = FILE; PRAGMA mmap_size = 0; PRAGMA cache_size = -2000;")
-            .map_err(err)?;
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate).map_err(err)?;
-        let ver = schema_version(&tx)?;
-        let upgrade = matches!(ver, 9 | 10);
-        if upgrade {
-            upgrade_schema(&tx)?;
-        } else if ver != 0 && ver != SCHEMA_VERSION {
-            return Err(format!(
-                "unsupported rem.db schema v{ver}; remove {} and re-run `rem init`",
-                self.db_path.display()
-            ));
-        }
-        if ver != SCHEMA_VERSION {
-            create_schema(&tx)?;
-        }
-        if upgrade {
-            tx.execute("INSERT INTO prose_fts(prose_fts) VALUES ('rebuild')", []).map_err(err)?;
-            if tx.prepare("PRAGMA foreign_key_check").and_then(|mut s| s.exists([])).map_err(err)? {
-                return Err("rem.db upgrade aborted: foreign key check failed".into());
-            }
-        }
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(err)?;
-        tx.commit().map_err(err)?;
-        if upgrade {
-            // The upgrade is already durable, so failing to reclaim space (e.g. a full disk) is harmless.
-            let _ = self.conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
-        }
-        self.conn
-            .execute_batch("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 268435456; PRAGMA cache_size = -16000;")
-            .map_err(err)
     }
 
     pub(crate) fn load_all_cursors(&self, scope: u64) -> rusqlite::Result<HashMap<String, Cursor>> {
@@ -968,11 +993,11 @@ impl Store {
     }
 
     pub fn query_read_only(&mut self, sql: &str, max_rows: usize) -> Result<QueryResult, String> {
-        let conn = match &self.ro_conn {
+        let conn = match self.ro_conn.take().filter(|c| schema_version(c).is_ok()) {
             Some(c) => c,
-            None => self.ro_conn.insert(open_read_only_conn(&self.db_path)?),
+            None => open_read_only_conn(&self.db_path)?,
         };
-        exec_read_only_query(conn, sql, max_rows)
+        exec_read_only_query(self.ro_conn.insert(conn), sql, max_rows)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1216,8 +1241,8 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<SearchHit>, String> {
         let limit = limit.clamp(1, 100) as usize;
-        let file = file.map(|f| format!("%{f}%"));
-        let Some(min_id) = self.min_event_id(since_ms)?.filter(|_| !query.trim().is_empty()) else {
+        let file = file_pattern(file);
+        let Some(min_id) = self.min_event_id(since_ms, file.as_deref())?.filter(|_| !query.trim().is_empty()) else {
             return Ok(Vec::new());
         };
         // Tops `hits` up to `cap`, pass by pass, so earlier passes and tiers always rank first.
@@ -1271,8 +1296,8 @@ impl Store {
         since_ms: Option<i64>,
         exclude_session: Option<&str>,
     ) -> Result<bool, String> {
-        let file = file.map(|f| format!("%{f}%"));
-        let Some(min_id) = self.min_event_id(since_ms)?.filter(|_| !query.trim().is_empty()) else {
+        let file = file_pattern(file);
+        let Some(min_id) = self.min_event_id(since_ms, file.as_deref())?.filter(|_| !query.trim().is_empty()) else {
             return Ok(false);
         };
         let any_pass = |q: &str| -> rusqlite::Result<bool> {
@@ -1292,13 +1317,23 @@ impl Store {
 
     /// Smallest id among events since `since_ms`, pushed into FTS5 as a rowid bound. It holds even when
     /// peers import old timestamps late, as every row that passes the `ts` filter has an id at least this
-    /// big. `None` when nothing is that recent.
-    fn min_event_id(&self, since_ms: Option<i64>) -> Result<Option<i64>, String> {
-        let Some(ts) = since_ms else { return Ok(Some(0)) };
-        self.conn
-            .prepare_cached("SELECT min(id) FROM events INDEXED BY idx_events_ts WHERE ts >= ?1")
-            .and_then(|mut s| s.query_row([ts], |r| r.get(0)))
-            .map_err(|e| format!("search query failed: {e}"))
+    /// big. `None` when nothing is that recent, or no event touched a file matching `file`.
+    fn min_event_id(&self, since_ms: Option<i64>, file: Option<&str>) -> Result<Option<i64>, String> {
+        let find = || -> rusqlite::Result<Option<i64>> {
+            if let Some(f) = file {
+                let mut touched = self.conn.prepare_cached(
+                    "SELECT 1 FROM events INDEXED BY idx_events_files WHERE files_touched IS NOT NULL AND files_touched LIKE ?1",
+                )?;
+                if !touched.exists([f])? {
+                    return Ok(None);
+                }
+            }
+            let Some(ts) = since_ms else { return Ok(Some(0)) };
+            self.conn
+                .prepare_cached("SELECT min(id) FROM events INDEXED BY idx_events_ts WHERE ts >= ?1")?
+                .query_row([ts], |r| r.get(0))
+        };
+        find().map_err(|e| format!("search query failed: {e}"))
     }
 
     /// Bulk loads outrun FTS5's automerge. Fold segments in small bounded steps, never a full 'optimize'.
@@ -1380,6 +1415,10 @@ impl Store {
             cursors: count("SELECT COUNT(*) FROM ingest_cursors")?,
         })
     }
+}
+
+fn file_pattern(file: Option<&str>) -> Option<String> {
+    file.filter(|f| !f.is_empty()).map(|f| format!("%{f}%"))
 }
 
 fn roles_csv(roles: &[&str]) -> Option<String> {
@@ -1580,7 +1619,7 @@ fn open_read_only_conn(db_path: &Path) -> Result<Connection, String> {
         {
             Authorization::Allow
         }
-        AuthAction::Pragma { pragma_name: "data_version", pragma_value: None }
+        AuthAction::Pragma { pragma_name: "data_version" | "user_version", pragma_value: None }
         | AuthAction::Pragma {
             pragma_name: "table_info" | "table_xinfo" | "index_list" | "index_info" | "index_xinfo",
             ..
@@ -1674,11 +1713,11 @@ fn escape_fts_query(raw: &str, keep_ops: bool) -> String {
     if tokens.is_empty() { "\"\"".into() } else { tokens.join(" ") }
 }
 
-/// English filler only: words that double as code keywords (`in`, `for`, `not`, `if`...) stay searchable.
+/// English filler only: words that double as code keywords (`in`, `for`, `this`, `where`, `Some`...) stay searchable.
 const STOPWORDS: &[&str] = &[
-    "the", "a", "an", "what", "why", "how", "did", "we", "our", "was", "were", "this", "that", "with", "about",
-    "have", "has", "should", "would", "could", "into", "over", "when", "where", "which", "there", "their", "they",
-    "them", "been", "being", "does", "done", "just", "also", "very", "some", "more", "than", "then",
+    "the", "a", "an", "what", "why", "how", "did", "we", "our", "was", "were", "that", "with", "about",
+    "have", "has", "should", "would", "could", "over", "when", "which", "there", "their", "they",
+    "them", "been", "being", "does", "done", "just", "also", "very", "more", "than", "then",
 ];
 
 fn relaxed_or_query(raw: &str) -> Option<String> {
@@ -1688,7 +1727,7 @@ fn relaxed_or_query(raw: &str) -> Option<String> {
     }
     let filler = |w: &str| {
         let w = w.trim_matches(|c: char| !c.is_alphanumeric());
-        STOPWORDS.iter().any(|s| s.eq_ignore_ascii_case(w))
+        w.is_empty() || STOPWORDS.iter().any(|s| s.eq_ignore_ascii_case(w))
     };
     let mut terms: Vec<_> = words.iter().filter(|w| !filler(w)).map(|w| quote_fts(w)).collect();
     if terms.is_empty() {

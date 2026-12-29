@@ -96,4 +96,4 @@ Check which `<rem>` path is currently registered in the user's MCP client(s) so 
 
 When upgrading from 1.1.0 with `REM_DB_PATH`, run `<rem> init` once from the original project with the same override. This binds the database to the project and preserves existing events. Default databases upgrade automatically.
 
-Then restart agents so running `rem mcp` servers load the new binary. This is required when moving to 2.0: older servers cannot use an upgraded database. Each project's database upgrades on the first command that can write to it, such as `<rem> status /path/to/project`. `memory_query` alone never upgrades it.
+Then restart agents so running `rem mcp` servers load the new binary.

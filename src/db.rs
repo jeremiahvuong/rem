@@ -534,7 +534,7 @@ macro_rules! pass {
                   CROSS JOIN events e ON e.id = top.id
                   JOIN sessions s ON s.session_id = e.session_id",
                 parent_and_origin!(),
-                "WHERE ", $fts, " MATCH ?1
+                "WHERE ", $fts, " MATCH ?1 AND ", $fts, ".rowid >= ?6
                 ORDER BY top.repeat, top.score, e.ts DESC, top.id ASC"
             ),
         }
@@ -933,6 +933,9 @@ impl Store {
         let conn = Connection::open_with_flags(db_path, flags)
             .map_err(|e| format!("failed to open sqlite db {}: {e}", db_path.display()))?;
         let pragmas = |sql| conn.execute_batch(sql).map_err(|e| format!("failed to configure pragmas: {e}"));
+        // Set busy_timeout in memory before touching the file so concurrent upgrades wait cleanly.
+        conn.busy_timeout(Duration::from_secs(30))
+            .map_err(|e| format!("failed to configure busy_timeout: {e}"))?;
         // Switching to WAL writes to the file, so a newer database has to be refused first.
         let ver = schema_version(&conn)?;
         pragmas("PRAGMA journal_mode = WAL;")?;

@@ -1,9 +1,12 @@
+use crate::lz4;
 use crate::project::ProjectContext;
 use crate::sync::ExtractedEvent;
+use rusqlite::functions::{Context, FunctionFlags};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
+use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{
-    params, types::ValueRef, Connection, OpenFlags, OptionalExtension, Transaction,
+    params, Connection, OpenFlags, OptionalExtension, Transaction,
     TransactionBehavior,
 };
 use serde::Serialize;
@@ -19,7 +22,9 @@ pub const RESPONSE_BUDGET: usize = 256 * 1024;
 pub const RESPONSE_RESERVE: usize = 64;
 const DEFAULT_READ_EVENTS: i64 = 21;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
+const MIN_COMPRESS_BYTES: usize = 512;
+const MIN_COMPRESS_SAVING: usize = 32;
 
 pub(crate) fn native_session_id(id: &str) -> &str {
     id.rsplit_once(":local:")
@@ -389,6 +394,8 @@ pub struct SessionSummary {
 
 #[derive(Debug, Serialize)]
 pub struct SearchHit {
+    #[serde(skip)]
+    id: i64,
     pub session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
@@ -459,73 +466,119 @@ macro_rules! parent_and_origin {
 }
 
 macro_rules! fts_matches {
-    () => {
-        " FROM events_fts
-          JOIN events e INDEXED BY idx_events_rank ON e.id = events_fts.rowid
-          WHERE events_fts MATCH ?1
-            AND (?2 IS NULL OR e.role = ?2)
-            AND (?2 IS NOT NULL OR NOT e.is_echo)
-            AND (?3 IS NULL OR COALESCE(e.files_touched, '') LIKE ?3)
-            AND (?4 IS NULL OR e.ts >= ?4)
-            AND (?5 IS NULL OR (e.session_id <> ?5 AND e.session_id NOT IN (
-                SELECT session_id FROM sessions
-                WHERE machine_id IS NULL
-                  AND session_id BETWEEN ?5 || ':local:00000000' AND ?5 || ':local:ffffffff'
-                  AND length(session_id) = length(?5) + length(':local:00000000')
-                  AND substr(session_id, -8) NOT GLOB '*[^0-9a-fA-F]*'
-            ))) "
+    ($from:literal, $fts:literal, $only:literal) => {
+        concat!(
+            " FROM ", $from, $fts, " CROSS JOIN events e INDEXED BY idx_events_rank ON e.id = ", $fts, ".rowid
+              WHERE ", $fts, " MATCH ?1 AND ", $fts, ".rowid >= ?6
+                AND (?2 IS NULL OR e.role = ?2)
+                AND (?2 IS NOT NULL OR NOT e.is_echo)
+                AND (?4 IS NULL OR e.ts >= ?4)
+                AND (?5 IS NULL OR (e.session_id <> ?5 AND e.session_id NOT IN (
+                    SELECT session_id FROM sessions
+                    WHERE machine_id IS NULL
+                      AND session_id BETWEEN ?5 || ':local:00000000' AND ?5 || ':local:ffffffff'
+                      AND length(session_id) = length(?5) + length(':local:00000000')
+                      AND substr(session_id, -8) NOT GLOB '*[^0-9a-fA-F]*'
+                ))) AND ", $only
+        )
     };
 }
 
-const HAS_MATCH: &str = concat!("SELECT EXISTS(SELECT 1", fts_matches!(), ")");
+/// One ranked scan. BM25 scores are only comparable within a pass, never across FTS tables.
+struct Pass {
+    search: &'static str,
+    /// Skip this pass once earlier ones found this many hits.
+    enough: usize,
+}
 
-const SEARCH: &str = concat!(
-    "WITH top AS MATERIALIZED (SELECT e.id, bm25(events_fts, 1.0, 1.5) * CASE
-        WHEN e.role IN ('decision', 'handoff', 'note') THEN 3.0
-        WHEN e.role IN ('user', 'assistant') THEN 1.3
-        ELSE 0.65 END AS score",
-    fts_matches!(),
-    "AND (?6 IS NULL OR EXISTS (
-        SELECT 1 FROM sessions s",
-    parent_and_origin!(),
-    "WHERE s.session_id = e.session_id AND s.branch = ?6 AND a.origin_root IS NULL
-    ))
-    ORDER BY score, e.ts DESC, e.id ASC LIMIT ?7
-    )
-    SELECT e.session_id, s.thread_id, e.seq, e.ts, s.agent, s.branch, e.role, e.tool_name, e.files_touched,
-           snippet(events_fts, 0, '[', ']', '...', 28), top.score, a.origin_root, COALESCE(s.title, p.title)
-    FROM (SELECT 1 FROM top LIMIT 1)
-      CROSS JOIN events_fts
-      CROSS JOIN top ON top.id = events_fts.rowid
-      CROSS JOIN events e ON e.id = top.id
-      JOIN sessions s ON s.session_id = e.session_id",
-    parent_and_origin!(),
-    "WHERE events_fts MATCH ?1
-    ORDER BY top.score, e.ts DESC, top.id ASC"
+macro_rules! pass {
+    ($enough:expr, $fts:literal, $only:literal) => {
+        pass!($enough, "", "", $fts, $only)
+    };
+    ($enough:expr, $with:literal, $from:literal, $fts:literal, $only:literal) => {
+        Pass {
+            enough: $enough,
+            // The final join reads the FTS index once. Seeking it per row would re-expand `foo*` every time.
+            search: concat!(
+                "WITH ", $with, "matches AS MATERIALIZED (
+                    SELECT e.id, e.session_id, e.ts, bm25(", $fts, ", 1.0, 1.5) * CASE
+                        WHEN e.role IN ('decision', 'handoff', 'note') THEN 3.0
+                        WHEN e.role IN ('user', 'assistant') THEN 1.3
+                        ELSE 0.65 END AS score",
+                fts_matches!($from, $fts, $only),
+                "AND (?7 IS NULL OR EXISTS (
+                        SELECT 1 FROM sessions s",
+                parent_and_origin!(),
+                "WHERE s.session_id = e.session_id AND s.branch = ?7 AND a.origin_root IS NULL
+                    ))
+                    ORDER BY score, e.ts DESC, e.id ASC LIMIT ?8 * 8
+                ), top AS MATERIALIZED (
+                    SELECT id, score,
+                        row_number() OVER (PARTITION BY session_id ORDER BY score, ts DESC, id ASC) > 2 AS repeat
+                    FROM matches ORDER BY repeat, score, ts DESC, id ASC LIMIT ?8
+                )
+                SELECT e.id, e.session_id, s.thread_id, e.seq, e.ts, s.agent, s.branch, e.role, e.tool_name,
+                       e.files_touched, snippet(", $fts, ", 0, '[', ']', '...', 28), top.score,
+                       a.origin_root, COALESCE(s.title, p.title)
+                FROM (SELECT 1 FROM top LIMIT 1)
+                  CROSS JOIN ", $fts, "
+                  CROSS JOIN top ON top.id = ", $fts, ".rowid
+                  CROSS JOIN events e ON e.id = top.id
+                  JOIN sessions s ON s.session_id = e.session_id",
+                parent_and_origin!(),
+                "WHERE ", $fts, " MATCH ?1 AND ", $fts, ".rowid >= ?6
+                ORDER BY top.repeat, top.score, e.ts DESC, top.id ASC"
+            ),
+        }
+    };
+}
+
+const PROSE: Pass = pass!(usize::MAX, "prose_fts", "(?3 IS NULL OR COALESCE(e.files_touched, '') LIKE ?3) ");
+/// `+` keeps `role` out of the index lookup: `id` is unique, so probing once per role only doubles the work.
+const TOOLS: Pass = pass!(
+    usize::MAX,
+    "events_fts",
+    "+e.role IN ('tool_call', 'tool_result') AND (?3 IS NULL OR COALESCE(e.files_touched, '') LIKE ?3) "
+);
+/// Results carry no path of their own; credit the call directly before them in the same session. After
+/// parallel calls the order of results says nothing about which call each one answers, so skip those.
+const FILE_RESULTS: Pass = pass!(
+    5,
+    "targets AS MATERIALIZED (
+        SELECT result.id FROM events call INDEXED BY idx_events_files
+          CROSS JOIN events result ON result.session_id = call.session_id AND result.seq = call.seq + 1
+        WHERE call.files_touched IS NOT NULL AND call.files_touched LIKE ?3
+          AND call.role = 'tool_call' AND result.role = 'tool_result'
+          AND NOT EXISTS (SELECT 1 FROM events prev
+            WHERE prev.session_id = call.session_id AND prev.seq = call.seq - 1 AND prev.role = 'tool_call')
+    ), ",
+    "(SELECT 1 FROM targets LIMIT 1) CROSS JOIN ",
+    "events_fts",
+    "+e.id IN (SELECT id FROM targets) "
 );
 
-const SCHEMA_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS sessions (
-    session_id   TEXT PRIMARY KEY,
-    thread_id    TEXT,
-    agent        TEXT NOT NULL,
-    branch       TEXT,
-    git_sha      TEXT,
-    started_at   INTEGER NOT NULL,
-    updated_at   INTEGER NOT NULL,
-    title        TEXT,
-    machine_id   TEXT,
-    title_custom INTEGER NOT NULL DEFAULT 0
-);
+fn passes(role: Option<&str>, file: Option<&str>) -> impl Iterator<Item = &'static Pass> {
+    let tool = role.is_none_or(|r| matches!(r, "tool_call" | "tool_result"));
+    let prose = role.is_none() || !tool;
+    let results = file.is_some() && role.is_none_or(|r| r == "tool_result");
+    [(prose, &PROSE), (tool, &TOOLS), (results, &FILE_RESULTS)]
+        .into_iter()
+        .filter_map(|(on, pass)| on.then_some(pass))
+}
 
-CREATE TABLE IF NOT EXISTS events (
+macro_rules! events_columns {
+    () => {
+        r#"(
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id    TEXT NOT NULL REFERENCES sessions(session_id),
     seq           INTEGER NOT NULL,
     ts            INTEGER NOT NULL,
     role          TEXT NOT NULL,
     tool_name     TEXT,
-    content       TEXT NOT NULL,
+    payload       NOT NULL, -- TEXT (uncompressed) or BLOB (LZ4)
+    content       TEXT GENERATED ALWAYS AS (
+        CASE WHEN typeof(payload) = 'blob' THEN rem_lz4_decode(payload) ELSE payload END
+    ) VIRTUAL,
     files_touched TEXT,
     is_remote     INTEGER NOT NULL DEFAULT 0,
     is_echo       INTEGER GENERATED ALWAYS AS (CASE role
@@ -542,12 +595,45 @@ CREATE TABLE IF NOT EXISTS events (
             OR replace(replace(replace(replace(substr(content, 1, 160), '\', ''), '"', ''), ' ', ''), char(10), '') GLOB '*{row_count:*'
         ELSE 0 END) VIRTUAL,
     UNIQUE(session_id, seq)
+)"#
+    };
+}
+
+/// Rebuilds v9/v10 `events` with compressed payloads. Ids are unchanged, so `events_fts` stays valid.
+const UPGRADE_SQL: &str = concat!("CREATE TABLE events_new ", events_columns!(), r#";
+INSERT INTO events_new (id, session_id, seq, ts, role, tool_name, payload, files_touched, is_remote)
+    SELECT id, session_id, seq, ts, role, tool_name, COALESCE(rem_lz4_encode(content), CAST(content AS TEXT)), files_touched, is_remote
+    FROM events ORDER BY id;
+DELETE FROM sqlite_sequence WHERE name = 'events_new';
+INSERT INTO sqlite_sequence (name, seq) SELECT 'events_new', seq FROM sqlite_sequence WHERE name = 'events';
+DROP TABLE events;
+ALTER TABLE events_new RENAME TO events;
+ALTER TABLE remote_state ADD COLUMN pending_oid TEXT;
+"#);
+
+const SCHEMA_SQL: &str = concat!(r#"
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id   TEXT PRIMARY KEY,
+    thread_id    TEXT,
+    agent        TEXT NOT NULL,
+    branch       TEXT,
+    git_sha      TEXT,
+    started_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL,
+    title        TEXT,
+    machine_id   TEXT,
+    title_custom INTEGER NOT NULL DEFAULT 0
 );
+
+"#, "CREATE TABLE IF NOT EXISTS events ", events_columns!(), r#";
 
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_events_role ON events(role);
 CREATE INDEX IF NOT EXISTS idx_events_rank ON events(id, role, ts, session_id, is_echo, files_touched);
+CREATE INDEX IF NOT EXISTS idx_events_files ON events(files_touched, id, role, session_id, seq)
+    WHERE files_touched IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_events_thread ON events(session_id, ts, seq, role);
+CREATE INDEX IF NOT EXISTS idx_events_local ON events(id) WHERE is_remote = 0;
 CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_thread ON sessions(thread_id);
 
@@ -568,6 +654,32 @@ END;
 CREATE TRIGGER IF NOT EXISTS events_au AFTER UPDATE ON events BEGIN
     INSERT INTO events_fts(events_fts, rowid, content, files_touched) VALUES ('delete', old.id, old.content, COALESCE(old.files_touched, ''));
     INSERT INTO events_fts(rowid, content, files_touched) VALUES (new.id, new.content, COALESCE(new.files_touched, ''));
+END;
+
+CREATE VIEW IF NOT EXISTS v_events_prose AS
+SELECT id, content, COALESCE(files_touched, '') AS files_touched
+FROM events
+WHERE role NOT IN ('tool_call', 'tool_result');
+
+CREATE VIRTUAL TABLE IF NOT EXISTS prose_fts USING fts5(
+    content,
+    files_touched,
+    content='v_events_prose',
+    content_rowid='id',
+    tokenize='porter unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS prose_ai AFTER INSERT ON events WHEN new.role NOT IN ('tool_call', 'tool_result') BEGIN
+    INSERT INTO prose_fts(rowid, content, files_touched) VALUES (new.id, new.content, COALESCE(new.files_touched, ''));
+END;
+CREATE TRIGGER IF NOT EXISTS prose_ad AFTER DELETE ON events WHEN old.role NOT IN ('tool_call', 'tool_result') BEGIN
+    INSERT INTO prose_fts(prose_fts, rowid, content, files_touched) VALUES ('delete', old.id, old.content, COALESCE(old.files_touched, ''));
+END;
+CREATE TRIGGER IF NOT EXISTS prose_au AFTER UPDATE ON events BEGIN
+    INSERT INTO prose_fts(prose_fts, rowid, content, files_touched)
+        SELECT 'delete', old.id, old.content, COALESCE(old.files_touched, '') WHERE old.role NOT IN ('tool_call', 'tool_result');
+    INSERT INTO prose_fts(rowid, content, files_touched)
+        SELECT new.id, new.content, COALESCE(new.files_touched, '') WHERE new.role NOT IN ('tool_call', 'tool_result');
 END;
 
 CREATE TABLE IF NOT EXISTS ingest_cursors (
@@ -624,7 +736,8 @@ CREATE TABLE IF NOT EXISTS remote_state (
     meta_gen          INTEGER NOT NULL DEFAULT 1,
     exported_meta_gen INTEGER NOT NULL DEFAULT 0,
     exported_label    TEXT,
-    last_error        TEXT
+    last_error        TEXT,
+    pending_oid       TEXT
 );
 
 INSERT OR IGNORE INTO remote_state (id, replica_id) VALUES (1, lower(hex(randomblob(8))));
@@ -649,7 +762,153 @@ CREATE TABLE IF NOT EXISTS remote_peers (
     ref_oid       TEXT,
     synced_at     INTEGER NOT NULL DEFAULT 0
 );
-"#;
+"#);
+
+/// Reads `user_version`, refusing databases written by a newer rem.
+pub(crate) fn schema_version(conn: &Connection) -> Result<i64, String> {
+    let ver: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(|e| format!("failed to read schema version: {e}"))?;
+    if ver > SCHEMA_VERSION {
+        return Err(format!(
+            "rem.db schema v{ver} is newer than this rem binary (supports up to v{SCHEMA_VERSION}); upgrade rem"
+        ));
+    }
+    Ok(ver)
+}
+
+fn create_schema(tx: &Connection) -> Result<(), String> {
+    tx.execute_batch(SCHEMA_SQL).map_err(|e| format!("failed to initialize schema: {e}"))?;
+    for (name, action) in [("insert", "INSERT"), ("update", "UPDATE OF thread_id")] {
+        tx.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS link_manual_{name} AFTER {action} ON sessions
+             WHEN NEW.thread_id IS NOT NULL AND NEW.session_id NOT GLOB 'rem~*' AND NEW.machine_id IS NULL
+             BEGIN
+                UPDATE sessions SET thread_id = NEW.thread_id
+                WHERE session_id IN (
+                    SELECT manual_id FROM manual_links WHERE provider_id = NEW.session_id
+                    OR (NEW.session_id GLOB '*:local:????????'
+                        AND provider_id = substr(NEW.session_id, 1, length(NEW.session_id) - 15))
+                ) AND machine_id IS NULL AND thread_id IS NOT NEW.thread_id;
+             END;"
+        ))
+        .map_err(|e| format!("creating manual link trigger failed: {e}"))?;
+    }
+    for (name, action) in [
+        ("sessions_ai", "INSERT ON sessions WHEN NEW.machine_id IS NULL"),
+        ("sessions_au", "UPDATE ON sessions
+            WHEN (OLD.machine_id IS NULL OR NEW.machine_id IS NULL)
+            AND (OLD.session_id IS NOT NEW.session_id OR OLD.thread_id IS NOT NEW.thread_id
+              OR OLD.agent IS NOT NEW.agent OR OLD.branch IS NOT NEW.branch
+              OR OLD.git_sha IS NOT NEW.git_sha OR OLD.started_at IS NOT NEW.started_at
+              OR OLD.updated_at IS NOT NEW.updated_at OR OLD.title IS NOT NEW.title
+              OR OLD.title_custom IS NOT NEW.title_custom OR OLD.machine_id IS NOT NEW.machine_id)"),
+        ("sessions_ad", "DELETE ON sessions WHEN OLD.machine_id IS NULL"),
+        ("adopted_ai", "INSERT ON adopted_threads WHEN NEW.is_remote = 0"),
+        ("adopted_au", "UPDATE ON adopted_threads
+            WHEN (OLD.is_remote = 0 OR NEW.is_remote = 0)
+            AND (OLD.thread_id IS NOT NEW.thread_id OR OLD.origin_root IS NOT NEW.origin_root
+              OR OLD.is_remote IS NOT NEW.is_remote)"),
+        ("adopted_ad", "DELETE ON adopted_threads WHEN OLD.is_remote = 0"),
+        ("local_fork_events_ai", "INSERT ON events WHEN NEW.session_id GLOB '*:local:????????'"),
+    ] {
+        tx.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS remote_meta_{name} AFTER {action}
+             BEGIN UPDATE remote_state SET meta_gen = meta_gen + 1 WHERE id = 1; END;"
+        ))
+        .map_err(|e| format!("creating remote metadata trigger failed: {e}"))?;
+    }
+    Ok(())
+}
+
+fn upgrade_schema(tx: &Connection) -> Result<(), String> {
+    for col in ["codex_id_hash", "fingerprint", "skip_scope"] {
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo('ingest_cursors') WHERE name = ?1)",
+                [col],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !exists {
+            tx.execute(&format!("ALTER TABLE ingest_cursors ADD COLUMN {col} INTEGER"), [])
+                .map_err(|e| format!("upgrading ingest_cursors.{col} failed: {e}"))?;
+        }
+    }
+    tx.create_scalar_function("rem_lz4_encode", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY, |ctx| {
+        Ok(ctx.get_raw(0).as_str().ok().and_then(compress_content))
+    })
+    .and_then(|()| tx.execute_batch(UPGRADE_SQL))
+    .and_then(|()| tx.remove_function("rem_lz4_encode", 1))
+    .map_err(|e| format!("upgrading events failed: {e}"))
+}
+
+/// Creates or upgrades the schema. The caller sets the connection's regular pragmas afterwards.
+fn init_schema(conn: &Connection, db_path: &Path) -> Result<(), String> {
+    let err = |e: rusqlite::Error| format!("failed to initialize schema: {e}");
+    // Rebuilding `events` drops a table others reference, and `foreign_keys` is a no-op inside a
+    // transaction. File-backed sorts, no mmap and a small cache keep memory flat however large the database is.
+    conn.execute_batch(
+        "PRAGMA foreign_keys = OFF; PRAGMA temp_store = FILE; PRAGMA mmap_size = 0; PRAGMA cache_size = -2000;",
+    )
+    .map_err(err)?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(err)?;
+    let ver = schema_version(&tx)?;
+    let upgrade = match ver {
+        SCHEMA_VERSION => return Ok(()),
+        0 => false,
+        9 | 10 => true,
+        _ => {
+            return Err(format!(
+                "unsupported rem.db schema v{ver}; remove {} and re-run `rem init`",
+                db_path.display()
+            ))
+        }
+    };
+    if upgrade {
+        upgrade_schema(&tx)?;
+    }
+    create_schema(&tx)?;
+    if upgrade {
+        tx.execute("INSERT INTO prose_fts(prose_fts) VALUES ('rebuild')", []).map_err(err)?;
+        if tx.prepare("PRAGMA foreign_key_check").and_then(|mut s| s.exists([])).map_err(err)? {
+            return Err("rem.db upgrade aborted: foreign key check failed".into());
+        }
+    }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(err)?;
+    tx.commit().map_err(err)?;
+    if upgrade {
+        // The upgrade is already durable, so failing to reclaim space (e.g. a full disk) is harmless.
+        if let Err(e) = conn.execute_batch("VACUUM") {
+            eprintln!("rem warning: upgraded {} but could not reclaim free space: {e}", db_path.display());
+        }
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+    }
+    Ok(())
+}
+
+/// `events.content` is generated from `payload`, so every connection to rem.db needs this function.
+fn register_decoder(conn: &Connection) -> Result<(), String> {
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_INNOCUOUS;
+    let fail = |e: &str| rusqlite::Error::UserFunctionError(e.into());
+    conn.create_scalar_function("rem_lz4_decode", 1, flags, move |ctx: &Context<'_>| {
+        let blob = ctx.get_raw(0).as_blob().map_err(|_| fail("rem_lz4_decode expects a blob"))?;
+        let raw = lz4::decompress(blob).map_err(fail)?;
+        String::from_utf8(raw).map_err(|_| fail("LZ4 payload is not UTF-8"))
+    })
+    .map_err(|e| format!("failed to register rem_lz4_decode: {e}"))
+}
+
+fn compress_content(content: &str) -> Option<Vec<u8>> {
+    if content.len() < MIN_COMPRESS_BYTES {
+        return None;
+    }
+    lz4::compress(content.as_bytes()).filter(|blob| blob.len() + MIN_COMPRESS_SAVING <= content.len())
+}
+
+pub(crate) fn encode_payload(content: &str) -> ToSqlOutput<'_> {
+    compress_content(content).map_or(ToSqlOutput::Borrowed(content.into()), |b| ToSqlOutput::Owned(b.into()))
+}
 
 impl Store {
     pub fn open(db_path: &Path) -> Result<Self, String> {
@@ -663,26 +922,32 @@ impl Store {
     fn open_with_flags(db_path: &Path, flags: OpenFlags) -> Result<Self, String> {
         let conn = Connection::open_with_flags(db_path, flags)
             .map_err(|e| format!("failed to open sqlite db {}: {e}", db_path.display()))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA busy_timeout = 5000;
+        let pragmas = |sql| conn.execute_batch(sql).map_err(|e| format!("failed to configure pragmas: {e}"));
+        // Set busy_timeout in memory before touching the file so concurrent upgrades wait cleanly.
+        conn.busy_timeout(Duration::from_secs(30))
+            .map_err(|e| format!("failed to configure busy_timeout: {e}"))?;
+        // Switching to WAL writes to the file, so a newer database has to be refused first.
+        let ver = schema_version(&conn)?;
+        pragmas("PRAGMA journal_mode = WAL;")?;
+        register_decoder(&conn)?;
+        if ver != SCHEMA_VERSION {
+            init_schema(&conn, db_path)?;
+        }
+        pragmas(
+            "PRAGMA busy_timeout = 5000;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY;
              PRAGMA mmap_size = 268435456;
              PRAGMA cache_size = -16000;",
-        )
-        .map_err(|e| format!("failed to configure pragmas: {e}"))?;
-
-        let store = Self {
+        )?;
+        Ok(Self {
             conn,
             db_path: db_path.to_path_buf(),
             ro_conn: None,
             cursor_cache: None,
             last_t3_sync: None,
-        };
-        store.init_schema()?;
-        Ok(store)
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -691,91 +956,6 @@ impl Store {
 
     pub fn conn(&self) -> &Connection {
         &self.conn
-    }
-
-    fn init_schema(&self) -> Result<(), String> {
-        let version = |c: &Connection| -> Result<i64, String> {
-            c.pragma_query_value(None, "user_version", |r| r.get(0))
-                .map_err(|e| format!("failed to read schema version: {e}"))
-        };
-        if version(&self.conn)? >= SCHEMA_VERSION {
-            return Ok(());
-        }
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
-            .map_err(|e| format!("failed to start schema init: {e}"))?;
-        let ver = version(&tx)?;
-        if ver >= SCHEMA_VERSION {
-            return Ok(());
-        }
-        match ver {
-            0 => {
-                tx.execute_batch(SCHEMA_SQL)
-                    .map_err(|e| format!("failed to initialize schema: {e}"))?;
-                for (name, action) in [("insert", "INSERT"), ("update", "UPDATE OF thread_id")] {
-                    tx.execute_batch(&format!(
-                        "CREATE TRIGGER IF NOT EXISTS link_manual_{name} AFTER {action} ON sessions
-                         WHEN NEW.thread_id IS NOT NULL AND NEW.session_id NOT GLOB 'rem~*' AND NEW.machine_id IS NULL
-                         BEGIN
-                            UPDATE sessions SET thread_id = NEW.thread_id
-                            WHERE session_id IN (
-                                SELECT manual_id FROM manual_links WHERE provider_id = NEW.session_id
-                                OR (NEW.session_id GLOB '*:local:????????'
-                                    AND provider_id = substr(NEW.session_id, 1, length(NEW.session_id) - 15))
-                            ) AND machine_id IS NULL AND thread_id IS NOT NEW.thread_id;
-                         END;"
-                    ))
-                    .map_err(|e| format!("creating manual link trigger failed: {e}"))?;
-                }
-                for (name, action) in [
-                    ("sessions_ai", "INSERT ON sessions WHEN NEW.machine_id IS NULL"),
-                    ("sessions_au", "UPDATE ON sessions
-                        WHEN (OLD.machine_id IS NULL OR NEW.machine_id IS NULL)
-                        AND (OLD.session_id IS NOT NEW.session_id OR OLD.thread_id IS NOT NEW.thread_id
-                          OR OLD.agent IS NOT NEW.agent OR OLD.branch IS NOT NEW.branch
-                          OR OLD.git_sha IS NOT NEW.git_sha OR OLD.started_at IS NOT NEW.started_at
-                          OR OLD.updated_at IS NOT NEW.updated_at OR OLD.title IS NOT NEW.title
-                          OR OLD.title_custom IS NOT NEW.title_custom OR OLD.machine_id IS NOT NEW.machine_id)"),
-                    ("sessions_ad", "DELETE ON sessions WHEN OLD.machine_id IS NULL"),
-                    ("adopted_ai", "INSERT ON adopted_threads WHEN NEW.is_remote = 0"),
-                    ("adopted_au", "UPDATE ON adopted_threads
-                        WHEN (OLD.is_remote = 0 OR NEW.is_remote = 0)
-                        AND (OLD.thread_id IS NOT NEW.thread_id OR OLD.origin_root IS NOT NEW.origin_root
-                          OR OLD.is_remote IS NOT NEW.is_remote)"),
-                    ("adopted_ad", "DELETE ON adopted_threads WHEN OLD.is_remote = 0"),
-                    ("local_fork_events_ai", "INSERT ON events WHEN NEW.session_id GLOB '*:local:????????'"),
-                ] {
-                    tx.execute_batch(&format!(
-                        "CREATE TRIGGER IF NOT EXISTS remote_meta_{name} AFTER {action}
-                         BEGIN UPDATE remote_state SET meta_gen = meta_gen + 1 WHERE id = 1; END;"
-                    ))
-                    .map_err(|e| format!("creating remote metadata trigger failed: {e}"))?;
-                }
-            }
-            9 => {
-                for col in ["codex_id_hash", "fingerprint", "skip_scope"] {
-                    let exists: bool = tx
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo('ingest_cursors') WHERE name = ?1)",
-                            [col],
-                            |r| r.get(0),
-                        )
-                        .map_err(|e| e.to_string())?;
-                    if !exists {
-                        tx.execute(&format!("ALTER TABLE ingest_cursors ADD COLUMN {col} INTEGER"), [])
-                            .map_err(|e| format!("upgrading ingest_cursors.{col} failed: {e}"))?;
-                    }
-                }
-            }
-            _ => {
-                return Err(format!(
-                    "unsupported rem.db schema v{ver}; remove {} and re-run `rem init`",
-                    self.db_path.display()
-                ));
-            }
-        }
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-            .and_then(|_| tx.commit())
-            .map_err(|e| format!("failed to commit schema init: {e}"))
     }
 
     pub(crate) fn load_all_cursors(&self, scope: u64) -> rusqlite::Result<HashMap<String, Cursor>> {
@@ -806,11 +986,11 @@ impl Store {
     }
 
     pub fn query_read_only(&mut self, sql: &str, max_rows: usize) -> Result<QueryResult, String> {
-        let conn = match &self.ro_conn {
+        let conn = match self.ro_conn.take().filter(|c| schema_version(c).is_ok()) {
             Some(c) => c,
-            None => self.ro_conn.insert(open_read_only_conn(&self.db_path)?),
+            None => open_read_only_conn(&self.db_path)?,
         };
-        exec_read_only_query(conn, sql, max_rows)
+        exec_read_only_query(self.ro_conn.insert(conn), sql, max_rows)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -907,10 +1087,10 @@ impl Store {
     ) -> rusqlite::Result<i64> {
         self.conn
             .prepare_cached(
-                "INSERT INTO events (session_id, seq, ts, role, tool_name, content, files_touched)
+                "INSERT INTO events (session_id, seq, ts, role, tool_name, payload, files_touched)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?
-            .insert(params![sid, seq, ts, role, text.tool, text.content, text.files])
+            .insert(params![sid, seq, ts, role, text.tool, encode_payload(&text.content), text.files])
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1053,50 +1233,79 @@ impl Store {
         exclude_session: Option<&str>,
         limit: i64,
     ) -> Result<Vec<SearchHit>, String> {
-        let limit = limit.clamp(1, 100);
-        let file = file.map(|f| format!("%{f}%"));
-        run_fts_query(query, Vec::is_empty, |q| {
-            let mut stmt = self.conn.prepare_cached(SEARCH)?;
-            let rows = stmt.query_map(
-                params![q, role, file, since_ms, exclude_session, branch, limit],
-                |r| {
-                    Ok(SearchHit {
-                        session_id: r.get(0)?,
-                        thread_id: r.get(1)?,
-                        seq: r.get(2)?,
-                        ts: r.get(3)?,
-                        agent: r.get(4)?,
-                        branch: r.get(5)?,
-                        role: r.get(6)?,
-                        tool_name: r.get(7)?,
-                        files_touched: r.get(8)?,
-                        snippet: r.get(9)?,
-                        score: r.get(10)?,
-                        origin: r.get(11)?,
-                        title: r.get(12)?,
-                    })
-                },
-            )?;
-            rows.collect()
-        })
+        let limit = limit.clamp(1, 100) as usize;
+        let file = file_pattern(file);
+        let Some(min_id) = self.min_event_id(query, since_ms, file.as_deref())? else {
+            return Ok(Vec::new());
+        };
+        // Tops `hits` up to `cap`, pass by pass, so earlier passes and tiers always rank first.
+        let extend = |mut hits: Vec<SearchHit>, q: &str, cap: usize| -> rusqlite::Result<Vec<SearchHit>> {
+            for pass in passes(role, file.as_deref()) {
+                if hits.len() >= cap.min(pass.enough) {
+                    break;
+                }
+                let mut stmt = self.conn.prepare_cached(pass.search)?;
+                let mut rows = stmt.query(params![q, role, file, since_ms, exclude_session, min_id, branch, cap])?;
+                while let Some(r) = rows.next()?.filter(|_| hits.len() < cap) {
+                    let id = r.get(0)?;
+                    if hits.iter().any(|h| h.id == id) {
+                        continue;
+                    }
+                    hits.push(SearchHit {
+                        id,
+                        session_id: r.get(1)?,
+                        thread_id: r.get(2)?,
+                        seq: r.get(3)?,
+                        ts: r.get(4)?,
+                        agent: r.get(5)?,
+                        branch: r.get(6)?,
+                        role: r.get(7)?,
+                        tool_name: r.get(8)?,
+                        files_touched: r.get(9)?,
+                        snippet: r.get(10)?,
+                        score: r.get(11)?,
+                        origin: r.get(12)?,
+                        title: r.get(13)?,
+                    });
+                }
+            }
+            Ok(hits)
+        };
+        let exact = run_exact(query, |q| extend(Vec::new(), q, limit))?;
+        if exact.len() >= limit.min(3) {
+            return Ok(exact);
+        }
+        match relaxed_or_query(query) {
+            Some(any) => {
+                let cap = if exact.is_empty() { limit } else { limit.min(5) };
+                extend(exact, &any, cap).map_err(|e| format!("search query failed: {e}"))
+            }
+            None => Ok(exact),
+        }
     }
 
-    pub fn has_match(
-        &self,
-        query: &str,
-        role: Option<&str>,
-        file: Option<&str>,
-        since_ms: Option<i64>,
-        exclude_session: Option<&str>,
-    ) -> Result<bool, String> {
-        let file = file.map(|f| format!("%{f}%"));
-        let mut stmt = self
-            .conn
-            .prepare_cached(HAS_MATCH)
-            .map_err(|e| format!("search prepare failed: {e}"))?;
-        run_fts_query(query, |found| !found, |q| {
-            stmt.query_row(params![q, role, file, since_ms, exclude_session], |r| r.get(0))
-        })
+    /// Smallest id among events since `since_ms`, pushed into FTS5 as a rowid bound. It holds even when
+    /// peers import old timestamps late, as every row that passes the `ts` filter has an id at least this
+    /// big. `None` when `query` is blank, nothing is that recent, or no event touched a file matching `file`.
+    fn min_event_id(&self, query: &str, since_ms: Option<i64>, file: Option<&str>) -> Result<Option<i64>, String> {
+        if query.trim().is_empty() {
+            return Ok(None);
+        }
+        let find = || -> rusqlite::Result<Option<i64>> {
+            if let Some(f) = file {
+                let mut touched = self.conn.prepare_cached(
+                    "SELECT 1 FROM events INDEXED BY idx_events_files WHERE files_touched IS NOT NULL AND files_touched LIKE ?1",
+                )?;
+                if !touched.exists([f])? {
+                    return Ok(None);
+                }
+            }
+            let Some(ts) = since_ms else { return Ok(Some(0)) };
+            self.conn
+                .prepare_cached("SELECT min(id) FROM events INDEXED BY idx_events_ts WHERE ts >= ?1")?
+                .query_row([ts], |r| r.get(0))
+        };
+        find().map_err(|e| format!("search query failed: {e}"))
     }
 
     pub fn read_session(
@@ -1159,6 +1368,10 @@ impl Store {
             cursors: count("SELECT COUNT(*) FROM ingest_cursors")?,
         })
     }
+}
+
+fn file_pattern(file: Option<&str>) -> Option<String> {
+    file.filter(|f| !f.is_empty()).map(|f| format!("%{f}%"))
 }
 
 fn roles_csv(roles: &[&str]) -> Option<String> {
@@ -1329,6 +1542,7 @@ fn open_read_only_conn(db_path: &Path) -> Result<Connection, String> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| format!("failed to open read-only connection: {e}"))?;
+    register_decoder(&conn)?;
 
     conn.execute_batch(
         "PRAGMA query_only = ON;
@@ -1338,6 +1552,7 @@ fn open_read_only_conn(db_path: &Path) -> Result<Connection, String> {
          PRAGMA cache_size = -16000;",
     )
     .map_err(|e| format!("failed to set read-only pragma: {e}"))?;
+    schema_version(&conn)?;
 
     for (limit, value) in [
         (Limit::SQLITE_LIMIT_LENGTH, 4 * 1024 * 1024),
@@ -1357,7 +1572,7 @@ fn open_read_only_conn(db_path: &Path) -> Result<Connection, String> {
         {
             Authorization::Allow
         }
-        AuthAction::Pragma { pragma_name: "data_version", pragma_value: None }
+        AuthAction::Pragma { pragma_name: "data_version" | "user_version", pragma_value: None }
         | AuthAction::Pragma {
             pragma_name: "table_info" | "table_xinfo" | "index_list" | "index_info" | "index_xinfo",
             ..
@@ -1428,23 +1643,12 @@ fn collect_query_rows(conn: &Connection, sql: &str, cap: usize) -> Result<QueryR
     Ok(result)
 }
 
-fn run_fts_query<T: Default>(
-    query: &str,
-    empty: impl Fn(&T) -> bool,
-    mut run: impl FnMut(&str) -> rusqlite::Result<T>,
-) -> Result<T, String> {
-    if query.trim().is_empty() {
-        return Ok(T::default());
-    }
-    let mut res = run(query)
+/// Runs raw FTS5 syntax, quoting the terms if it does not parse.
+fn run_exact<T>(query: &str, mut run: impl FnMut(&str) -> rusqlite::Result<T>) -> Result<T, String> {
+    run(query)
         .or_else(|_| run(&escape_fts_query(query, true)))
-        .or_else(|_| run(&escape_fts_query(query, false)));
-    if res.as_ref().is_ok_and(empty) {
-        if let Some(relaxed) = relaxed_or_query(query) {
-            res = run(&relaxed);
-        }
-    }
-    res.map_err(|e| format!("search query failed: {e}"))
+        .or_else(|_| run(&escape_fts_query(query, false)))
+        .map_err(|e| format!("search query failed: {e}"))
 }
 
 fn quote_fts(s: &str) -> String {
@@ -1462,15 +1666,27 @@ fn escape_fts_query(raw: &str, keep_ops: bool) -> String {
     if tokens.is_empty() { "\"\"".into() } else { tokens.join(" ") }
 }
 
+/// English filler only: words that double as code keywords (`in`, `for`, `this`, `where`, `Some`...) stay searchable.
+const STOPWORDS: &[&str] = &[
+    "the", "a", "an", "what", "why", "how", "did", "we", "our", "was", "were", "that", "with", "about",
+    "have", "has", "should", "would", "could", "over", "when", "which", "there", "their", "they",
+    "them", "been", "being", "does", "done", "just", "also", "very", "more", "than", "then",
+];
+
 fn relaxed_or_query(raw: &str) -> Option<String> {
-    if raw.contains('"') {
-        return None;
-    }
     let words: Vec<&str> = raw.split_whitespace().collect();
-    if words.len() < 2 || words.iter().any(|w| matches!(*w, "AND" | "OR" | "NOT")) {
+    if raw.contains('"') || words.len() < 2 || words.iter().any(|w| matches!(*w, "AND" | "OR" | "NOT")) {
         return None;
     }
-    Some(words.into_iter().map(quote_fts).collect::<Vec<_>>().join(" OR "))
+    let filler = |w: &str| {
+        let w = w.trim_matches(|c: char| !c.is_alphanumeric());
+        w.is_empty() || STOPWORDS.iter().any(|s| s.eq_ignore_ascii_case(w))
+    };
+    let mut terms: Vec<_> = words.iter().filter(|w| !filler(w)).map(|w| quote_fts(w)).collect();
+    if terms.is_empty() {
+        terms = words.iter().map(|w| quote_fts(w)).collect();
+    }
+    Some(terms.join(" OR "))
 }
 
 pub fn sanitize_content_cow(input: &str) -> Cow<'_, str> {
